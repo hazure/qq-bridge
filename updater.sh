@@ -96,6 +96,31 @@ print('smoke ok')") >/dev/null || { log "smoke failed $short"; rm -rf "$dir.tmp"
   echo "$short"
 }
 
+verify_release(){ # commit dir -> 0 if every tracked file hash matches git tree
+  local commit=$1 dir=$2 bad=0 checked=0
+  while read -r mode type hash path; do
+    [ "$type" = "blob" ] || continue
+    case " $SHARED " in *" $path "*) continue;; esac
+    local actual
+    actual=$(git -C "$REPO_DIR" hash-object "$BRIDGE_DIR/$dir/$path" 2>/dev/null || echo MISSING)
+    checked=$((checked+1))
+    if [ "$actual" != "$hash" ]; then log "hash MISMATCH $path expected=$hash actual=$actual"; bad=$((bad+1)); fi
+  done <<EOF
+$(git -C "$REPO_DIR" ls-tree -r "$commit")
+EOF
+  log "hash verify $dir: $checked files checked, $bad mismatch"
+  [ "$bad" -eq 0 ]
+}
+diff_summary(){ # old_commit_or_empty new_commit
+  if [ -n "$1" ] && git -C "$REPO_DIR" cat-file -e "$1" 2>/dev/null; then
+    log "diff $1 -> $2:"
+    git -C "$REPO_DIR" diff --stat "$1" "$2" 2>/dev/null | while IFS= read -r line; do log "  $line"; done
+  else
+    log "diff: no local commit record, files in $2:"
+    git -C "$REPO_DIR" ls-tree -r --name-only "$2" 2>/dev/null | while IFS= read -r line; do log "  $line"; done
+  fi
+}
+
 # --- recover interrupted update ---
 PHASE=$(state_get phase); PEND=$(state_get pending); PREV=$(state_get previous)
 if [ "$PHASE" = "pending" ] && [ -n "$PREV" ] && [ -d "releases/$PREV" ]; then
@@ -110,8 +135,12 @@ REMOTE=$(git -C "$REPO_DIR" rev-parse origin/main 2>/dev/null || echo "")
 [ -n "$REMOTE" ] || { log "no origin/main, skip"; exit 0; }
 CUR=$(current_rel)
 if [ "${REMOTE:0:12}" = "$CUR" ]; then log "up to date $REMOTE"; exit 0; fi
-log "update $CUR -> ${REMOTE:0:12}"
-NEW=$(prepare_release "$REMOTE") || { log "prepare failed, staying on $CUR"; exit 1; }
+SUBJECT=$(git -C "$REPO_DIR" log -1 --format='%h %s (%ci)' "$REMOTE" 2>/dev/null)
+log "update available: local=$CUR remote=$REMOTE"
+log "remote commit: $SUBJECT"
+diff_summary "$CUR" "$REMOTE"
+NEW=$(prepare_release "$REMOTE") || { log "prepare FAILED for $REMOTE, staying on $CUR"; echo "[$(date '+%F %T')] prepare failed $REMOTE, stayed on $CUR" > state/UPDATE_ALERT; exit 1; }
+verify_release "$REMOTE" "releases/$NEW" || { log "hash verify FAILED $REMOTE, aborting update, staying on $CUR"; echo "[$(date '+%F %T')] hash mismatch $REMOTE, update aborted, stayed on $CUR" > state/UPDATE_ALERT; exit 1; }
 # requirements change?
 if ! cmp -s "releases/$CUR/requirements.txt" "releases/$NEW/requirements.txt" 2>/dev/null; then
   log "requirements changed, installing into shared venv"
@@ -122,11 +151,14 @@ swap_current "$NEW"
 log "swapped current -> $NEW, restarting bridge"
 if restart_and_check; then
   state_set idle "$NEW" "" "$CUR"
-  log "update OK at $REMOTE"
+  log "update SUCCESS: now at $REMOTE"
+  log "commit: $SUBJECT"
+  verify_release "$REMOTE" "releases/$NEW" && log "post-update hash verify OK"
   ls -dt releases/*/ 2>/dev/null | tail -n +6 | xargs -r rm -rf
   exit 0
 fi
-log "update FAILED (dead-loop/crash suspected), force-kill + rollback to $CUR"
+log "update FAILED: $REMOTE ($SUBJECT) unhealthy (dead-loop/crash suspected), force-kill + rollback to $CUR"
+log "bridge log tail:"; tail -n 20 logs/bridge.log 2>/dev/null | while IFS= read -r line; do log "  $line"; done
 kill_bridge
 swap_current "$CUR"
 if restart_and_check; then
