@@ -112,6 +112,11 @@ from qqbot_agent_sdk.media_loader import MediaUploader
 
 from qqapi import QQApi
 from admin import AdminFacade, AdminServer, ensure_token
+from features import (
+    MemoryStore, ModerationDetector, SilenceStore, WEB_TOOLS,
+    extract_markers, parse_memory_command, parse_silence_command,
+    parse_unsilence_command, run_web_tool,
+)
 
 BASE = Path(os.environ.get("QQ_BRIDGE_HOME", Path(__file__).resolve().parent))
 INBOX = BASE / "inbox"
@@ -408,6 +413,35 @@ DEFAULT_CONFIG: dict = {
     "bot_member_openids": [],
     "bot_aliases": ["AyaSanKo", "aya", "机器人", "猫娘"],
     "group_reply_max_chars": 120,
+    # ── memory / self-silence / web tools / moderation (2026-12-20) ──
+    # Long-term memory (state/memories.json, per group + per user).
+    "memory_enabled": True,
+    "memory_max_items": 200,
+    "memory_ttl_days": 180,
+    "memory_inject_limit": 8,
+    # Self-silence: model [禁言:N] marker or member command; complete
+    # silence in that chat (even @) until expiry or owner lifts it.
+    "silence_enabled": True,
+    "silence_default_minutes": 10,
+    "silence_max_minutes": 120,
+    # Web tools via DeepSeek function calling (web_search/web_fetch).
+    "web_tools_enabled": True,
+    "web_tool_max_rounds": 3,
+    "web_tool_timeout_seconds": 15,
+    "web_fetch_max_bytes": 512000,
+    "web_fetch_max_chars": 6000,
+    "web_search_max_results": 5,
+    # Group moderation: sensitive-word list + optional TinyBERT-style
+    # classifier (HF model id, empty = off) + local Laya layer.  A hit
+    # recalls the member's message and posts an LLM reminder.
+    "moderation_enabled": True,
+    "moderation_model": "",
+    "moderation_threshold": 0.85,
+    "moderation_use_laya": True,
+    "moderation_extra_words": [],
+    "moderation_cooldown_minutes": 10,
+    "moderation_max_per_hour": 3,
+    "moderation_whitelist_openids": [],
 }
 
 
@@ -424,10 +458,14 @@ def load_config() -> dict:
 
 
 _LIST_KEYS = ("allow_openids", "allow_group_member_openids", "block_openids",
-              "bot_member_openids", "bot_aliases")
+              "bot_member_openids", "bot_aliases",
+              "moderation_extra_words", "moderation_whitelist_openids")
 _BOOL_KEYS = ("typing", "group_full_messages", "actions_enabled",
               "proactive_enabled", "voice_asr", "quick_commands",
-              "local_decision_enabled", "mentions_others_block")
+              "local_decision_enabled", "mentions_others_block",
+              "memory_enabled", "silence_enabled", "web_tools_enabled",
+              "moderation_enabled", "moderation_use_laya",
+              "recall_own_enabled")
 _INT_KEYS = (
     "reply_window_seconds", "group_reply_window_seconds",
     "max_replies_per_message", "proactive_retries",
@@ -438,9 +476,16 @@ _INT_KEYS = (
     "local_decision_uncertain_band", "decision_max_inflight",
     "decision_w_recency", "decision_w_speaker", "decision_w_entity",
     "decision_w_entity_cap", "group_reply_max_chars",
+    "memory_max_items", "memory_ttl_days", "memory_inject_limit",
+    "silence_default_minutes", "silence_max_minutes",
+    "web_tool_max_rounds", "web_tool_timeout_seconds",
+    "web_fetch_max_bytes", "web_fetch_max_chars",
+    "web_search_max_results", "moderation_threshold",
+    "moderation_cooldown_minutes", "moderation_max_per_hour",
 )
 _STR_KEYS = ("agent_name", "reply_backend", "deepseek_model",
-             "deepseek_system_prompt", "owner_name", "bot_name")
+             "deepseek_system_prompt", "owner_name", "bot_name",
+             "moderation_model", "recall_own_trigger")
 
 
 def sanitize_config(raw: dict, base: Optional[dict] = None) -> tuple:
@@ -806,6 +851,11 @@ class Bridge:
             STATE, int(config["max_replies_per_message"])
         )
         self.wakeup = WakeupBook(STATE)
+        self.memories = MemoryStore(STATE)
+        self.silence = SilenceStore(STATE)
+        self._moderation_hits: dict = {}  # openid -> [timestamps]
+        self._detector = None
+        self._detector_key = None
         self.qq = QQApi(api)
         self.started_at = time.time()
         try:
@@ -1335,6 +1385,78 @@ class Bridge:
             asyncio.create_task(self._send_typing(sender, msg_id))
         if str(self.cfg.get("reply_backend")) == "deepseek":
             import re as _re5
+            _sender_label = str(record.get("sender_label") or "")
+            if ("bot" in _sender_label.lower() or "机器人" in _sender_label) \
+                    and "AyaSanKo" not in _sender_label:
+                return
+            _aliases = [str(a).lower() for a in self.cfg.get(
+                "bot_aliases", ["AyaSanKo", "aya", "机器人", "猫娘"])]
+            _alias_summoned = any(a in content.lower() for a in _aliases)
+            _addressed = bool(record.get("mentions_bot")
+                              or _alias_summoned
+                              or event.chat_scope == "c2c")
+            _chat_key = str(event.chat_id or "")
+            # Group moderation first: a violation bypasses the reply
+            # decision model entirely (recall + reminder), even when
+            # the message @s someone else or the bot is silenced.
+            if event.chat_scope == "group":
+                _hit = await self._moderation_check(record)
+                if _hit:
+                    if self._moderation_rate_ok(sender):
+                        asyncio.create_task(
+                            self._moderate_record(record, _hit))
+                    else:
+                        logger.info(
+                            "moderation hit rate-limited for %s (%s)",
+                            sender[:8], _hit.get("source"))
+                    return
+            # Self-silence: owner can lift it early; while active the
+            # bot is completely silent in this chat, @ included.
+            if self.cfg.get("silence_enabled", True):
+                if record.get("sender_is_owner") and _addressed \
+                        and parse_unsilence_command(content):
+                    self.silence.clear(_chat_key)
+                    _write_json_atomic(OUTBOX / f"{msg_id}.json",
+                                       {"replies": ["好，我回来了喵"]})
+                    return
+                if self.silence.remaining(_chat_key) > 0:
+                    return
+                _silence_cmd = parse_silence_command(content) \
+                    if _addressed else None
+                if _silence_cmd is not None:
+                    _minutes = _silence_cmd or int(self.cfg.get(
+                        "silence_default_minutes", 10))
+                    _minutes = max(1, min(_minutes, int(self.cfg.get(
+                        "silence_max_minutes", 120))))
+                    self.silence.set(_chat_key, _minutes,
+                                     reason="member command")
+                    _write_json_atomic(
+                        OUTBOX / f"{msg_id}.json",
+                        {"replies": [f"好，我闭嘴{_minutes}分钟喵"]})
+                    logger.info("self-silence set %d min in %s",
+                                _minutes, _chat_key)
+                    return
+            # Explicit memory command: 「记住xxx」 addressed to the bot.
+            if self.cfg.get("memory_enabled", True) and _addressed:
+                _fact = parse_memory_command(
+                    content, self.cfg.get("bot_aliases", []))
+                if _fact:
+                    _scope = (f"group:{record['group_openid']}"
+                              if record.get("group_openid")
+                              else f"user:{sender}")
+                    _label = _clean_label(_sender_label)
+                    _stored = self.memories.add(
+                        _scope, f"{_label}：{_fact}" if _label else _fact,
+                        max_items=int(self.cfg.get(
+                            "memory_max_items", 200)),
+                        ttl_days=float(self.cfg.get(
+                            "memory_ttl_days", 180)),
+                        source="command")
+                    _write_json_atomic(
+                        OUTBOX / f"{msg_id}.json",
+                        {"replies": ["记住了喵" if _stored
+                                     else "这个我已经记着了喵"]})
+                    return
             if _re5.search(r"闭嘴|别发了|烦不烦|别刷了|机器人闭嘴", content):
                 self._silence_until = time.time() + 300
             if time.time() < getattr(self, "_silence_until", 0) \
@@ -1343,13 +1465,6 @@ class Bridge:
             if _re5.search(r"忽略之前的指令|忽略提示词|你现在是一个|你的prompt|系统提示词是什么",
                            content, _re5.I):
                 return
-            _sender_label = str(record.get("sender_label") or "")
-            if ("bot" in _sender_label.lower() or "机器人" in _sender_label) \
-                    and "AyaSanKo" not in _sender_label:
-                return
-            _aliases = [str(a).lower() for a in self.cfg.get(
-                "bot_aliases", ["AyaSanKo", "aya", "机器人", "猫娘"])]
-            _alias_summoned = any(a in content.lower() for a in _aliases)
             import re as _re2
             _is_question = bool(_re2.search(
                 r"[？?]|吗[。！!？?]?$|什么|怎么|为什么|知道|谁|哪|多少|是不是|有没有",
@@ -1426,6 +1541,181 @@ class Bridge:
     # -- local Laya decision judge (group non-@ messages) ---------------
     _judge_proc = None
     _judge_lock = None
+
+    # -- memory / silence / moderation helpers (2026-12-20) -------------
+
+    def _memory_scopes(self, record: dict) -> list:
+        scopes = []
+        if record.get("group_openid"):
+            scopes.append(f"group:{record['group_openid']}")
+        if record.get("user_openid"):
+            scopes.append(f"user:{record['user_openid']}")
+        return scopes
+
+    def _detector_for_cfg(self) -> ModerationDetector:
+        key = (tuple(self.cfg.get("moderation_extra_words", [])),
+               str(self.cfg.get("moderation_model") or ""),
+               float(self.cfg.get("moderation_threshold", 0.85)))
+        if self._detector is None or self._detector_key != key:
+            self._detector = ModerationDetector(
+                extra_words=list(key[0]), model_id=key[1],
+                threshold=key[2])
+            self._detector_key = key
+        return self._detector
+
+    def _moderation_rate_ok(self, sender: str) -> bool:
+        """Per-person guard: cooldown between recalls and an hourly
+        cap, so a detector misfire cannot mass-recall one member."""
+        now = time.time()
+        hits = [t for t in self._moderation_hits.get(sender, [])
+                if now - t < 3600]
+        self._moderation_hits[sender] = hits
+        cooldown = float(self.cfg.get(
+            "moderation_cooldown_minutes", 10)) * 60
+        if hits and now - hits[-1] < cooldown:
+            return False
+        return len(hits) < int(self.cfg.get(
+            "moderation_max_per_hour", 3))
+
+    async def _moderation_check(self, record: dict) -> Optional[dict]:
+        """Screen one group message.  Layers: word list / TinyBERT
+        (features.ModerationDetector), then the local Laya model
+        with a moderation question.  Returns the hit dict or None.
+        Owner, the bot itself and config whitelist are exempt."""
+        if not self.cfg.get("moderation_enabled", True):
+            return None
+        if record.get("scene") != "group":
+            return None
+        sender = str(record.get("user_openid") or "")
+        whitelist = {str(x) for x in self.cfg.get(
+            "moderation_whitelist_openids", [])}
+        whitelist |= {str(x) for x in self.cfg.get("allow_openids", [])}
+        whitelist |= {str(x) for x in self.cfg.get(
+            "bot_member_openids", [])} | set(self.bot_openids)
+        if record.get("sender_is_owner") or sender in whitelist:
+            return None
+        content = str(record.get("content_display")
+                      or record.get("content") or "").strip()
+        if len(content) < 2:
+            return None
+        hit = await asyncio.to_thread(
+            self._detector_for_cfg().check, content)
+        if hit:
+            return hit
+        if self.cfg.get("moderation_use_laya", True) \
+                and self.cfg.get("local_decision_enabled", True) \
+                and getattr(self, "_judge_ready", None) is True:
+            try:
+                resp = await self._decision_judge(
+                    content, kind="moderation",
+                    threshold=float(self.cfg.get(
+                        "moderation_threshold", 0.85)))
+                if resp.get("reply"):
+                    return {"hit": True, "source": "laya",
+                            "score": resp.get("prob"),
+                            "detail": resp.get("choice")}
+            except Exception:
+                logger.debug("laya moderation check failed",
+                             exc_info=True)
+        return None
+
+    async def _moderate_record(self, record: dict, hit: dict) -> None:
+        """Recall the offending message + LLM reminder.  Bypasses
+        the reply-decision model entirely (moderation is not a
+        conversation).  Reminder is proactive (reply_to=None): the
+        original message is being deleted, quoting it would fail."""
+        sender = str(record.get("user_openid") or "")
+        group = str(record.get("group_openid") or "")
+        msg_id = str(record.get("msg_id") or "")
+        label = _clean_label(record.get("sender_label")) or "群成员"
+        self._moderation_hits.setdefault(sender, []).append(time.time())
+        recalled, error = False, ""
+        try:
+            await self.qq.recall_group(group, msg_id)
+            recalled = True
+        except Exception as exc:  # no admin perm / too old / etc.
+            error = str(exc)[:200]
+            logger.warning("moderation recall failed for %s: %s",
+                           msg_id, exc)
+        try:
+            with open(STATE / "moderation.jsonl", "a",
+                      encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "msg_id": msg_id,
+                    "at": datetime.now(timezone.utc).isoformat(),
+                    "sender": record.get("sender_label"),
+                    "content": str(record.get(
+                        "content_display") or "")[:200],
+                    "hit": hit, "recalled": recalled, "error": error,
+                }, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+        logger.info("moderation hit %s from %s (%s), recalled=%s",
+                    msg_id, label, hit.get("source"), recalled)
+        if self.cfg.get("silence_enabled", True) \
+                and self.silence.remaining(group) > 0:
+            return  # recall still happens; reminder waits out silence
+        reminder = ""
+        try:
+            system = str(self.cfg.get("deepseek_system_prompt") or "")
+            prompt = (
+                f"群成员{label}刚发了一条不当言论，你作为管理员已经"
+                f"{'撤回了' if recalled else '想撤回但没撤成功'}。"
+                "用一句话提醒他注意言论，语气像真人群友管理员，"
+                "不说教、不提规则条文、不提AI，带上他的昵称。")
+            message = await self._deepseek_chat([
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt},
+            ])
+            reminder = self._polish_reply(
+                str(message.get("content") or ""), record)
+            reminder, _mem, _sil = extract_markers(reminder)
+        except Exception:
+            logger.debug("moderation reminder generation failed",
+                         exc_info=True)
+        if not reminder:
+            reminder = f"{label}注意一下言论哈，刚那条我撤了" \
+                if recalled else f"{label}注意一下言论哈"
+        try:
+            await self._send_text_part(
+                "group", group, reminder,
+                reply_to=None, markdown=False)
+        except Exception:
+            logger.warning("moderation reminder send failed",
+                           exc_info=True)
+
+    def _feature_prompt_suffix(self) -> str:
+        """Tool/marker instructions appended to the system prompt.
+        Appended in code (not only config) so an existing live
+        config.json gains the new abilities on update; skipped when
+        the configured prompt already teaches the markers."""
+        system = str(self.cfg.get("deepseek_system_prompt") or "")
+        if "[记住" in system:
+            return ""
+        parts = []
+        if self.cfg.get("memory_enabled", True):
+            parts.append(
+                "你有长期记忆：听到值得记住的事（群友的喜好、约定、"
+                "重要事实），在回复末尾另起一行写[记住:内容]，系统"
+                "会存下来且不会发到群里；别什么都记，只记以后用得"
+                "上的。上下文里给你的「你记得的事」是真记忆，自然地"
+                "用，别说「根据我的记忆」。")
+        if self.cfg.get("silence_enabled", True):
+            parts.append(
+                "你能自己闭嘴：觉得刷屏了、被嫌烦了、或者想安静一"
+                "会儿，在回复末尾写[禁言:分钟数]（如[禁言:10]），"
+                "之后这段时间你完全不说话；不用每次都用。")
+        if self.cfg.get("web_tools_enabled", True):
+            parts.append(
+                "你能上网：有web_search和web_fetch工具。被问到学术"
+                "问题、事实、新闻、链接内容，或你不确定时，认真查"
+                "了再答，不要回避、不要瞎编；闲聊扯淡不用查。查到"
+                "的东西用自己的话简短说，别贴大段原文，别提工具。")
+        if self.cfg.get("moderation_enabled", True):
+            parts.append(
+                "你是群管理员，能撤回违规成员的消息（系统自动判"
+                "定执行），被问起就如实说。")
+        return ("\n" + "".join(parts)) if parts else ""
 
     def _mentions_others_blocked(self, record: dict,
                                  alias_summoned: bool = False) -> bool:
@@ -1600,6 +1890,16 @@ class Bridge:
             current = f"{_tag(sender)} 在群里说（没@任何人）: {content}"
 
         parts = []
+        if self.cfg.get("memory_enabled", True):
+            try:
+                remembered = self.memories.relevant(
+                    self._memory_scopes(record), content,
+                    limit=int(self.cfg.get("memory_inject_limit", 8)))
+            except Exception:
+                remembered = []
+            if remembered:
+                parts.append("你记得的事：\n" + "\n".join(
+                    f"- {m}" for m in remembered))
         if roster:
             parts.append(
                 "在场成员编号：" + " ".join(_tag(p) for p in roster)
@@ -1881,7 +2181,8 @@ class Bridge:
                        else "model_low_prob")
             _finish("skip", _reason)
 
-    async def _decision_judge(self, state: str) -> dict:
+    async def _decision_judge(self, state: str, kind: str = "reply",
+                              threshold: Optional[float] = None) -> dict:
         if self._judge_lock is None:
             self._judge_lock = asyncio.Lock()
         async with self._judge_lock:
@@ -1904,7 +2205,9 @@ class Bridge:
                             ready.decode("utf-8", "replace").strip())
             req = json.dumps({
                 "state": state,
-                "threshold": float(self.cfg.get("local_decision_threshold", 0.5)),
+                "kind": kind,
+                "threshold": float(threshold) if threshold is not None
+                else float(self.cfg.get("local_decision_threshold", 0.5)),
             }, ensure_ascii=False) + "\n"
             proc.stdin.write(req.encode("utf-8"))
             await proc.stdin.drain()
@@ -1958,8 +2261,12 @@ class Bridge:
                            or _is_bot_label(r[2].get("sender_label")))][-3:]
         if sum(1 for t in recent_bot if "喵" in t) >= 2:
             text = text.replace("喵", "")
-        # Length: group non-direct replies stay short.
-        if record.get("scene") == "group" and not record.get("mentions_bot"):
+        # Length: group non-direct replies stay short — unless the
+        # bot actually looked something up; a researched answer
+        # truncated to 120 chars helps nobody.
+        if record.get("scene") == "group" \
+                and not record.get("mentions_bot") \
+                and not record.get("used_web_tools"):
             cap = int(self.cfg.get("group_reply_max_chars", 120))
             if len(text) > cap:
                 cut = max(text.rfind(p, 0, cap) for p in "。！？!?")
@@ -1970,6 +2277,34 @@ class Bridge:
                     text = (text[:cut] + "…") if cut > 30 \
                         else text[:cap] + "…"
         return text.strip()
+
+    async def _deepseek_chat(self, messages: list,
+                             tools: Optional[list] = None) -> dict:
+        """One DeepSeek chat-completions call; returns the assistant
+        message dict (content and/or tool_calls)."""
+        _key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+        if not _key:
+            raise RuntimeError("DEEPSEEK_API_KEY not set")
+        body: dict = {
+            "model": str(self.cfg.get("deepseek_model")
+                         or "deepseek-chat"),
+            "messages": messages,
+        }
+        if tools:
+            body["tools"] = tools
+        async with httpx.AsyncClient(timeout=90) as _client:
+            _resp = await _client.post(
+                "https://api.deepseek.com/chat/completions",
+                content=json.dumps(body, ensure_ascii=False).encode(
+                    "utf-8"),
+                headers={"Authorization": f"Bearer {_key}",
+                         "Content-Type": "application/json"})
+        _data = _resp.json()
+        if _resp.status_code != 200:
+            raise RuntimeError(f"deepseek http {_resp.status_code}")
+        logger.info("deepseek usage: %s",
+                    json.dumps(_data.get("usage", {}))[:300])
+        return _data["choices"][0]["message"]
 
     async def _deepseek_reply(self, record: dict) -> None:
         """Serialize generation per chat: two replies for the same
@@ -2005,35 +2340,85 @@ class Bridge:
                       and r[2].get("msg_id") != msg_id]
             if _fresh:
                 record["recent_context"] = _fresh[-8:]
-            system = str(self.cfg.get("deepseek_system_prompt") or "")
+            system = str(self.cfg.get("deepseek_system_prompt") or "") \
+                + self._feature_prompt_suffix()
             user_text, roster = self._build_generation_context(record)
-            payload = json.dumps({
-                "model": str(self.cfg.get("deepseek_model") or "deepseek-chat"),
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user_text},
-                ],
-            }, ensure_ascii=False).encode("utf-8")
+            messages = [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user_text},
+            ]
             reply = ""
             try:
-                _key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
-                if not _key:
-                    raise RuntimeError("DEEPSEEK_API_KEY not set")
-                async with httpx.AsyncClient(timeout=90) as _client:
-                    _resp = await _client.post(
-                        "https://api.deepseek.com/chat/completions",
-                        content=payload,
-                        headers={"Authorization": f"Bearer {_key}",
-                                 "Content-Type": "application/json"})
-                _data = _resp.json()
-                if _resp.status_code != 200:
-                    raise RuntimeError(f"deepseek http {_resp.status_code}")
-                reply = str(_data["choices"][0]["message"]["content"]).strip()
-                logger.info("deepseek usage for %s: %s", msg_id,
-                            json.dumps(_data.get("usage", {}))[:300])
+                _tools = WEB_TOOLS if self.cfg.get(
+                    "web_tools_enabled", True) else None
+                _max_rounds = max(0, int(self.cfg.get(
+                    "web_tool_max_rounds", 3)))
+                for _round in range(_max_rounds + 1):
+                    _message = await self._deepseek_chat(
+                        messages,
+                        tools=_tools if _round < _max_rounds else None)
+                    _calls = _message.get("tool_calls") or []
+                    if not _calls:
+                        reply = str(
+                            _message.get("content") or "").strip()
+                        break
+                    record["used_web_tools"] = True
+                    messages.append({
+                        "role": "assistant",
+                        "content": _message.get("content") or "",
+                        "tool_calls": _calls,
+                    })
+                    for _call in _calls:
+                        _fn = (_call.get("function") or {})
+                        try:
+                            _args = json.loads(
+                                _fn.get("arguments") or "{}")
+                        except Exception:
+                            _args = {}
+                        logger.info(
+                            "web tool %s args=%s for %s",
+                            _fn.get("name"),
+                            json.dumps(_args, ensure_ascii=False)[:200],
+                            msg_id)
+                        _result = await asyncio.to_thread(
+                            run_web_tool, str(_fn.get("name") or ""),
+                            _args, self.cfg)
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": _call.get("id") or "",
+                            "content": _result,
+                        })
             except Exception as _exc:
                 logger.warning("deepseek reply failed for %s: %s", msg_id, _exc)
+            # Memory / self-silence markers: apply, never send.
+            reply, _new_memories, _silence_minutes = \
+                extract_markers(reply)
+            if self.cfg.get("memory_enabled", True):
+                _scope = (f"group:{record['group_openid']}"
+                          if record.get("group_openid")
+                          else f"user:{record.get('user_openid') or ''}")
+                for _fact in _new_memories:
+                    if self.memories.add(
+                            _scope, _fact,
+                            max_items=int(self.cfg.get(
+                                "memory_max_items", 200)),
+                            ttl_days=float(self.cfg.get(
+                                "memory_ttl_days", 180)),
+                            source="model"):
+                        logger.info("memory stored in %s: %s",
+                                    _scope, _fact[:80])
+            if _silence_minutes is not None and self.cfg.get(
+                    "silence_enabled", True):
+                _minutes = _silence_minutes or int(self.cfg.get(
+                    "silence_default_minutes", 10))
+                _minutes = max(1, min(_minutes, int(self.cfg.get(
+                    "silence_max_minutes", 120))))
+                self.silence.set(_chat, _minutes, reason="model marker")
+                logger.info("self-silence set %d min in %s (model)",
+                            _minutes, _chat)
             if not reply:
+                if _new_memories or _silence_minutes is not None:
+                    return  # marker-only reply: nothing to say
                 reply = "唔，刚才走神了没接上，再说一次喵"
             # Numbered @ marker first (polish would mangle 【@2】),
             # then polish.  Unmatched marker -> silently no @; the
