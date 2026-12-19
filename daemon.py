@@ -115,6 +115,7 @@ from admin import AdminFacade, AdminServer, ensure_token
 from features import (
     MemoryStore, ModerationDetector, SilenceStore, WEB_TOOLS,
     extract_markers, parse_memory_command, parse_silence_command,
+    strip_null_leak,
     parse_unsilence_command, run_web_tool,
 )
 
@@ -1707,10 +1708,17 @@ class Bridge:
                 "之后这段时间你完全不说话；不用每次都用。")
         if self.cfg.get("web_tools_enabled", True):
             parts.append(
-                "你能上网：有web_search和web_fetch工具。被问到学术"
-                "问题、事实、新闻、链接内容，或你不确定时，认真查"
-                "了再答，不要回避、不要瞎编；闲聊扯淡不用查。查到"
-                "的东西用自己的话简短说，别贴大段原文，别提工具。")
+                "你能上网：web_fetch相当于无头浏览器，你自己决定去"
+                "哪查、自己拼地址直达（如萌娘百科zh.moegirl.org.cn/词条、"
+                "维基zh.wikipedia.org/wiki/词条、百度百科baike.baidu.com/item/词条、"
+                "官网、论坛）；不知道确切地址时先web_search找入口再fetch详情。"
+                "被问到学术问题、事实、新闻、链接内容，或你不确定时，先查证再答，"
+                "不要回避不要瞎编。搜索靠关键词：首选用户说话的语言；搜不到就按语义"
+                "判断来源的母语换语言重试——日本漫画/游戏/动画/声优优先日文原名或"
+                "罗马字，欧美作品用英文原名；角色名搜不到换作品名、原名、罗马字。"
+                "别无理由乱换不相干的语言。一次查不到换关键词、换站点重试，"
+                "不要一次失败就放弃，更不要反问人家是不是打错字。闲聊扯淡不用查。"
+                "查到的用自己的话简短说，别贴大段原文，别提工具。")
         if self.cfg.get("moderation_enabled", True):
             parts.append(
                 "你是群管理员，能撤回违规成员的消息（系统自动判"
@@ -2222,7 +2230,7 @@ class Bridge:
         openers, @ only to people actually in context, short by
         default in group chat, catchphrase frequency cap."""
         import re as _re
-        text = reply.strip()
+        text = strip_null_leak(reply.strip())
         # Internal labels/markers must never leak (any name variant,
         # either paren style, 【@…】/【无】/tone tags).
         text = _strip_internal_markers(text)

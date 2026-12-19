@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import html
 import ipaddress
+import logging
 import json
 import os
 import re
@@ -77,6 +78,22 @@ _MEMORY_MARKER_RE = re.compile(r"\[\s*记住\s*[:：]\s*([^\]]{1,200})\]")
 _SILENCE_MARKER_RE = re.compile(r"\[\s*禁言\s*[:：]?\s*(\d{1,4})?\s*\]")
 
 
+_NULL_LEAK_RE = re.compile(
+    r"(?i)^\s*(?:null|none|undefined|nil|nan)(?![a-z])[\s:：,，。.!！?？\-—]*")
+_NULL_LINE_RE = re.compile(r"(?im)^\s*(?:null|none|undefined)\s*$")
+
+
+def strip_null_leak(text: str) -> str:
+    """Drop leaked null/None/undefined prefixes and standalone lines
+    (model/tool artifacts, e.g. a reply starting with 'null没搜到')."""
+    text = _NULL_LINE_RE.sub("", str(text or ""))
+    prev = None
+    while prev != text:
+        prev = text
+        text = _NULL_LEAK_RE.sub("", text, count=1)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
 def extract_markers(text: str) -> tuple:
     """Pull [记住:...] / [禁言:N] markers out of a model reply.
 
@@ -90,6 +107,7 @@ def extract_markers(text: str) -> tuple:
         silence = int(m.group(1)) if m.group(1) else 0  # 0 = default
     clean = _MEMORY_MARKER_RE.sub("", text or "")
     clean = _SILENCE_MARKER_RE.sub("", clean)
+    clean = strip_null_leak(clean)
     clean = re.sub(r"\n{3,}", "\n\n", clean).strip()
     return clean, memories, silence
 
@@ -343,6 +361,37 @@ def html_to_text(raw: str) -> str:
     return "\n".join(ln for ln in lines if ln)
 
 
+def decode_bytes(body: bytes, content_type: str = "") -> str:
+    """Decode page bytes: Content-Type charset -> HTML meta charset ->
+    utf-8 -> gb18030, picking whichever yields fewest replacement
+    chars, so Chinese GBK pages don't come back as mojibake."""
+    candidates = []
+    m = re.search(r"charset=([\w-]+)", content_type or "", re.I)
+    if m:
+        candidates.append(m.group(1))
+    head = body[:4096].decode("ascii", "ignore")
+    m = re.search(r"<meta[^>]+charset=[\"']?([\w-]+)", head, re.I)
+    if m:
+        candidates.append(m.group(1))
+    candidates += ["utf-8", "gb18030"]
+    best, best_bad = None, None
+    seen = set()
+    for enc in candidates:
+        enc = enc.lower().replace("gb2312", "gb18030").replace("gbk", "gb18030")
+        if enc in seen:
+            continue
+        seen.add(enc)
+        try:
+            text = body.decode(enc)
+            return text
+        except (LookupError, UnicodeDecodeError):
+            text = body.decode(enc, "replace") if enc != "utf-8" else body.decode("utf-8", "replace")
+            bad = text.count("\ufffd")
+            if best_bad is None or bad < best_bad:
+                best, best_bad = text, bad
+    return best or ""
+
+
 def web_fetch(url: str, *, timeout: float = 15,
               max_bytes: int = 512_000, max_chars: int = 6000,
               opener=None) -> str:
@@ -363,9 +412,9 @@ def web_fetch(url: str, *, timeout: float = 15,
                 current = validate_public_url(
                     urllib.parse.urljoin(current, location))
                 continue
-            raise FetchError(f"HTTP {exc.code}") from exc
+            raise FetchError(f"HTTP {exc.code} 访问 {current} 失败，换个地址或站点重试") from exc
         except Exception as exc:
-            raise FetchError(f"fetch failed: {exc}") from exc
+            raise FetchError(f"抓取 {current} 失败：{exc}（超时/连接问题可换站点重试）") from exc
         with resp:
             status = getattr(resp, "status", 200) or 200
             if status in (301, 302, 303, 307, 308):
@@ -374,26 +423,26 @@ def web_fetch(url: str, *, timeout: float = 15,
                     urllib.parse.urljoin(current, location))
                 continue
             if status != 200:
-                raise FetchError(f"HTTP {status}")
+                raise FetchError(f"HTTP {status} 访问 {current} 失败，换个地址或站点重试")
             ctype = (resp.headers.get("Content-Type") or "").lower()
             if ctype and not any(t in ctype for t in (
                     "text/", "json", "xml", "javascript")):
                 raise FetchError(f"unsupported content type: {ctype}")
             body = resp.read(max(1024, int(max_bytes)) + 1)
-        charset = "utf-8"
-        m = re.search(r"charset=([\w-]+)", ctype)
-        if m:
-            charset = m.group(1)
-        try:
-            raw = body.decode(charset, "replace")
-        except LookupError:
-            raw = body.decode("utf-8", "replace")
+        raw = decode_bytes(body, ctype)
         text = html_to_text(raw) if "<" in raw[:2000] else raw.strip()
         if not text:
-            raise FetchError("page had no extractable text")
-        return text[:max(500, int(max_chars))]
+            raise FetchError(
+                f"页面 {current} 没有可提取的正文（可能需要JS渲染或登录），"
+                "换一个页面或用web_search找其他来源")
+        limit = max(500, int(max_chars))
+        if len(text) > limit:
+            return text[:limit] + f"\n…（正文过长已截断，共{len(text)}字）"
+        return text
     raise FetchError("too many redirects")
 
+
+logger = logging.getLogger("qq-bridge")
 
 _DDG_RESULT_RE = re.compile(
     r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>'
@@ -401,65 +450,190 @@ _DDG_RESULT_RE = re.compile(
 _BING_RESULT_RE = re.compile(
     r'<h2[^>]*>\s*<a[^>]*href="(https?://[^"]+)"[^>]*>(.*?)</a>'
     r'(?:.*?<p[^>]*>(.*?)</p>)?', re.S)
+# Baidu: <h3 ...><a href="https://www.baidu.com/link?url=...">title</a>
+_BAIDU_RESULT_RE = re.compile(
+    r'<h3[^>]*>\s*<a[^>]*href="(https?://[^"]+)"[^>]*>(.*?)</a>'
+    r'(?:.*?(?:class="[^"]*(?:c-abstract|content-right)[^"]*"[^>]*>'
+    r'(.*?)</(?:span|div)>))?', re.S)
+# Sogou: <h3 class="vr-title"><a href="/link?url=..."> or direct
+_SOGOU_RESULT_RE = re.compile(
+    r'<h3[^>]*class="[^"]*vr-title[^"]*"[^>]*>\s*<a[^>]*'
+    r'href="([^"]+)"[^>]*>(.*?)</a>'
+    r'(?:.*?(?:class="[^"]*(?:str_info|text-layout|space-txt)'
+    r'[^"]*"[^>]*>(.*?)</(?:p|div)>))?', re.S)
+
+_SEARCH_PATTERNS = {
+    "duckduckgo": _DDG_RESULT_RE, "bing": _BING_RESULT_RE,
+    "cnbing": _BING_RESULT_RE, "baidu": _BAIDU_RESULT_RE,
+    "sogou": _SOGOU_RESULT_RE,
+}
 
 
 def _clean_snippet(raw: str) -> str:
-    return re.sub(r"\s+", " ", html.unescape(_TAG_RE.sub(" ", raw or ""))).strip()
+    return re.sub(r"\s+", " ",
+                  html.unescape(_TAG_RE.sub(" ", raw or ""))).strip()
 
 
 def parse_search_results(raw_html: str, engine: str,
                          limit: int = 5) -> list:
-    pattern = _DDG_RESULT_RE if engine == "duckduckgo" else _BING_RESULT_RE
+    pattern = _SEARCH_PATTERNS.get(engine, _BING_RESULT_RE)
     out = []
     for m in pattern.finditer(raw_html or ""):
         url = html.unescape(m.group(1))
-        # DuckDuckGo wraps targets in /l/?uddg=<encoded>
-        if "uddg=" in url:
+        if "uddg=" in url:  # DuckDuckGo redirect wrapper
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
             url = (qs.get("uddg") or [url])[0]
+        if url.startswith("/"):  # sogou relative redirect
+            url = "https://www.sogou.com" + url
         title = _clean_snippet(m.group(2))
-        snippet = _clean_snippet(m.group(3) or "")
+        snippet = _clean_snippet(m.group(3) or "")[:300]
         if url.startswith("http") and title:
             out.append({"title": title, "url": url,
-                        "snippet": snippet})
+                        "snippet": snippet, "source": engine})
         if len(out) >= limit:
             break
     return out
 
 
+def parse_mediawiki_results(raw_json: str, source: str,
+                            base_url: str, limit: int = 5) -> list:
+    """MediaWiki generator=search + extracts JSON (Moegirl/Wikipedia)."""
+    try:
+        data = json.loads(raw_json or "{}")
+    except Exception:
+        return []
+    pages = ((data.get("query") or {}).get("pages") or {})
+    items = pages.values() if isinstance(pages, dict) else pages
+    out = []
+    for page in sorted(items, key=lambda x: x.get("index", 99)):
+        title = str(page.get("title") or "").strip()
+        if not title:
+            continue
+        url = page.get("fullurl") or (
+            base_url + "/wiki/"
+            + urllib.parse.quote(title.replace(" ", "_")))
+        snippet = re.sub(r"\s+", " ",
+                         str(page.get("extract") or "")).strip()[:300]
+        out.append({"title": title, "url": url, "snippet": snippet,
+                    "source": source})
+        if len(out) >= limit:
+            break
+    return out
+
+
+_QUERY_STOP = ("是什么", "是谁", "什么是", "怎么样", "怎么", "为什么",
+               "角色", "声优", "介绍", "资料", "百科", "意思")
+
+
+def _query_terms(query: str) -> list:
+    q = re.sub(r'["“”\'‘’]', " ", str(query or ""))
+    for stop in _QUERY_STOP:
+        q = q.replace(stop, " ")
+    terms = [t for t in re.split(r"[\s,，、/]+", q) if len(t) >= 2]
+    return terms or [str(query or "").strip()]
+
+
+def _relevance(result: dict, terms: list) -> float:
+    title, snippet = result["title"].lower(), result["snippet"].lower()
+    score = 0.0
+    for term in terms:
+        t = term.lower()
+        if t in title:
+            score += 10 + len(t)
+        if t in snippet:
+            score += 4 + len(t) * 0.5
+        # partial credit: character bigrams (Chinese names split up
+        # by search engines still rank above unrelated junk)
+        grams = {t[i:i + 2] for i in range(len(t) - 1)}
+        if grams:
+            score += 3 * len([g for g in grams if g in title]) / len(grams)
+            score += 1.5 * len([g for g in grams
+                                if g in snippet]) / len(grams)
+    if result["source"] in ("moegirl", "wikipedia"):
+        score += 2  # encyclopedia hit on a name query is usually it
+    return score
+
+
+def _search_sources(query: str) -> list:
+    q = urllib.parse.quote_plus(query)
+    wiki = ("action=query&generator=search&gsrsearch={q}&gsrlimit=5"
+            "&prop=extracts|info&exintro=1&explaintext=1&exchars=300"
+            "&inprop=url&format=json")
+    return [
+        ("moegirl", "https://zh.moegirl.org.cn/api.php?"
+         + wiki.format(q=q), "mediawiki", "https://zh.moegirl.org.cn"),
+        ("wikipedia", "https://zh.wikipedia.org/w/api.php?"
+         + wiki.format(q=q), "mediawiki", "https://zh.wikipedia.org"),
+        ("cnbing", f"https://cn.bing.com/search?q={q}&setlang=zh-CN",
+         "html", ""),
+        ("baidu", f"https://www.baidu.com/s?wd={q}", "html", ""),
+        ("sogou", f"https://www.sogou.com/web?query={q}", "html", ""),
+        ("duckduckgo", f"https://html.duckduckgo.com/html/?q={q}",
+         "html", ""),
+    ]
+
+
 def web_search(query: str, *, timeout: float = 15, limit: int = 5,
                fetcher=None) -> str:
-    """Keyless search: DuckDuckGo HTML first, Bing as fallback.
-    Returns a compact text block for the model, or raises FetchError."""
+    """Keyless multi-source search, Chinese sources first.
+
+    Moegirl + Chinese Wikipedia APIs, cn.bing, Baidu, Sogou and
+    DuckDuckGo are queried in parallel, merged, deduped and ranked
+    by query-term relevance — a single engine's junk for obscure
+    Chinese names (the 三咲泉 incident) no longer poisons the reply.
+    Every search is logged: query, per-source counts, top titles."""
     query = str(query or "").strip()[:200]
     if not query:
         raise FetchError("empty query")
-    # web_fetch strips tags, so search needs the raw HTML: use a
-    # dedicated raw fetch unless a test fetcher is injected.
     raw_fetch = fetcher or (lambda u: _raw_fetch(u, timeout=timeout))
-    engines = [
-        ("duckduckgo",
-         "https://html.duckduckgo.com/html/?q="
-         + urllib.parse.quote_plus(query)),
-        ("bing", "https://www.bing.com/search?q="
-         + urllib.parse.quote_plus(query)),
-    ]
-    errors = []
-    for engine, url in engines:
+    per_source = max(3, int(limit))
+
+    def fetch_one(spec):
+        name, url, kind, base = spec
         try:
-            results = parse_search_results(raw_fetch(url), engine, limit)
+            raw = raw_fetch(url)
+            results = (parse_mediawiki_results(raw, name, base,
+                                               per_source)
+                       if kind == "mediawiki"
+                       else parse_search_results(raw, name, per_source))
+            return name, results, ""
         except Exception as exc:
-            errors.append(f"{engine}: {exc}")
-            continue
-        if results:
-            lines = [f"搜索「{query}」的结果："]
-            for i, r in enumerate(results, 1):
-                lines.append(f"{i}. {r['title']}\n   {r['url']}"
-                             + (f"\n   {r['snippet']}" if r["snippet"]
-                                else ""))
-            return "\n".join(lines)[:6000]
-        errors.append(f"{engine}: no results")
-    raise FetchError("search failed (" + "; ".join(errors) + ")")
+            return name, [], str(exc)[:120]
+
+    from concurrent.futures import ThreadPoolExecutor
+    sources = _search_sources(query)
+    with ThreadPoolExecutor(max_workers=len(sources)) as pool:
+        fetched = list(pool.map(fetch_one, sources))
+
+    terms = _query_terms(query)
+    merged, seen = [], set()
+    counts = {}
+    for name, results, err in fetched:
+        counts[name] = len(results) if not err else f"err:{err}"
+        for r in results:
+            key = re.sub(r"[?#].*$", "", r["url"]).rstrip("/").lower()
+            title_key = re.sub(r"\s+", "", r["title"].lower())
+            if key in seen or title_key in seen:
+                continue
+            seen.add(key)
+            seen.add(title_key)
+            r["score"] = _relevance(r, terms)
+            merged.append(r)
+    merged.sort(key=lambda r: r["score"], reverse=True)
+    # Drop zero-relevance junk when anything relevant exists.
+    relevant = [r for r in merged if r["score"] > 0]
+    results = (relevant or merged)[:max(1, int(limit))]
+    logger.info(
+        "web_search query=%r sources=%s returned=%d top=%s",
+        query, counts, len(results),
+        [f"{r['source']}:{r['title'][:40]}" for r in results[:3]])
+    if not results:
+        raise FetchError(f"search failed (sources={counts})")
+    lines = [f"搜索「{query}」的结果："]
+    for i, r in enumerate(results, 1):
+        lines.append(f"{i}. [{r['source']}] {r['title']}\n   {r['url']}"
+                     + (f"\n   {r['snippet']}" if r["snippet"] else ""))
+    return "\n".join(lines)[:6000]
 
 
 def _raw_fetch(url: str, *, timeout: float = 15,
@@ -473,7 +647,8 @@ def _raw_fetch(url: str, *, timeout: float = 15,
     })
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         body = resp.read(max_bytes + 1)
-    return body.decode("utf-8", "replace")
+        ctype = resp.headers.get("Content-Type") or ""
+    return decode_bytes(body, ctype)
 
 
 WEB_TOOLS = [
@@ -481,13 +656,17 @@ WEB_TOOLS = [
         "type": "function",
         "function": {
             "name": "web_search",
-            "description": "搜索互联网，返回标题/链接/摘要。需要查证"
-                           "事实、新闻、学术问题或你不确定的事时用。",
+            "description": "搜索互联网找入口，返回标题/链接/摘要。"
+                           "不知道确切网址时先用它找到页面，再用"
+                           "web_fetch打开详情。关键词首选用户说话的语言；"
+                           "搜不到按来源母语换语言重试：日本漫画/游戏/"
+                           "动画/声优用日文原名或罗马字，欧美作品用英文"
+                           "原名；角色名搜不到换作品名。别乱换不相干语言。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string",
-                              "description": "搜索关键词"},
+                              "description": "搜索关键词，首选用户语言，搜不到换来源母语的原名/罗马字"},
                 },
                 "required": ["query"],
             },
@@ -497,13 +676,18 @@ WEB_TOOLS = [
         "type": "function",
         "function": {
             "name": "web_fetch",
-            "description": "抓取一个公开网页并返回正文文本。群友发了"
-                           "链接、或搜索结果需要看详情时用。",
+            "description": "相当于无头浏览器：打开你自己决定的任意"
+                           "公开网页并返回正文。查资料时自己拼地址直达，"
+                           "如萌娘百科 https://zh.moegirl.org.cn/词条、"
+                           "维基 https://zh.wikipedia.org/wiki/词条、"
+                           "百度百科 https://baike.baidu.com/item/词条，"
+                           "或官网/论坛/搜索引擎结果页。失败就换地址、"
+                           "换站点重试，不要一次失败就放弃。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string",
-                            "description": "http/https 网页地址"},
+                            "description": "你自己拼的完整http/https地址，中文词条可直接写中文"},
                 },
                 "required": ["url"],
             },

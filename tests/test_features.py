@@ -19,9 +19,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from features import (  # noqa: E402
     FetchError, MemoryStore, ModerationDetector, SilenceStore,
     extract_markers, html_to_text, parse_memory_command,
-    parse_search_results, parse_silence_command,
+    parse_mediawiki_results, parse_search_results,
+    parse_silence_command, strip_null_leak,
     parse_unsilence_command, run_web_tool, validate_public_url,
-    web_fetch, web_search,
+    web_fetch, web_search, decode_bytes,
 )
 
 PASS = 0
@@ -154,8 +155,56 @@ def test_web():
             "<p>摘要B</p>")
     res = parse_search_results(bing, "bing")
     check("bing parse", res and res[0]["title"] == "标题B")
-    out = web_search("测试", fetcher=lambda u: ddg)
-    check("web_search format", "标题A" in out and "example.com/a" in out)
+    # multi-source merge: moegirl/wiki APIs + cnbing/baidu/sogou/ddg
+    import json as _json
+    moegirl = _json.dumps({"query": {"pages": {"1": {
+        "index": 1, "title": "三咲泉",
+        "fullurl": "https://zh.moegirl.org.cn/三咲泉",
+        "extract": "三咲泉是某作品的角色，声优为某某。"}}}})
+    baidu = ('<h3 class="t"><a href="https://www.baidu.com/link?url=x">'
+             '三咲泉_百度百科</a></h3>'
+             '<span class="c-abstract">三咲泉介绍摘要</span>')
+    sogou = ('<h3 class="vr-title"><a href="/link?url=y">无关垃圾</a></h3>'
+             '<p class="str_info">完全不相关的内容</p>')
+    def fake_fetch(url):
+        if "moegirl" in url:
+            return moegirl
+        if "wikipedia" in url:
+            return "{}"
+        if "baidu" in url:
+            return baidu
+        if "sogou" in url:
+            return sogou
+        if "cn.bing" in url:
+            return bing.replace("标题B", "三咲泉 角色图鉴")
+        return ddg
+    out = web_search("三咲泉 是什么", fetcher=fake_fetch)
+    check("web_search multisource format",
+          "三咲泉" in out and "moegirl" in out)
+    check("web_search relevance junk dropped",
+          "无关垃圾" not in out)
+    check("web_search moegirl ranked first",
+          out.index("[moegirl]") < out.index("[baidu]"))
+    res = parse_mediawiki_results(moegirl, "moegirl",
+                                  "https://zh.moegirl.org.cn")
+    check("mediawiki parse", res and res[0]["title"] == "三咲泉"
+          and "声优" in res[0]["snippet"])
+    res = parse_search_results(baidu, "baidu")
+    check("baidu parse", res and "百度百科" in res[0]["title"])
+    res = parse_search_results(sogou, "sogou")
+    check("sogou parse", res and res[0]["url"].startswith(
+        "https://www.sogou.com/"))
+    # null leak stripping
+    check("null prefix stripped",
+          strip_null_leak("null没搜到诶") == "没搜到诶")
+    check("None line stripped",
+          strip_null_leak("None\n你好喵") == "你好喵")
+    check("undefined stripped",
+          strip_null_leak("undefined: 结果如下") == "结果如下")
+    check("null inside kept",
+          strip_null_leak("这个值是 null 哦") == "这个值是 null 哦")
+    clean, _, _ = extract_markers("null没搜到诶喵")
+    check("extract_markers strips null", clean == "没搜到诶喵")
     # tool dispatch errors degrade to text
     out = run_web_tool("web_fetch", {"url": "http://127.0.0.1/"}, {})
     check("tool error as text", "失败" in out)
@@ -207,7 +256,36 @@ def test_daemon_wiring():
                       / "config.json").read_text(encoding="utf-8"))
     for key in cfg:
         check(f"config key wired: {key}", f'"{key}"' in daemon_src)
+    # keyword-search prompt guidance consistent in all three places
+    features_src = (Path(__file__).parent.parent / "features.py").read_text(
+        encoding="utf-8")
+    for label, text in [("config prompt", cfg["deepseek_system_prompt"]),
+                        ("daemon prompt", daemon_src),
+                        ("tool description", features_src)]:
+        check(f"{label}: user language first", "首选用户" in text)
+        check(f"{label}: native-language retry",
+              "日文原名" in text and "英文" in text and "罗马字" in text)
 
+
+def test_decode():
+    gbk = "<html><head><meta charset=gbk></head><body>三咲泉是角色</body></html>".encode("gbk")
+    check("decode meta gbk", "三咲泉是角色" in decode_bytes(gbk, "text/html"))
+    check("decode ctype gb2312", "中文测试" in decode_bytes("中文测试".encode("gb2312"), "text/html; charset=gb2312"))
+    check("decode gb18030 fallback no header", "没有编码声明的中文" in decode_bytes("没有编码声明的中文".encode("gb18030"), "text/html"))
+    check("decode utf8", "三咲泉" in decode_bytes("三咲泉".encode(), "text/html; charset=utf-8"))
+    # web_fetch truncation marker + gbk page via mock
+    class R:
+        status=200; headers={"Content-Type":"text/html"}
+        def read(self,n=-1): return ("<html><body>"+"长"*2000+"</body></html>").encode("gb18030")
+        def __enter__(self): return self
+        def __exit__(self,*a): pass
+    import features as F
+    orig=F._host_is_public; F._host_is_public=lambda h: True
+    try:
+        out=web_fetch("https://example.com/", opener=lambda req,timeout=15: R(), max_chars=600)
+        check("web_fetch gbk + truncation marker", "长" in out and "已截断" in out)
+    finally:
+        F._host_is_public=orig
 
 def main():
     with tempfile.TemporaryDirectory() as tmp:
@@ -215,6 +293,7 @@ def main():
         test_silence(tmp)
     test_markers_and_commands()
     test_web()
+    test_decode()
     test_moderation()
     test_daemon_wiring()
     print(f"\nALL {PASS} CHECKS PASSED")
