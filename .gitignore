@@ -1,0 +1,17 @@
+.env
+credentials.env
+state/
+logs/
+inbox/
+outbox/
+events/
+actions/
+proactive/
+done/
+backups/
+.venv/
+.venv-decision/
+__pycache__/
+*.pyc
+*.zip
+deploy_key*
