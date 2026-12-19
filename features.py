@@ -9,11 +9,22 @@ SDK, httpx, or any model weights.
 
 Design notes
 ------------
-Memory     : state/memories.json, scoped per group / per user.  The
-             model stores facts by emitting ``[记住:...]`` markers
-             (stripped before sending); members can also say
-             「记住xxx」.  Relevant memories are injected into the
-             generation context.  Deduped, capped, expiring.
+Memory     : state/memories.json, scoped per group / per user.  A
+             first-class built-in tool (memory_save / memory_recall
+             via DeepSeek function calling, same level as the web
+             tools): the model decides what to save and what it has
+             forgotten.  ``[记住:...]`` markers, member 「记住xxx」
+             commands and relevant-memory injection stay as fallback.
+             Deduped, capped, expiring.  Entries bind the speaker's
+             openid (injected by tool dispatch, never typed by the
+             model) + an oid-xxxxxx tag: nicknames change and
+             collide, openid is how she tells people apart.
+Identity   : state/identities.json label registry extended with
+             "_profiles": per-person nickname history, message
+             count, first/last seen, bot's call name.  Long-term
+             observation, not one-shot guessing: the generation
+             context carries the current speaker's identity card
+             so she reviews who she is talking to every round.
 Silence    : state/silence.json, per chat.  The model emits
              ``[禁言:N]`` (minutes) or a member commands it; while
              active the bot is completely silent in that chat, @
@@ -22,6 +33,10 @@ Web tools  : DeepSeek function calling (tools parameter) with
              web_fetch(url) / web_search(query).  SSRF-guarded:
              http/https only, host must resolve to public addresses,
              redirects re-validated, size/time capped.
+Timezone   : context timestamps (YYYY-MM-DD HH:MM, 24h) in an
+             explicit zone (default Asia/Shanghai, never the system
+             zone); the model can switch a chat's zone itself with
+             the set_timezone tool (state/timezone.json, per chat).
 Moderation : every group message is screened.  Layers, cheapest
              first: (1) built-in + config sensitive-word list,
              (2) optional TinyBERT-style text-classification model
@@ -52,8 +67,14 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Any, Optional
+
+logger = logging.getLogger("qq-bridge")
+
 
 # ── shared JSON state helpers ─────────────────────────────────────────
 
@@ -74,8 +95,11 @@ def _write_json_atomic(path: Path, obj) -> None:
 
 # ── memory ────────────────────────────────────────────────────────────
 
-_MEMORY_MARKER_RE = re.compile(r"\[\s*记住\s*[:：]\s*([^\]]{1,200})\]")
-_SILENCE_MARKER_RE = re.compile(r"\[\s*禁言\s*[:：]?\s*(\d{1,4})?\s*\]")
+_MEMORY_MARKER_RE = re.compile(
+    r"[\[【]\s*记住\s*[:：]\s*([^\]】\n]{1,200}?)\s*(?:[\]】]|$)",
+    re.M)
+_SILENCE_MARKER_RE = re.compile(
+    r"[\[【]\s*禁言\s*[:：]?\s*(\d{1,4})?\s*(?:[\]】]|$)", re.M)
 
 
 _NULL_LEAK_RE = re.compile(
@@ -116,15 +140,133 @@ def _norm_memory(text: str) -> str:
     return re.sub(r"[\s，。！？!?、,.~～…]+", "", str(text or "")).lower()
 
 
-class MemoryStore:
-    """state/memories.json: {scope: [{text, at, expires_at, source}]}.
+def _memory_similar(a: str, b: str) -> bool:
+    """Near-duplicate facts (one contains the other, or bigram
+    Jaccard >= 0.8) count as the same memory."""
+    if not a or not b:
+        return False
+    if min(len(a), len(b)) >= 6 and (a in b or b in a):
+        return True
+    ga = {a[i:i + 2] for i in range(len(a) - 1)}
+    gb = {b[i:i + 2] for i in range(len(b) - 1)}
+    if not ga or not gb:
+        return False
+    return len(ga & gb) / len(ga | gb) >= 0.8
 
-    Scope is ``group:<group_openid>`` for shared group facts and
-    ``user:<openid>`` for per-person facts.  Caps and TTL come from
-    config at call time so hot-reloaded values apply immediately."""
+
+# Category tags auto-added when the model supplies none (or merged
+# with the model's own tags, e.g. person names).
+_MEMORY_TAG_RULES = [
+    ("喜好", ("喜欢", "不喝", "不吃", "讨厌", "怕辣", "爱喝", "爱吃",
+              "最爱", "不喜欢", "过敏")),
+    ("约定", ("约定", "说好", "答应", "一起", "周五", "周六", "周日",
+              "明天", "下周", "开黑", "聚餐")),
+    ("日子", ("生日", "考试", "纪念日", "节日", "面试", "答辩")),
+    ("梗", ("梗", "群里都说", "外号")),
+    ("关系", ("朋友", "对象", "女友", "男友", "同桌", "室友", "cp")),
+    ("状态", ("最近", "在忙", "熬夜", "加班", "心情", "累", "生病",
+              "胃不好", "失眠")),
+]
+
+
+def _clean_tags(tags) -> list:
+    out = []
+    if isinstance(tags, str):
+        tags = re.split(r"[,，、/\s]+", tags)
+    for tag in tags or []:
+        tag = re.sub(r"\s+", "", str(tag or "")).strip("#")[:12]
+        if tag and tag not in out:
+            out.append(tag)
+        if len(out) >= 6:
+            break
+    return out
+
+
+def _auto_tags(text: str) -> list:
+    return [tag for tag, words in _MEMORY_TAG_RULES
+            if any(w in text for w in words)]
+
+
+def _activity_bonus(entry: dict, now: float) -> float:
+    """Active memories rank higher: often-used and recently-used
+    facts surface first; long-unused ones sink but are not deleted
+    (their TTL is renewed whenever they are used again)."""
+    uses = min(int(entry.get("uses") or 0), 10)
+    last = float(entry.get("last_used") or entry.get("at") or now)
+    idle_days = max(0.0, (now - last) / 86400)
+    return uses * 0.3 + max(0.0, 2.0 - idle_days * 0.1)
+
+
+def _confidence_for_source(source: str) -> float:
+    """Provenance confidence: a member explicitly saying 记住 or a
+    correction (update) is ground truth; the bot's own tool save is
+    strong; a passive [记住:] marker is weakest."""
+    s = str(source or "")
+    if s.startswith("command") or s.startswith("tool-update"):
+        return 1.0
+    if s.startswith("tool"):
+        return 0.85
+    if s.startswith("model"):
+        return 0.75
+    return 0.8
+
+
+def openid_short(openid: str) -> str:
+    """Stable short code for an openid, e.g. oid-4B5D8F.  Shown to
+    the model (identity card / recall annotation / memory tag) so
+    it can tell same-nickname people apart without the full id
+    flooding the prompt; the full openid stays in the entry."""
+    oid = str(openid or "").strip()
+    return f"oid-{oid[:6]}" if oid else ""
+
+
+def _oid_tag(openid: str) -> str:
+    return openid_short(openid)
+
+
+class MemoryStore:
+    """state/memories.json: {scope: [entry, ...]} — this file is
+    also the export format (plain JSON, self-describing fields).
+
+    Entry: {id, text, at, expires_at, source, confidence, tags,
+    uses, last_used, status, supersedes/superseded_by} where status
+    is "active", "superseded" (replaced by memory_update) or
+    "deleted" (soft-deleted by memory_forget); non-active entries
+    are kept as history, never injected/recalled.  Retrieval is
+    hybrid: keyword bigrams + tags + recency + activity +
+    confidence re-ranking (no embeddings/SQLite at this scale).
+    Scope is ``group:<group_openid>`` / ``user:<openid>``.  Caps
+    and TTL come from config at call time.  Counters for recall
+    hit-rate / update / forget live in state/memory_stats.json."""
 
     def __init__(self, state_dir: Path) -> None:
-        self.path = Path(state_dir) / "memories.json"
+        self.state_dir = Path(state_dir)
+        self.path = self.state_dir / "memories.json"
+        self.stats_path = self.state_dir / "memory_stats.json"
+
+    def bump_stat(self, key: str, amount: int = 1) -> None:
+        """Evaluation counters (recall hits/misses, saves, updates,
+        forgets) — queryable in memory_stats.json and the log."""
+        try:
+            stats = _read_json(self.stats_path, {})
+            if not isinstance(stats, dict):
+                stats = {}
+            stats[key] = int(stats.get(key) or 0) + amount
+            stats["updated_at"] = time.time()
+            _write_json_atomic(self.stats_path, stats)
+            logger.info("memory stats %s=%d (recall hit-rate %s)",
+                        key, stats[key],
+                        self._hit_rate(stats))
+        except Exception:
+            logger.debug("memory stats bump failed", exc_info=True)
+
+    @staticmethod
+    def _hit_rate(stats: dict) -> str:
+        hits = int(stats.get("recall_hits") or 0)
+        misses = int(stats.get("recall_misses") or 0)
+        if hits + misses == 0:
+            return "n/a"
+        return f"{hits}/{hits + misses}"
 
     def _load(self) -> dict:
         data = _read_json(self.path, {})
@@ -136,36 +278,146 @@ class MemoryStore:
                 if isinstance(e, dict) and e.get("text")
                 and float(e.get("expires_at") or 0) > now]
 
+    @staticmethod
+    def _ensure_fields(data: dict) -> bool:
+        """Backfill id/tags/uses/last_used/status on legacy entries."""
+        changed = False
+        for entries in data.values():
+            if not isinstance(entries, list):
+                continue
+            for e in entries:
+                if not isinstance(e, dict):
+                    continue
+                if not e.get("id"):
+                    e["id"] = uuid.uuid4().hex[:8]
+                    changed = True
+                if not isinstance(e.get("tags"), list):
+                    e["tags"] = _auto_tags(str(e.get("text") or ""))
+                    changed = True
+                if "uses" not in e:
+                    e["uses"] = 0
+                    changed = True
+                if "last_used" not in e:
+                    e["last_used"] = float(e.get("at") or 0)
+                    changed = True
+                if not e.get("status"):
+                    e["status"] = "active"
+                    changed = True
+                if "confidence" not in e:
+                    e["confidence"] = _confidence_for_source(
+                        str(e.get("source") or ""))
+                    changed = True
+                if e.get("openid") and not e.get("openid_short"):
+                    e["openid_short"] = openid_short(e["openid"])
+                    changed = True
+        return changed
+
+    @staticmethod
+    def _touch(entry: dict, now: float, ttl_days: float) -> None:
+        """Mark used: activity up, TTL renewed (active memories
+        live longer; unused ones sink in ranking, not deleted)."""
+        entry["uses"] = int(entry.get("uses") or 0) + 1
+        entry["last_used"] = now
+        entry["expires_at"] = now + max(1.0, float(ttl_days)) * 86400
+
+    @staticmethod
+    def _is_active(entry: dict) -> bool:
+        return entry.get("status") not in ("superseded", "deleted")
+
     def add(self, scope: str, text: str, *, max_items: int = 200,
-            ttl_days: float = 180, source: str = "",
+            ttl_days: float = 180, source: str = "", tags=None,
+            openid: str = "", nickname: str = "",
+            union_openid: str = "",
             now: Optional[float] = None) -> bool:
-        """Store one memory.  False when empty or a duplicate."""
+        """Store one memory.  False when empty or a duplicate.
+        Tags: model's own (person/category) merged with auto tags.
+        ``openid`` binds the entry to a person (injected by the
+        dispatcher from the current speaker, never model-typed);
+        the oid-xxxxxx tag rides along for recall filtering."""
         text = re.sub(r"\s+", " ", str(text or "")).strip()[:200]
         if not scope or len(text) < 2:
             return False
         now = time.time() if now is None else now
         data = self._load()
+        self._ensure_fields(data)
         entries = self._prune(data.get(scope, []), now)
+        openid = str(openid or "").strip()
+        merged_tags = _clean_tags(
+            ([_oid_tag(openid)] if openid else [])
+            + _clean_tags(tags) + _auto_tags(text))
         key = _norm_memory(text)
-        if any(_norm_memory(e["text"]) == key for e in entries):
-            return False
+        for e in entries:
+            if not self._is_active(e):
+                continue
+            # Same words about two different people are two
+            # memories: never consolidate across openids, or the
+            # second person's fact silently becomes the first's.
+            if openid and e.get("openid") \
+                    and e["openid"] != openid:
+                continue
+            other = _norm_memory(e["text"])
+            if other == key or _memory_similar(key, other):
+                # Consolidation: same fact again strengthens the
+                # existing memory (confidence + activity), one copy.
+                e["at"] = now
+                if openid and not e.get("openid"):
+                    e["openid"] = openid
+                    e["openid_short"] = openid_short(openid)
+                if union_openid and not e.get("union_openid"):
+                    e["union_openid"] = str(union_openid)
+                if nickname and not e.get("nickname"):
+                    e["nickname"] = str(nickname)[:40]
+                e["tags"] = _clean_tags(
+                    list(e.get("tags") or []) + merged_tags)
+                e["confidence"] = min(
+                    1.0, max(float(e.get("confidence") or 0),
+                             _confidence_for_source(source)) + 0.05)
+                self._touch(e, now, ttl_days)
+                data[scope] = entries
+                _write_json_atomic(self.path, data)
+                self.bump_stat("saves_duplicate")
+                logger.info("memory duplicate refreshed in %s: %s",
+                            scope, text[:80])
+                return False
         entries.append({
+            "id": uuid.uuid4().hex[:8],
             "text": text, "at": now,
             "expires_at": now + max(1.0, float(ttl_days)) * 86400,
             "source": str(source or "")[:40],
+            "confidence": _confidence_for_source(source),
+            "tags": merged_tags, "uses": 0, "last_used": now,
+            "status": "active",
+            "openid": openid,
+            "openid_short": openid_short(openid),
+            "union_openid": str(union_openid or ""),
+            "nickname": str(nickname or "")[:40],
         })
         data[scope] = entries[-max(1, int(max_items)):]
         _write_json_atomic(self.path, data)
+        self.bump_stat("saves")
+        logger.info("memory stored in %s (%s) tags=%s: %s",
+                    scope, source or "-", merged_tags, text[:80])
         return True
 
     def relevant(self, scopes: list, query: str, *, limit: int = 8,
+                 recent: int = 3, ttl_days: float = 180,
                  now: Optional[float] = None) -> list:
-        """Memories for these scopes, best first: keyword overlap with
-        the current message, then recency.  Expired entries are
-        dropped (and the file rewritten) on read."""
+        return [e["text"] for e in self.relevant_entries(
+            scopes, query, limit=limit, recent=recent,
+            ttl_days=ttl_days, now=now)]
+
+    def relevant_entries(self, scopes: list, query: str, *,
+                         limit: int = 8, recent: int = 3,
+                         ttl_days: float = 180,
+                         now: Optional[float] = None) -> list:
+        """Memories for these scopes: keyword-overlap + activity
+        matches first, with up to ``recent`` slots guaranteed for
+        the newest memories.  Superseded entries never surface.
+        Injected memories count as used: activity refreshed and
+        TTL renewed.  Expired entries are dropped on read."""
         now = time.time() if now is None else now
         data = self._load()
-        changed = False
+        changed = self._ensure_fields(data)
         pool: list = []
         for scope in scopes:
             raw = data.get(scope, [])
@@ -173,12 +425,7 @@ class MemoryStore:
             if len(kept) != len(raw):
                 data[scope] = kept
                 changed = True
-            pool.extend(kept)
-        if changed:
-            try:
-                _write_json_atomic(self.path, data)
-            except Exception:
-                pass
+            pool.extend(e for e in kept if self._is_active(e))
         q = _norm_memory(query)
         qgrams = {q[i:i + 2] for i in range(len(q) - 1)}
 
@@ -186,24 +433,262 @@ class MemoryStore:
             t = _norm_memory(entry["text"])
             grams = {t[i:i + 2] for i in range(len(t) - 1)}
             overlap = len(qgrams & grams)
+            tag_hit = sum(1 for tag in entry.get("tags") or []
+                          if tag and tag in query)
             age_days = max(0.0, (now - float(entry.get("at") or now))
                            / 86400)
-            return overlap * 10 - min(age_days, 30) * 0.1
+            return (overlap * 10 + tag_hit * 5
+                    - min(age_days, 30) * 0.1
+                    + _activity_bonus(entry, now)
+                    + float(entry.get("confidence") or 0.8) * 2)
 
-        pool.sort(key=score, reverse=True)
-        seen, out = set(), []
-        for entry in pool:
-            key = _norm_memory(entry["text"])
+        limit = max(1, int(limit))
+        recent = max(0, min(int(recent), limit))
+        by_score = sorted(pool, key=score, reverse=True)
+        by_time = sorted(pool,
+                         key=lambda e: float(e.get("at") or 0),
+                         reverse=True)
+        # Relevant matches fill all but the reserved recent slots;
+        # newest memories take those; leftover space back to relevant.
+        ordered = (by_score[:limit - recent] + by_time[:recent]
+                   + by_score[limit - recent:] + by_time[recent:])
+        seen, out, used = set(), [], []
+        for entry in ordered:
+            key = (_norm_memory(entry["text"]),
+                   str(entry.get("openid") or ""))
             if key in seen:
                 continue
             seen.add(key)
-            out.append(entry["text"])
-            if len(out) >= max(1, int(limit)):
+            out.append(dict(entry))
+            used.append(entry)
+            if len(out) >= limit:
                 break
+        if used:
+            for entry in used:
+                self._touch(entry, now, ttl_days)
+            changed = True
+        if changed:
+            try:
+                _write_json_atomic(self.path, data)
+            except Exception:
+                pass
         return out
 
+    def search(self, scopes: list, query: str, *, limit: int = 8,
+               tag: str = "", ttl_days: float = 180,
+               now: Optional[float] = None) -> list:
+        """Explicit recall for the memory_recall tool: only active
+        memories with real keyword overlap (or matching ``tag``),
+        ranked by relevance + activity.  Returns entry dicts
+        (id/text/tags/uses).  Hits count as used.  Empty query
+        returns the most active/recent memories."""
+        now = time.time() if now is None else now
+        data = self._load()
+        changed = self._ensure_fields(data)
+        pool: list = []
+        for scope in scopes:
+            pool.extend(e for e in self._prune(data.get(scope, []), now)
+                        if self._is_active(e))
+        tag = re.sub(r"\s+", "", str(tag or "")).strip("#")
+        if tag:
+            pool = [e for e in pool if tag in (e.get("tags") or [])]
+        limit = max(1, min(int(limit), 20))
+        q = _norm_memory(query)
+        if not q:
+            pool.sort(key=lambda e: (_activity_bonus(e, now),
+                                     float(e.get("at") or 0)),
+                      reverse=True)
+            ranked = pool
+        else:
+            qgrams = {q[i:i + 2] for i in range(len(q) - 1)} or {q}
+
+            def score(entry):
+                t = _norm_memory(entry["text"])
+                grams = {t[i:i + 2] for i in range(len(t) - 1)} or {t}
+                overlap = len(qgrams & grams)
+                if q in t:
+                    overlap += len(qgrams)
+                tag_hit = sum(1 for tg in entry.get("tags") or []
+                              if tg and tg in query)
+                if entry.get("openid_short") and \
+                        entry["openid_short"] in query:
+                    tag_hit += 2
+                if overlap == 0 and tag_hit == 0:
+                    return None
+                age_days = max(
+                    0.0, (now - float(entry.get("at") or now)) / 86400)
+                return (overlap * 10 + tag_hit * 5
+                        - min(age_days, 30) * 0.1
+                        + _activity_bonus(entry, now)
+                        + float(entry.get("confidence") or 0.8) * 2)
+
+            scored = [(score(e), e) for e in pool]
+            scored = [(s, e) for s, e in scored if s is not None]
+            scored.sort(key=lambda pair: pair[0], reverse=True)
+            ranked = [e for _, e in scored]
+        # Conflict explicit: a hit that replaced an older version
+        # carries the old text so recall can annotate 已更新.
+        by_id = {}
+        for entries in data.values():
+            if isinstance(entries, list):
+                for e in entries:
+                    if isinstance(e, dict) and e.get("id"):
+                        by_id[e["id"]] = e
+        out, seen = [], set()
+        for entry in ranked:
+            key = (_norm_memory(entry["text"]),
+                   str(entry.get("openid") or ""))
+            if key in seen:
+                continue
+            seen.add(key)
+            self._touch(entry, now, ttl_days)
+            changed = True
+            hit = dict(entry)
+            prev = by_id.get(entry.get("supersedes") or "")
+            if prev:
+                hit["previous_text"] = prev.get("text", "")
+            out.append(hit)
+            if len(out) >= limit:
+                break
+        if changed:
+            try:
+                _write_json_atomic(self.path, data)
+            except Exception:
+                pass
+        return out
+
+    def _locate(self, data: dict, scopes: list, match: str,
+                now: float):
+        """Find (scope, entry) by exact id, else best keyword match
+        among active entries.  (None, None) when nothing matches."""
+        match = str(match or "").strip()
+        if not match:
+            return None, None
+        for scope in scopes:
+            for entry in self._prune(data.get(scope, []), now):
+                if entry.get("id") == match and self._is_active(entry):
+                    return scope, entry
+        hits = self.search(scopes, match, limit=1, now=now)
+        if not hits:
+            return None, None
+        # search() reloaded/touched its own copy; find the live entry
+        data2 = self._load()
+        self._ensure_fields(data2)
+        for scope in scopes:
+            for entry in data2.get(scope, []):
+                if entry.get("id") == hits[0].get("id"):
+                    data.clear()
+                    data.update(data2)
+                    return scope, entry
+        return None, None
+
+    def update(self, scopes: list, match: str, new_text: str, *,
+               tags=None, max_items: int = 200,
+               ttl_days: float = 180, source: str = "",
+               openid: str = "", nickname: str = "",
+               union_openid: str = "",
+               now: Optional[float] = None):
+        """Replace a memory: old entry marked superseded (history
+        kept, never recalled), new entry inherits tags/activity.
+        Returns (old_text, new_entry) or None when not located."""
+        new_text = re.sub(r"\s+", " ", str(new_text or "")).strip()[:200]
+        if len(new_text) < 2:
+            return None
+        now = time.time() if now is None else now
+        data = self._load()
+        self._ensure_fields(data)
+        scope, old = self._locate(data, scopes, match, now)
+        if old is None:
+            return None
+        entries = self._prune(data.get(scope, []), now)
+        data[scope] = entries
+        old = next((e for e in entries
+                    if e.get("id") == old.get("id")), old)
+        # The corrected memory stays bound to its person; an
+        # unbound legacy entry adopts the current speaker.
+        bound_openid = str(old.get("openid") or openid or "")
+        new_entry = {
+            "id": uuid.uuid4().hex[:8],
+            "text": new_text, "at": now,
+            "expires_at": now + max(1.0, float(ttl_days)) * 86400,
+            "source": str(source or "")[:40],
+            # A correction is ground truth.
+            "confidence": max(1.0, _confidence_for_source(source)),
+            "tags": _clean_tags(
+                ([_oid_tag(bound_openid)] if bound_openid else [])
+                + _clean_tags(tags)
+                + list(old.get("tags") or [])
+                + _auto_tags(new_text)),
+            "uses": int(old.get("uses") or 0),
+            "last_used": now, "status": "active",
+            "supersedes": old.get("id"),
+            "openid": bound_openid,
+            "openid_short": openid_short(bound_openid),
+            "union_openid": str(old.get("union_openid")
+                                or union_openid or ""),
+            "nickname": str(nickname or old.get("nickname")
+                            or "")[:40],
+        }
+        old["status"] = "superseded"
+        old["superseded_by"] = new_entry["id"]
+        old["superseded_at"] = now
+        entries.append(new_entry)
+        data[scope] = entries[-max(1, int(max_items)):]
+        _write_json_atomic(self.path, data)
+        self.bump_stat("updates")
+        logger.info("memory updated in %s: %s -> %s", scope,
+                    old["text"][:60], new_text[:60])
+        return old["text"], dict(new_entry)
+
+    def forget(self, scopes: list, match: str, *,
+               now: Optional[float] = None):
+        """Soft-delete a memory (wrong/privacy/asked to forget):
+        status=deleted, kept in the file as history, never
+        injected/recalled.  Returns the removed text or None."""
+        now = time.time() if now is None else now
+        data = self._load()
+        self._ensure_fields(data)
+        scope, entry = self._locate(data, scopes, match, now)
+        if entry is None:
+            return None
+        entries = self._prune(data.get(scope, []), now)
+        data[scope] = entries
+        live = next((e for e in entries
+                     if e.get("id") == entry.get("id")), entry)
+        live["status"] = "deleted"
+        live["deleted_at"] = now
+        _write_json_atomic(self.path, data)
+        self.bump_stat("forgets")
+        logger.info("memory forgotten (soft) in %s: %s", scope,
+                    live["text"][:80])
+        return live["text"]
+
     def count(self, scope: str) -> int:
-        return len(self._prune(self._load().get(scope, []), time.time()))
+        now = time.time()
+        return len([e for e in self._prune(
+            self._load().get(scope, []), now) if self._is_active(e)])
+
+    def count_for_openids(self, scopes: list, openids) -> int:
+        """Active memories bound to any of these openids (scene id
+        or union id), plus the person's user-scope entries — the
+        相关记忆条数 on the identity card."""
+        ids = {str(x) for x in openids or [] if x}
+        if not ids:
+            return 0
+        now = time.time()
+        data = self._load()
+        self._ensure_fields(data)
+        total, seen = 0, set()
+        for scope in scopes:
+            for e in self._prune(data.get(scope, []), now):
+                if not self._is_active(e) or e.get("id") in seen:
+                    continue
+                if e.get("openid") in ids \
+                        or e.get("union_openid") in ids \
+                        or scope in {f"user:{i}" for i in ids}:
+                    seen.add(e.get("id"))
+                    total += 1
+        return total
 
 
 _MEMORY_COMMAND_RE = re.compile(
@@ -226,6 +711,211 @@ def parse_memory_command(content: str, aliases: list) -> Optional[str]:
     if fact.endswith(("吗", "么")) or "记得" in fact:
         return None
     return fact or None
+
+
+# ── identity profiles (long-term observation) ────────────────────────
+# state/identities.json stays a flat {key: label} registry; profiles
+# live under the reserved "_profiles" key so old readers keep
+# working.  A profile is built up over many messages — nickname
+# history, message count, first/last seen, the bot's call name —
+# because who someone is cannot be judged from one message:
+# nicknames change, collide, and get reused by other people.
+# The openid (scene-scoped, plus union_openid when present) is
+# the identity; the nickname is only its current label.
+
+def _clean_nickname(name: str) -> str:
+    name = str(name or "").strip()
+    for suffix in ("(Hazure本人)", "(机器人自己)"):
+        if name.endswith(suffix):
+            name = name[:-len(suffix)].strip()
+    return name[:40]
+
+
+def _is_placeholder_nickname(name: str) -> bool:
+    return not name or name.startswith("群成员(") or name == "未知"
+
+
+def identity_profiles(registry: dict) -> dict:
+    profiles = registry.get("_profiles")
+    if not isinstance(profiles, dict):
+        profiles = {}
+        registry["_profiles"] = profiles
+    return profiles
+
+
+def find_identity_profile(registry: dict, openids) -> Optional[dict]:
+    ids = {str(x) for x in openids or [] if x}
+    if not ids:
+        return None
+    for profile in identity_profiles(registry).values():
+        if isinstance(profile, dict) and ids & {
+                str(x) for x in profile.get("openids") or []}:
+            return profile
+    return None
+
+
+def observe_identity(registry: dict, *, openid: str,
+                     nickname: str = "", group_openid: str = "",
+                     union_openid: str = "", scene: str = "",
+                     count_message: bool = True,
+                     max_history: int = 8,
+                     now: Optional[float] = None) -> tuple:
+    """Record one sighting of a person; returns (profile,
+    previous_nickname_or_None).  previous_nickname is set only
+    when a known real nickname changed to a different real one —
+    the signal to fix call-name memories with memory_update.
+    Placeholder labels never overwrite a real nickname."""
+    openid = str(openid or "").strip()
+    if not openid:
+        return None, None
+    now = time.time() if now is None else now
+    nickname = _clean_nickname(nickname)
+    ids = [openid] + ([str(union_openid)] if union_openid else [])
+    profiles = identity_profiles(registry)
+    profile = find_identity_profile(registry, ids)
+    # A second profile matching another of this person's ids
+    # (scene id seen before union id, or vice versa) merges in.
+    if profile is not None:
+        for key, other in list(profiles.items()):
+            if other is profile or not isinstance(other, dict):
+                continue
+            if {str(x) for x in other.get("openids") or []} & set(ids):
+                for oid in other.get("openids") or []:
+                    if oid not in profile["openids"]:
+                        profile["openids"].append(oid)
+                profile["messages"] = int(
+                    profile.get("messages") or 0) + int(
+                    other.get("messages") or 0)
+                profile["mentions"] = int(
+                    profile.get("mentions") or 0) + int(
+                    other.get("mentions") or 0)
+                profile["first_seen"] = min(
+                    float(profile.get("first_seen") or now),
+                    float(other.get("first_seen") or now))
+                known = {h.get("name") for h in
+                         profile.get("nickname_history") or []}
+                for h in other.get("nickname_history") or []:
+                    if h.get("name") not in known:
+                        profile["nickname_history"].append(h)
+                del profiles[key]
+    if profile is None:
+        if union_openid:
+            key = f"u:{union_openid}"
+        elif scene == "group" and group_openid:
+            key = f"g:{group_openid}:{openid}"
+        elif scene == "c2c":
+            key = f"c:{openid}"
+        else:
+            key = f"u:{openid}"
+        profile = {
+            "key": key, "openid": openid, "openids": [],
+            "union_openid": str(union_openid or ""),
+            "nickname": "", "call_name": "",
+            "call_name_custom": False, "nickname_history": [],
+            "messages": 0, "mentions": 0,
+            "first_seen": now, "last_seen": now, "groups": [],
+        }
+        profiles[key] = profile
+    for oid in ids:
+        if oid not in profile["openids"]:
+            profile["openids"].append(oid)
+    if union_openid and not profile.get("union_openid"):
+        profile["union_openid"] = str(union_openid)
+    if group_openid and group_openid not in profile["groups"]:
+        profile["groups"].append(str(group_openid))
+    profile["last_seen"] = now
+    if count_message:
+        profile["messages"] = int(profile.get("messages") or 0) + 1
+    else:
+        profile["mentions"] = int(profile.get("mentions") or 0) + 1
+    previous = None
+    if not _is_placeholder_nickname(nickname):
+        old = str(profile.get("nickname") or "")
+        if old and old != nickname \
+                and not _is_placeholder_nickname(old):
+            previous = old
+        profile["nickname"] = nickname
+        if not profile.get("call_name_custom"):
+            profile["call_name"] = nickname
+        history = profile.setdefault("nickname_history", [])
+        entry = next((h for h in history
+                      if h.get("name") == nickname), None)
+        if entry is None:
+            history.append({"name": nickname, "first_seen": now,
+                            "last_seen": now, "count": 1})
+        else:
+            entry["last_seen"] = now
+            entry["count"] = int(entry.get("count") or 0) + 1
+        # Most recently used last; cap keeps the registry small.
+        history.sort(key=lambda h: float(h.get("last_seen") or 0))
+        profile["nickname_history"] = history[
+            -max(1, int(max_history)):]
+    elif not profile.get("nickname"):
+        profile["nickname"] = nickname
+    return profile, previous
+
+
+def set_identity_call_name(registry: dict, openids,
+                           call_name: str) -> bool:
+    """Record what the bot calls this person (a nickname they
+    asked for); survives later nickname changes."""
+    profile = find_identity_profile(registry, openids)
+    call_name = _clean_nickname(call_name)
+    if profile is None or not call_name:
+        return False
+    profile["call_name"] = call_name
+    profile["call_name_custom"] = True
+    return True
+
+
+def format_identity_card(profile: Optional[dict], *,
+                         memory_count: int = 0,
+                         tz_spec: str = "Asia/Shanghai",
+                         nickname_changed_from: str = "") -> str:
+    """Current-speaker identity card for the generation context:
+    who this is by openid, nickname history, how long she has
+    known them, how many memories are bound to them.  She reviews
+    this every round instead of trusting the nickname alone."""
+    if not profile:
+        return ""
+    nickname = str(profile.get("nickname") or "未知")
+    short = openid_short(str(profile.get("openid") or ""))
+    history = [str(h.get("name")) for h in
+               profile.get("nickname_history") or []
+               if h.get("name") and h.get("name") != nickname]
+    first = format_timestamp(profile.get("first_seen"), tz_spec)
+    last = format_timestamp(profile.get("last_seen"), tz_spec)
+    messages = int(profile.get("messages") or 0)
+    parts = [
+        f"当前发言者身份卡：{nickname}（{short}，认人以openid为准，"
+        "昵称会改也会重名，不要只凭昵称判断是谁、不要只凭昵称记事）"]
+    if history:
+        parts.append("历史昵称：" + "、".join(history[-4:]))
+    call_name = str(profile.get("call_name") or "")
+    if call_name and call_name != nickname:
+        parts.append(f"你平时叫他{call_name}")
+    seen = f"他第{messages}次发言" if messages else "你还没见过他发言"
+    if first:
+        seen += f"，首次出现{first[:10]}"
+    if last and last[:10] != first[:10]:
+        seen += f"，最近出现{last[:10]}"
+    parts.append(seen)
+    parts.append(f"与他相关的记忆{memory_count}条")
+    if nickname_changed_from:
+        parts.append(
+            f"注意：他刚改了昵称（原来叫{nickname_changed_from}），"
+            "还是同一个人；称呼类记忆用memory_update改过来，"
+            "别当成新人、别把旧昵称的事记到别人头上")
+    elif messages <= 2:
+        parts.append(
+            "你对他还不熟，第一次见不能断定他是谁/喜欢什么，"
+            "靠长期观察慢慢确认，不确定的别说死")
+    parts.append(
+        "回复前先审视他是谁：涉及他的事按openid对记忆，"
+        "每轮都可以memory_recall查、memory_save记新事、"
+        "memory_update修正旧事，不必等被问")
+    return "；".join(parts) + "。"
+
 
 
 # ── self-silence ──────────────────────────────────────────────────────
@@ -442,7 +1132,6 @@ def web_fetch(url: str, *, timeout: float = 15,
     raise FetchError("too many redirects")
 
 
-logger = logging.getLogger("qq-bridge")
 
 _DDG_RESULT_RE = re.compile(
     r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>'
@@ -715,6 +1404,442 @@ def run_web_tool(name: str, arguments: dict, cfg: dict) -> str:
         return f"工具调用失败：{exc}"
 
 
+# Memory as a first-class built-in tool, same level as web_search /
+# web_fetch: the model decides what to save and what it has forgotten,
+# generates the parameters itself, and reads the result back.
+MEMORY_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "memory_save",
+            "description": "把一件值得长期记住的事存进你的记忆。"
+                           "听到群友的喜好习惯、约定、重要日子、群梗、"
+                           "关系、上次聊到哪、谁最近的状态，"
+                           "知道要记什么就自主调用它存，不用等别人说记住。"
+                           "content简短具体、带人名；闲聊流水、临时"
+                           "情绪、百科知识不要存。存的时候顺手打标签"
+                           "tags：人名加类别（喜好/约定/日子/梗/关系/"
+                           "状态），如[\"小昭\",\"喜好\"]，以后好查。"
+                           "系统会自动把这条记忆绑定到当前发言者的openid"
+                           "（你不用填），认人以openid为准：昵称会改也"
+                           "会重名，不要只凭昵称记事，content里带"
+                           "昵称只是方便读。每轮回复都可以调它记新事，"
+                           "不必等被问。存完看返回确认，回复里别提"
+                           "工具、别播报「我记住了」除非对方让你记。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "content": {"type": "string",
+                                "description": "要记住的内容，简短具体、带人名，如「小昭不喝冰的，胃不好」"},
+                    "scope": {"type": "string",
+                              "enum": ["group", "user"],
+                              "description": "group=这个群共同的事/群友的事（默认）；user=只关于正在跟你说话这个人的私事"},
+                    "tags": {"type": "array",
+                             "items": {"type": "string"},
+                             "description": "标签：人名加类别（喜好/约定/日子/梗/关系/状态），如[\"小昭\",\"喜好\"]"},
+                    "reason": {"type": "string",
+                               "description": "为什么值得记，可选，一句话"},
+                },
+                "required": ["content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "memory_recall",
+            "description": "查你自己的记忆。涉及群友的事先recall再答，"
+                           "不凭空编。聊到某人某事但想不起来"
+                           "细节、或对方问「你还记得吗」、或需要确认"
+                           "约定/喜好/上次聊到哪时，知道自己忘了什么"
+                           "就自主调用它查，别凭空编、别直接说忘了。"
+                           "query用关键词（人名+事情，如「小昭 冰」），"
+                           "也可以用tag按标签过滤（如tag=约定）；"
+                           "返回带id和标签，常用的记忆排前面。"
+                           "返回带openid短码标注，认人以openid为准："
+                           "同昵称不同短码是不同的人，别把一个人的"
+                           "事安到另一个人头上。查到的自然用进回复，"
+                           "像熟人想起来一样，别说「根据我的记忆」；"
+                           "返回没查到就换个"
+                           "关键词再查一次，还没有就老实说不记得了。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string",
+                              "description": "记忆关键词，人名加事情，如「小昭 生日」；留空返回最活跃/最近记的事"},
+                    "tag": {"type": "string",
+                            "description": "只查带这个标签的记忆，如「约定」「小昭」，可选"},
+                    "limit": {"type": "integer",
+                              "description": "最多返回几条，默认8"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "memory_update",
+            "description": "修改一条已有的记忆。记错了被纠正、或情况"
+                           "变了（换工作、改时间、喜好变了）时用它改，"
+                           "不要再新存一条矛盾的。match填memory_recall"
+                           "返回的id，或关键词定位旧记忆；content是"
+                           "改完的完整内容。旧的会留作历史不再出现。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "match": {"type": "string",
+                              "description": "旧记忆的id（recall返回的）或定位关键词，如「小昭 冰」"},
+                    "content": {"type": "string",
+                                "description": "修改后的完整内容，简短具体、带人名"},
+                    "tags": {"type": "array",
+                             "items": {"type": "string"},
+                             "description": "新标签，可选；不填沿用旧标签"},
+                    "reason": {"type": "string",
+                               "description": "为什么改，可选，一句话"},
+                },
+                "required": ["match", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "memory_forget",
+            "description": "删掉一条记忆。记错了、对方让你忘掉、或"
+                           "不该记的隐私，用它删。match填memory_recall"
+                           "返回的id，或关键词定位。别乱删，拿不准先"
+                           "recall确认是哪条。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "match": {"type": "string",
+                              "description": "要删记忆的id（recall返回的）或定位关键词"},
+                    "reason": {"type": "string",
+                               "description": "为什么删，可选，一句话"},
+                },
+                "required": ["match"],
+            },
+        },
+    },
+]
+
+
+def run_memory_tool(name: str, arguments: dict, cfg: dict,
+                    store: MemoryStore, scopes: dict) -> str:
+    """Execute memory_save / memory_recall / memory_update /
+    memory_forget.
+
+    ``scopes`` maps "group"/"user" to the concrete store scope for
+    this conversation (either may be missing) and carries the
+    current speaker (speaker_openid / speaker_label /
+    union_openid) injected by the daemon: saved memories bind to
+    that openid automatically, the model never types it.  Returns
+    explicit text for the model: what was saved/changed/deleted,
+    how many found (with id/tags/openid annotation), or not
+    found.  Errors as text, no raise."""
+    scope_list = [s for s in (scopes.get("group"),
+                              scopes.get("user")) if s]
+    speaker_openid = str(scopes.get("speaker_openid") or "")
+    speaker_label = str(scopes.get("speaker_label") or "")
+    union_openid = str(scopes.get("union_openid") or "")
+    bind = bool(cfg.get("memory_bind_openid", True))
+    try:
+        if name == "memory_save":
+            content = re.sub(r"\s+", " ",
+                             str(arguments.get("content") or "")
+                             ).strip()
+            if len(content) < 2:
+                return "没存：content太短或为空，要记什么写具体一点再存。"
+            scope_key = str(arguments.get("scope") or "group").strip()
+            if scope_key not in ("group", "user"):
+                return (f"没存：scope只能是group或user，"
+                        f"你给的是「{scope_key}」。")
+            scope = scopes.get(scope_key) or scopes.get("group") \
+                or scopes.get("user")
+            if not scope:
+                return "没存：当前会话没有可用的记忆范围。"
+            reason = re.sub(r"\s+", " ",
+                            str(arguments.get("reason") or "")
+                            ).strip()[:80]
+            saved = store.add(
+                scope, content,
+                max_items=int(cfg.get("memory_max_items", 200)),
+                ttl_days=float(cfg.get("memory_ttl_days", 180)),
+                tags=arguments.get("tags"),
+                openid=speaker_openid if bind else "",
+                nickname=speaker_label if bind else "",
+                union_openid=union_openid if bind else "",
+                source="tool:" + reason if reason else "tool")
+            label = "群记忆" if scope.startswith("group:") else "个人记忆"
+            if saved:
+                logger.info("memory tool save %s: %s", scope,
+                            content[:80])
+                bound = (f"，已绑定{speaker_label or '发言者'}"
+                         f"（{openid_short(speaker_openid)}）"
+                         if bind and speaker_openid else "")
+                return f"已记住（{label}{bound}）：{content}"
+            return f"这条已经记过了，不用重复记：{content}"
+        if name == "memory_recall":
+            query = str(arguments.get("query") or "").strip()
+            try:
+                limit = int(arguments.get("limit") or 8)
+            except (TypeError, ValueError):
+                limit = 8
+            limit = max(1, min(limit, 20))
+            if not scope_list:
+                return "没查到：当前会话没有可用的记忆范围。"
+            tag = str(arguments.get("tag") or "").strip()
+            hits = store.search(
+                scope_list, query, limit=limit, tag=tag,
+                ttl_days=float(cfg.get("memory_ttl_days", 180)))
+            logger.info("memory tool recall query=%r tag=%r hits=%d",
+                        query[:80], tag, len(hits))
+            store.bump_stat("recall_hits" if hits else "recall_misses")
+            if not hits:
+                if query or tag:
+                    return (f"没查到关于「{query or tag}」的记忆。"
+                            "可以换个关键词再查一次；"
+                            "还没有就老实说不记得了，别编。")
+                return "记忆是空的，还没记过任何事。"
+            def _who(h):
+                if not h.get("openid"):
+                    return ""
+                name = h.get("nickname") or "某人"
+                return (f"（认人:{name} "
+                        f"{h.get('openid_short') or openid_short(h['openid'])}）")
+            lines = "\n".join(
+                f"- [{h.get('id')}] {h['text']}" + _who(h)
+                + (f"（标签:{'/'.join(h.get('tags') or [])}）"
+                   if h.get("tags") else "")
+                + (f"（已更新，原来是「{h['previous_text'][:60]}」）"
+                   if h.get("previous_text") else "")
+                for h in hits)
+            return f"查到{len(hits)}条记忆：\n{lines}"
+        if name == "memory_update":
+            match = str(arguments.get("match") or "").strip()
+            content = re.sub(r"\s+", " ",
+                             str(arguments.get("content") or "")
+                             ).strip()
+            if not match or len(content) < 2:
+                return "没改：match和content都要填，content写具体一点。"
+            if not scope_list:
+                return "没改：当前会话没有可用的记忆范围。"
+            reason = re.sub(r"\s+", " ",
+                            str(arguments.get("reason") or "")
+                            ).strip()[:80]
+            result = store.update(
+                scope_list, match, content,
+                tags=arguments.get("tags"),
+                max_items=int(cfg.get("memory_max_items", 200)),
+                ttl_days=float(cfg.get("memory_ttl_days", 180)),
+                openid=speaker_openid if bind else "",
+                nickname=speaker_label if bind else "",
+                union_openid=union_openid if bind else "",
+                source="tool-update:" + reason if reason
+                else "tool-update")
+            if result is None:
+                return (f"没改：没找到「{match}」对应的记忆。"
+                        "先memory_recall确认id或关键词再改。")
+            old_text, new_entry = result
+            return (f"已修改记忆：原来是「{old_text}」，"
+                    f"现在是「{new_entry['text']}」"
+                    f"[{new_entry.get('id')}]。")
+        if name == "memory_forget":
+            match = str(arguments.get("match") or "").strip()
+            if not match:
+                return "没删：match要填id或关键词。"
+            if not scope_list:
+                return "没删：当前会话没有可用的记忆范围。"
+            removed = store.forget(scope_list, match)
+            if removed is None:
+                return (f"没删：没找到「{match}」对应的记忆。"
+                        "先memory_recall确认id或关键词再删。")
+            return f"已忘掉：{removed}"
+        return f"未知工具：{name}"
+    except Exception as exc:
+        return f"工具调用失败：{exc}"
+
+
+def run_tool(name: str, arguments: dict, cfg: dict,
+             memory_store: Optional[MemoryStore] = None,
+             memory_scopes: Optional[dict] = None,
+             timezone_store: Optional[TimezoneStore] = None,
+             chat_id: str = "") -> str:
+    """Unified tool dispatch: web + memory + timezone tools."""
+    if name == "set_timezone":
+        if timezone_store is None:
+            return "工具调用失败：时区工具未启用。"
+        return run_timezone_tool(name, arguments, cfg,
+                                 timezone_store, chat_id)
+    if name in ("memory_save", "memory_recall",
+                "memory_update", "memory_forget"):
+        if memory_store is None:
+            return "工具调用失败：记忆工具未启用。"
+        return run_memory_tool(name, arguments, cfg, memory_store,
+                               memory_scopes or {})
+    return run_web_tool(name, arguments, cfg)
+
+# ── timezone / timestamps ─────────────────────────────────────────────
+# Context lines carry [YYYY-MM-DD HH:MM] (24h) so the model knows
+# when things were said instead of guessing.  The zone is explicit
+# (config ``timezone_default``, default Asia/Shanghai) — the host's
+# system zone is never consulted, because the sandbox clock zone is
+# arbitrary.  The model can switch a chat's zone with set_timezone
+# when members say they are abroad / the time looks wrong; the
+# choice persists per chat in state/timezone.json.
+
+DEFAULT_TIMEZONE = "Asia/Shanghai"
+
+_OFFSET_RE = re.compile(
+    r"^(?:utc|gmt)?\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?$", re.I)
+
+
+def parse_timezone(spec) -> tuple:
+    """Parse a timezone spec -> (tzinfo, canonical label).
+
+    Accepts IANA names (Asia/Tokyo) and UTC offsets (UTC+8, +08:00,
+    GMT-5, +9).  Raises ValueError on anything else."""
+    text = str(spec or "").strip()
+    if not text:
+        raise ValueError("时区为空")
+    if text.upper() in ("UTC", "GMT", "Z"):
+        return timezone.utc, "UTC"
+    m = _OFFSET_RE.match(text)
+    if m:
+        sign = 1 if m.group(1) == "+" else -1
+        hours = int(m.group(2))
+        minutes = int(m.group(3) or 0)
+        if hours > 14 or minutes > 59 or (hours == 14 and minutes):
+            raise ValueError(f"UTC偏移超出范围：{text}")
+        offset = sign * timedelta(hours=hours, minutes=minutes)
+        label = f"UTC{sign * hours:+d}" if not minutes else \
+            f"UTC{sign * hours:+d}:{minutes:02d}"
+        return timezone(offset), label
+    try:
+        return ZoneInfo(text), text
+    except (ZoneInfoNotFoundError, ValueError, KeyError):
+        raise ValueError(
+            f"不认识的时区「{text}」，用IANA名如Asia/Tokyo"
+            "或UTC偏移如UTC+8") from None
+
+
+def _coerce_moment(value) -> Optional[datetime]:
+    """Epoch seconds / ISO string / datetime -> aware UTC datetime."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        moment = value
+    elif isinstance(value, (int, float)):
+        moment = datetime.fromtimestamp(float(value), timezone.utc)
+    else:
+        text = str(value).strip()
+        if not text:
+            return None
+        try:
+            moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if moment.tzinfo is None:  # stored stamps are UTC isoformat
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
+def format_timestamp(value, tz_spec: str = DEFAULT_TIMEZONE) -> str:
+    """``YYYY-MM-DD HH:MM`` (24h) in ``tz_spec``; '' if unparsable.
+    An invalid zone falls back to the default instead of raising —
+    a bad stored zone must not break generation."""
+    moment = _coerce_moment(value)
+    if moment is None:
+        return ""
+    try:
+        tz, _label = parse_timezone(tz_spec)
+    except ValueError:
+        tz, _label = parse_timezone(DEFAULT_TIMEZONE)
+    return moment.astimezone(tz).strftime("%Y-%m-%d %H:%M")
+
+
+class TimezoneStore:
+    """Per-chat timezone choice, state/timezone.json."""
+
+    def __init__(self, state_dir: Path) -> None:
+        self.path = Path(state_dir) / "timezone.json"
+
+    def get(self, chat_id: str,
+            default: str = DEFAULT_TIMEZONE) -> str:
+        data = _read_json(self.path, {})
+        spec = data.get(str(chat_id)) if isinstance(data, dict) else None
+        if spec:
+            try:
+                return parse_timezone(spec)[1]
+            except ValueError:
+                pass
+        try:
+            return parse_timezone(default)[1]
+        except ValueError:
+            return DEFAULT_TIMEZONE
+
+    def set(self, chat_id: str, spec: str) -> str:
+        """Validate + persist; returns the canonical label."""
+        _tz, label = parse_timezone(spec)
+        data = _read_json(self.path, {})
+        if not isinstance(data, dict):
+            data = {}
+        data[str(chat_id)] = label
+        _write_json_atomic(self.path, data)
+        return label
+
+
+TIMEZONE_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "set_timezone",
+            "description": "调整这个群/会话的时间戳时区。上下文里"
+                           "每条消息前有[YYYY-MM-DD HH:MM]时间戳，"
+                           "默认中国时区Asia/Shanghai。用户说换时区、"
+                           "人在国外、或说时间不对时，你自己生成参数"
+                           "调用它调整；没人提就别乱调。调完之后"
+                           "时间戳和当前时间都按新时区显示，回复里"
+                           "自然确认一句就行，别提工具。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "timezone": {"type": "string",
+                                 "description": "IANA时区名如Asia/Tokyo、America/New_York、Europe/London，或UTC偏移如UTC+8、UTC-5；调回中国填Asia/Shanghai"},
+                },
+                "required": ["timezone"],
+            },
+        },
+    },
+]
+
+
+def run_timezone_tool(name: str, arguments: dict, cfg: dict,
+                      store: "TimezoneStore", chat_id: str) -> str:
+    """Execute set_timezone; errors as text for the model."""
+    try:
+        if name != "set_timezone":
+            return f"未知工具：{name}"
+        if not chat_id:
+            return "没调：当前会话没有可用的聊天标识。"
+        default = str(cfg.get("timezone_default")
+                      or DEFAULT_TIMEZONE)
+        old = store.get(chat_id, default)
+        try:
+            label = store.set(chat_id,
+                              str(arguments.get("timezone") or ""))
+        except ValueError as exc:
+            return f"没调：{exc}。当前时区还是{old}。"
+        now = format_timestamp(time.time(), label)
+        logger.info("timezone set %s -> %s for %s", old, label,
+                    chat_id)
+        return (f"时区已从{old}调成{label}，现在是{now}。"
+                "之后的时间戳都按这个时区。")
+    except Exception as exc:
+        return f"工具调用失败：{exc}"
+
+
 # ── moderation ────────────────────────────────────────────────────────
 
 # Deliberately conservative: severe directed abuse, threats, and
@@ -823,3 +1948,307 @@ class ModerationDetector:
         if result and result.get("hit"):
             return result
         return None
+
+
+# ── reply-decision blind spots (2026-12-20, zero extra resources) ──
+# Scenario thresholds, question addressing, "already answered by
+# someone else", uncertainty band, decision_path attribution.  All
+# pure functions: the daemon feeds them config + recent context.
+
+DECISION_PATHS = (
+    "rule_skip", "stage1_high", "stage2_resolved", "stage3_exhausted",
+    "backpressure_skip", "state_decay", "mute_sentinel",
+    "already_answered", "uncertain_silence", "direct_reply",
+    "silence_streak", "social_gate",
+)
+
+_QUESTION_RE = re.compile(
+    r"[？?]|吗[。！!？?]?$|什么|怎么|为什么|知道|谁|哪|多少|是不是|有没有")
+# Rhetorical / exclamatory / self-answered questions: a "?" that is
+# not asking anyone anything (难道…吗, 不是…吗, 谁说…, 怎么可能,
+# 这还用问, 为什么？因为…自问自答, ？？？).  The judge model is
+# question-mark sensitive; these go to the highest bucket instead
+# of being read as must-answer.
+_RHETORICAL_RE = re.compile(
+    r"难道|不是[^？?。！!]{0,20}吗|谁说|凭什么|怎么可能|这还用问|"
+    r"明知故问|还用说吗|有什么好[^？?]{0,10}的|至于吗|"
+    r"[？?]{2,}|[？?][！!。]|为什么[？?][^？?]{0,4}因为|"
+    r"怎么办[？?][^？?]{0,4}(凉拌|没办法|还能怎么办)|"
+    r"谁知道呢|天知道|鬼知道|我怎么知道")
+_GENERIC_QUESTION_RE = re.compile(
+    r"有人(知道|懂|会|在|吗)|谁知道|谁懂|有没有人|大家|各位|"
+    r"群友们|兄弟们|姐妹们|求问|求助|请问一下|问一下大家|"
+    r"anyone|anybody|does anyone", re.I)
+
+
+def classify_question_target(content: str, aliases=(),
+                             mentions_bot: bool = False) -> str:
+    """Addressing of a group message: 'directed' (@bot / alias call),
+    'generic' (泛指提问: 有人知道吗…), 'question' (plain question,
+    no explicit addressee), or 'chat'."""
+    text = str(content or "")
+    if mentions_bot or any(a and str(a).lower() in text.lower()
+                           for a in aliases):
+        return "directed"
+    if not _QUESTION_RE.search(text):
+        return "chat"
+    if _RHETORICAL_RE.search(text):
+        return "rhetorical"
+    if _GENERIC_QUESTION_RE.search(text):
+        return "generic"
+    return "question"
+
+
+def scenario_threshold(base: float, scenario: str, cfg: dict) -> float:
+    """Per-scene threshold = base + config offset, clamped [0.05,0.95].
+    Directed questions are cheap to miss-answer, so low; idle chat
+    and generic questions cost more when barged into, so high."""
+    offsets = {
+        "directed": float(cfg.get("decision_offset_directed", -0.10)),
+        "question": float(cfg.get("decision_offset_question", 0.0)),
+        "generic": float(cfg.get("decision_offset_generic", 0.25)),
+        "chat": float(cfg.get("decision_offset_chat", 0.15)),
+        "rhetorical": float(cfg.get("decision_offset_rhetorical", 0.35)),
+    }
+    return max(0.05, min(0.95, base + offsets.get(scenario, 0.0)))
+
+
+def _bigrams(text: str) -> set:
+    t = "".join(str(text or "").split())
+    return {t[i:i + 2] for i in range(len(t) - 1)} or ({t} if t else set())
+
+
+def already_answered(record: dict, recent: list, cfg: dict,
+                     now: Optional[float] = None) -> Optional[dict]:
+    """Someone else already replied to this message before the bot
+    decided?  ``recent`` entries: dicts with ts/chat_id/sender_openid/
+    content_display/mentions_others/is_bot (daemon _recent shape,
+    already flattened).  Strong pointer (mentions the original
+    sender, or quotes their label) -> hard skip; weak topical
+    overlap within the window -> threshold penalty.  Returns
+    {strength, by, text} or None."""
+    if not cfg.get("decision_already_answered_enabled", True):
+        return None
+    window = float(cfg.get("decision_already_answered_window_seconds", 180))
+    recv = float(record.get("_recv_ts") or 0)
+    sender = str(record.get("user_openid") or "")
+    label = str(record.get("sender_label_clean")
+                or record.get("sender_label") or "").strip()
+    chat = str(record.get("group_openid") or "")
+    cur_bg = _bigrams(str(record.get("content_display") or ""))
+    weak = None
+    for entry in recent:
+        ts = float(entry.get("ts") or 0)
+        if recv and not (recv < ts <= recv + window):
+            continue
+        if chat and str(entry.get("chat_id") or "") != chat:
+            continue
+        other = str(entry.get("sender_openid") or "")
+        if not other or other == sender or entry.get("is_bot"):
+            continue
+        text = str(entry.get("content_display") or "")
+        if not text:
+            continue
+        mentioned = {str(m.get("openid") or "")
+                     for m in (entry.get("mentions_others") or [])
+                     if isinstance(m, dict)}
+        if sender and sender in mentioned:
+            return {"strength": "strong", "by": other, "text": text[:80]}
+        if label and ("@" + label) in text:
+            return {"strength": "strong", "by": other, "text": text[:80]}
+        bg = _bigrams(text)
+        overlap = len(cur_bg & bg) / max(1, len(cur_bg | bg))
+        if overlap >= 0.15:
+            weak = {"strength": "weak", "by": other,
+                    "text": text[:80], "overlap": round(overlap, 3)}
+    return weak
+
+def assess_social(content: str, aliases=(), mentions_bot: bool = False,
+                  mentions_others: bool = False, recent: list = (),
+                  cfg: dict = None, now: Optional[float] = None) -> dict:
+    """Social gate first: is this calling me / asking me / needing
+    me?  Content being fun to answer must not override a missing
+    social basis.  Returns {scenario, social, penalty, reason}
+    where social is directed|needed|weak|none and penalty is added
+    on top of the scenario bucket threshold.
+
+    directed: @bot / alias call.  needed: a plain question right
+    after the bot spoke (follow-up to its own message).
+    weak: generic help-seeking (有人知道吗 — needs *someone*, not
+    specifically the bot) or a plain question with no addressee.
+    none: idle chat, rhetorical questions, talk aimed at others.
+    """
+    cfg = cfg or {}
+    scenario = classify_question_target(content, aliases, mentions_bot)
+    if scenario == "directed":
+        return {"scenario": scenario, "social": "directed",
+                "penalty": 0.0, "reason": "called_bot"}
+    if mentions_others:
+        return {"scenario": scenario, "social": "none",
+                "penalty": float(cfg.get(
+                    "decision_social_none_penalty", 0.20)),
+                "reason": "aimed_at_others"}
+    if scenario == "question":
+        # Follow-up: bot spoke recently in this chat -> the
+        # question plausibly continues with the bot.
+        window = float(cfg.get(
+            "decision_followup_window_seconds", 300))
+        ts_now = float(now if now is not None else 0) or None
+        for entry in reversed(list(recent or ())):
+            if not entry.get("is_bot"):
+                continue
+            ets = float(entry.get("ts") or 0)
+            if ts_now is None or not ets or ts_now - ets <= window:
+                return {"scenario": scenario, "social": "needed",
+                        "penalty": float(cfg.get(
+                            "decision_followup_offset", -0.05)),
+                        "reason": "followup_after_bot"}
+            break
+        return {"scenario": scenario, "social": "weak",
+                "penalty": float(cfg.get(
+                    "decision_social_weak_penalty", 0.10)),
+                "reason": "question_no_addressee"}
+    if scenario == "generic":
+        return {"scenario": scenario, "social": "weak",
+                "penalty": float(cfg.get(
+                    "decision_social_weak_penalty", 0.10)),
+                "reason": "generic_help_seeking"}
+    return {"scenario": scenario, "social": "none",
+            "penalty": float(cfg.get(
+                "decision_social_none_penalty", 0.20)),
+            "reason": "rhetorical" if scenario == "rhetorical"
+            else "idle_chat"}
+
+
+def effective_threshold(base: float, social: dict, cfg: dict) -> float:
+    """Bucket threshold + social-gate penalty, clamped [0.05, 0.95].
+    Social basis missing -> bar rises above what interesting
+    content alone can clear."""
+    thr = scenario_threshold(base, social.get("scenario", "chat"), cfg)
+    return max(0.05, min(0.95, thr + float(social.get("penalty") or 0)))
+
+
+def annotate_context(items: list, cfg: dict = None) -> list:
+    """Tag each context message [已有人接] / [无人接] for the judge.
+
+    An item counts as answered when a later message within the
+    window, from someone else (bot included), @s its sender,
+    quotes their @label, or overlaps it topically (bigram
+    Jaccard >= 0.15) — same signals as already_answered, computed
+    by the gateway so the model does not have to infer closure.
+    Items: dicts with ts/sender_openid/sender_label_clean/is_bot/
+    mentions_others/content_display.  Returns copies with
+    state_label + answered_by added; input untouched.
+    """
+    cfg = cfg or {}
+    window = float(cfg.get(
+        "decision_already_answered_window_seconds", 180))
+    out = [dict(it) for it in (items or ())]
+    for i, item in enumerate(out):
+        label, by = "[无人接]", ""
+        sender = str(item.get("sender_openid") or "")
+        nick = str(item.get("sender_label_clean")
+                   or item.get("sender_label") or "").strip()
+        its = float(item.get("ts") or 0)
+        cur_bg = _bigrams(str(item.get("content_display") or ""))
+        for later in out[i + 1:]:
+            lts = float(later.get("ts") or 0)
+            if its and lts and not (its < lts <= its + window):
+                if lts > its + window:
+                    break
+                continue
+            other = str(later.get("sender_openid") or "")
+            if not later.get("is_bot") and other and other == sender:
+                continue  # sender's own follow-up is not an answer
+            text = str(later.get("content_display") or "")
+            if not text:
+                continue
+            mentioned = {str(m.get("openid") or "")
+                         for m in (later.get("mentions_others") or [])
+                         if isinstance(m, dict)}
+            bg = _bigrams(text)
+            overlap = len(cur_bg & bg) / max(1, len(cur_bg | bg))
+            if (sender and sender in mentioned) or \
+                    (nick and ("@" + nick) in text) or overlap >= 0.15:
+                label = "[已有人接]"
+                by = str(later.get("sender_label_clean")
+                         or later.get("sender_label") or other)
+                break
+        item["state_label"] = label
+        item["answered_by"] = by
+    return out
+
+
+class SilenceStreak:
+    """Consecutive-skip counter per chat (anti-纠缠): after N
+    judged skips in a row on the same topic/chat, the bar rises
+    temporarily so the bot does not suddenly barge into a thread
+    it has been ignoring.  @/alias summons break through and
+    reset; a reply resets; stale streaks expire."""
+
+    def __init__(self):
+        self._data = {}  # chat -> {count, last_ts}
+
+    def penalty(self, chat: str, cfg: dict, directed: bool = False,
+                now: Optional[float] = None) -> float:
+        if directed or not cfg.get(
+                "decision_silence_streak_enabled", True):
+            return 0.0
+        entry = self._data.get(str(chat or ""))
+        if not entry:
+            return 0.0
+        reset = float(cfg.get(
+            "decision_silence_streak_reset_seconds", 600))
+        if now is not None and now - entry["last_ts"] > reset:
+            self._data.pop(str(chat or ""), None)
+            return 0.0
+        need = int(cfg.get("decision_silence_streak_after", 3))
+        if entry["count"] >= need:
+            return float(cfg.get(
+                "decision_silence_streak_penalty", 0.10))
+        return 0.0
+
+    def count(self, chat: str) -> int:
+        return int((self._data.get(str(chat or "")) or {})
+                   .get("count") or 0)
+
+    def record(self, chat: str, action: str,
+               now: Optional[float] = None) -> int:
+        key = str(chat or "")
+        if action == "reply":
+            self._data.pop(key, None)
+            return 0
+        entry = self._data.setdefault(key, {"count": 0, "last_ts": 0})
+        entry["count"] += 1
+        entry["last_ts"] = float(now or 0)
+        return entry["count"]
+
+    def reset(self, chat: str) -> None:
+        self._data.pop(str(chat or ""), None)
+
+
+
+def decide_prob(prob: float, threshold: float, cfg: dict,
+                stage: int = 1, stages_total: int = 1,
+                decayed: bool = False,
+                streak_penalty: float = 0.0) -> tuple:
+    """Final (action, decision_path, reason) from a model prob.
+    Uncertainty band [threshold, threshold+margin) defaults to
+    silence — only clearly-high probs reply."""
+    margin = float(cfg.get("decision_uncertain_margin", 0.10))
+    if prob >= threshold + margin:
+        path = ("stage1_high" if stage <= 1 else
+                "stage2_resolved" if stage == 2 else "stage3_exhausted")
+        return "reply", path, "model_reply"
+    if prob >= threshold:
+        return "skip", "uncertain_silence", "uncertain_band_silence"
+    if streak_penalty and prob >= threshold - streak_penalty:
+        # Would have cleared the bar without the silence-streak
+        # raise: attribute the skip to the streak, not the model.
+        return "skip", "silence_streak", "consecutive_silence_raise"
+    if decayed:
+        return "skip", "state_decay", "attention_decay"
+    if stage >= stages_total and stages_total > 1:
+        return "skip", "stage3_exhausted", "model_low_prob"
+    return "skip", ("stage1_high" if stage <= 1 else "stage2_resolved"), \
+        "model_low_prob"

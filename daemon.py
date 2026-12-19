@@ -113,10 +113,15 @@ from qqbot_agent_sdk.media_loader import MediaUploader
 from qqapi import QQApi
 from admin import AdminFacade, AdminServer, ensure_token
 from features import (
-    MemoryStore, ModerationDetector, SilenceStore, WEB_TOOLS,
+    MEMORY_TOOLS, MemoryStore, ModerationDetector, SilenceStore,
+    TIMEZONE_TOOLS, TimezoneStore, WEB_TOOLS, find_identity_profile,
+    format_identity_card, format_timestamp, observe_identity,
     extract_markers, parse_memory_command, parse_silence_command,
     strip_null_leak,
-    parse_unsilence_command, run_web_tool,
+    parse_unsilence_command, run_tool,
+    SilenceStreak, annotate_context, assess_social,
+    already_answered, classify_question_target, decide_prob,
+    effective_threshold, scenario_threshold,
 )
 
 BASE = Path(os.environ.get("QQ_BRIDGE_HOME", Path(__file__).resolve().parent))
@@ -403,6 +408,33 @@ DEFAULT_CONFIG: dict = {
     "decision_w_speaker": 0.10,
     "decision_w_entity": 0.10,
     "decision_w_entity_cap": 0.15,
+    # Scenario thresholds (offsets on local_decision_threshold):
+    # directed/@/alias cheap to answer -> low; idle chat and
+    # generic questions (有人知道吗) cost more to barge into -> high.
+    "decision_offset_directed": -0.10,
+    "decision_offset_question": 0.0,
+    "decision_offset_generic": 0.25,
+    "decision_offset_chat": 0.15,
+    # Uncertainty band [threshold, threshold+margin) -> silence.
+    "decision_uncertain_margin": 0.10,
+    # "Someone already answered" signal before deciding.
+    "decision_already_answered_enabled": True,
+    "decision_already_answered_window_seconds": 180,
+    "decision_already_answered_penalty": 0.25,
+    # Social gate + rhetorical bucket + follow-up + silence
+    # streak (2026-12-20): judge 社交属性 before content.  Missing
+    # social basis (idle chat / rhetorical / aimed at others)
+    # raises the bar; a question right after the bot spoke lowers
+    # it; N consecutive judged skips raise it temporarily.
+    "decision_offset_rhetorical": 0.35,
+    "decision_social_weak_penalty": 0.10,
+    "decision_social_none_penalty": 0.20,
+    "decision_followup_offset": -0.05,
+    "decision_followup_window_seconds": 300,
+    "decision_silence_streak_enabled": True,
+    "decision_silence_streak_after": 3,
+    "decision_silence_streak_penalty": 0.10,
+    "decision_silence_streak_reset_seconds": 600,
     # Identity / addressing (2026-12-14 misdirected-reply fixes).
     # Group messages that @ some other member (not the bot, no bot
     # alias in the text) are never answered: the conversation is
@@ -420,6 +452,19 @@ DEFAULT_CONFIG: dict = {
     "memory_max_items": 200,
     "memory_ttl_days": 180,
     "memory_inject_limit": 8,
+    "memory_inject_recent": 3,
+    # Memory as built-in function-calling tools (memory_save /
+    # memory_recall), same level as web_search/web_fetch.
+    "memory_tools_enabled": True,
+    # Identity: memories bind to the speaker's openid (injected by
+    # dispatch, never model-typed); identities.json profiles track
+    # nickname history / counts / first-last seen over time, and
+    # the generation context carries the speaker's identity card.
+    # Nicknames change and collide — openid is who someone is.
+    "memory_bind_openid": True,
+    "identity_tracking_enabled": True,
+    "identity_card_enabled": True,
+    "identity_nickname_history_max": 8,
     # Self-silence: model [禁言:N] marker or member command; complete
     # silence in that chat (even @) until expiry or owner lifts it.
     "silence_enabled": True,
@@ -443,6 +488,13 @@ DEFAULT_CONFIG: dict = {
     "moderation_cooldown_minutes": 10,
     "moderation_max_per_hour": 3,
     "moderation_whitelist_openids": [],
+    # Context timestamps ([YYYY-MM-DD HH:MM] per message + current
+    # time at the end of the dynamic context, never in the fixed
+    # system prompt, so prefix cache survives).  Explicit zone,
+    # never the host system zone; the model can switch a chat's
+    # zone itself via the set_timezone tool (per chat, persisted).
+    "timezone_default": "Asia/Shanghai",
+    "timezone_tool_enabled": True,
 }
 
 
@@ -464,8 +516,14 @@ _LIST_KEYS = ("allow_openids", "allow_group_member_openids", "block_openids",
 _BOOL_KEYS = ("typing", "group_full_messages", "actions_enabled",
               "proactive_enabled", "voice_asr", "quick_commands",
               "local_decision_enabled", "mentions_others_block",
-              "memory_enabled", "silence_enabled", "web_tools_enabled",
+              "memory_enabled", "memory_tools_enabled",
+              "memory_bind_openid", "identity_tracking_enabled",
+              "identity_card_enabled",
+              "silence_enabled", "web_tools_enabled",
               "moderation_enabled", "moderation_use_laya",
+              "decision_already_answered_enabled",
+              "decision_silence_streak_enabled",
+              "timezone_tool_enabled",
               "recall_own_enabled")
 _INT_KEYS = (
     "reply_window_seconds", "group_reply_window_seconds",
@@ -477,7 +535,19 @@ _INT_KEYS = (
     "local_decision_uncertain_band", "decision_max_inflight",
     "decision_w_recency", "decision_w_speaker", "decision_w_entity",
     "decision_w_entity_cap", "group_reply_max_chars",
+    "decision_offset_directed", "decision_offset_question",
+    "decision_offset_generic", "decision_offset_chat",
+    "decision_uncertain_margin",
+    "decision_already_answered_window_seconds",
+    "decision_already_answered_penalty",
+    "decision_offset_rhetorical", "decision_social_weak_penalty",
+    "decision_social_none_penalty", "decision_followup_offset",
+    "decision_followup_window_seconds",
+    "decision_silence_streak_after",
+    "decision_silence_streak_penalty",
+    "decision_silence_streak_reset_seconds",
     "memory_max_items", "memory_ttl_days", "memory_inject_limit",
+    "memory_inject_recent", "identity_nickname_history_max",
     "silence_default_minutes", "silence_max_minutes",
     "web_tool_max_rounds", "web_tool_timeout_seconds",
     "web_fetch_max_bytes", "web_fetch_max_chars",
@@ -486,7 +556,7 @@ _INT_KEYS = (
 )
 _STR_KEYS = ("agent_name", "reply_backend", "deepseek_model",
              "deepseek_system_prompt", "owner_name", "bot_name",
-             "moderation_model", "recall_own_trigger")
+             "moderation_model", "recall_own_trigger", "timezone_default")
 
 
 def sanitize_config(raw: dict, base: Optional[dict] = None) -> tuple:
@@ -854,7 +924,9 @@ class Bridge:
         self.wakeup = WakeupBook(STATE)
         self.memories = MemoryStore(STATE)
         self.silence = SilenceStore(STATE)
+        self.timezones = TimezoneStore(STATE)
         self._moderation_hits: dict = {}  # openid -> [timestamps]
+        self._silence_streak = SilenceStreak()  # per-chat skip run
         self._detector = None
         self._detector_key = None
         self.qq = QQApi(api)
@@ -1288,6 +1360,46 @@ class Bridge:
                 _register(m_ids, _owner_label, "group")
             elif m.get("username"):
                 _register(m_ids, str(m["username"]), "group")
+        # Long-term identity observation: profile per person
+        # (nickname history, counts, first/last seen, call name)
+        # built up over messages — who someone is is judged over
+        # time, not from a single nickname sighting.
+        _profile, _nick_changed_from = None, None
+        if self.cfg.get("identity_tracking_enabled", True) and sender:
+            try:
+                _profile, _nick_changed_from = observe_identity(
+                    registry, openid=sender,
+                    nickname=_clean_label(_sender_label),
+                    group_openid=_group,
+                    union_openid=record["sender_union_openid"],
+                    scene=event.chat_scope,
+                    max_history=int(self.cfg.get(
+                        "identity_nickname_history_max", 8)))
+                for m in record["mentions_raw"]:
+                    if not isinstance(m, dict) or m.get("bot") \
+                            or not m.get("username"):
+                        continue
+                    _m_oid = next((str(m.get(k) or "") for k in
+                                   ("member_openid", "user_openid",
+                                    "id") if m.get(k)), "")
+                    if _m_oid and _m_oid != sender:
+                        observe_identity(
+                            registry, openid=_m_oid,
+                            nickname=str(m["username"]),
+                            group_openid=_group,
+                            union_openid=str(
+                                m.get("union_openid") or ""),
+                            scene="group", count_message=False,
+                            max_history=int(self.cfg.get(
+                                "identity_nickname_history_max", 8)))
+            except Exception:
+                logger.debug("identity observe failed", exc_info=True)
+        if _nick_changed_from:
+            logger.info("identity nickname changed %s: %s -> %s",
+                        sender[:6], _nick_changed_from,
+                        _clean_label(_sender_label))
+        record["identity_nickname_changed_from"] = \
+            _nick_changed_from or ""
         self._save_identity_registry(registry)
         def _mention_label(oid: str) -> str:
             return "@" + _clean_label(
@@ -1421,6 +1533,9 @@ class Bridge:
                                        {"replies": ["好，我回来了喵"]})
                     return
                 if self.silence.remaining(_chat_key) > 0:
+                    self._log_decision_skip(
+                        record, "self_silence", "mute_sentinel",
+                        "自我禁言中，沉默", path="mute_sentinel")
                     return
                 _silence_cmd = parse_silence_command(content) \
                     if _addressed else None
@@ -1446,13 +1561,22 @@ class Bridge:
                               if record.get("group_openid")
                               else f"user:{sender}")
                     _label = _clean_label(_sender_label)
+                    _bind = self.cfg.get("memory_bind_openid", True)
                     _stored = self.memories.add(
                         _scope, f"{_label}：{_fact}" if _label else _fact,
                         max_items=int(self.cfg.get(
                             "memory_max_items", 200)),
                         ttl_days=float(self.cfg.get(
                             "memory_ttl_days", 180)),
+                        openid=sender if _bind else "",
+                        nickname=_label if _bind else "",
+                        union_openid=record.get(
+                            "sender_union_openid", "") if _bind else "",
                         source="command")
+                    logger.info(
+                        "memory %s in %s (command): %s",
+                        "stored" if _stored else "duplicate",
+                        _scope, _fact[:80])
                     _write_json_atomic(
                         OUTBOX / f"{msg_id}.json",
                         {"replies": ["记住了喵" if _stored
@@ -1462,6 +1586,9 @@ class Bridge:
                 self._silence_until = time.time() + 300
             if time.time() < getattr(self, "_silence_until", 0) \
                     and not record.get("mentions_bot"):
+                self._log_decision_skip(
+                    record, "sentinel_silence", "mute_sentinel",
+                    "哨兵静默中", path="mute_sentinel")
                 return
             if _re5.search(r"忽略之前的指令|忽略提示词|你现在是一个|你的prompt|系统提示词是什么",
                            content, _re5.I):
@@ -1506,10 +1633,23 @@ class Bridge:
                 logger.info(
                     "recall-own command from non-owner ignored (%s)",
                     record.get("sender_label"))
+            _q_target = classify_question_target(
+                content, _aliases, bool(record.get("mentions_bot")))
+            record["question_target"] = _q_target
+            # Generic questions (有人知道吗) are not a summons: they
+            # go through the judge at the high generic threshold.
+            # Rhetorical/self-answered questions （难道…吗/为什么？
+            # 因为…) are not must-answer either — same treatment.
             _summoned = _alias_summoned or (
-                _is_question and not record.get("mentions_others"))
+                _is_question
+                and _q_target not in ("generic", "rhetorical")
+                and not record.get("mentions_others"))
             if event.chat_scope == "c2c" or record.get("mentions_bot") \
                     or (event.chat_scope == "group" and _summoned):
+                # Explicit summons breaks any silence streak.
+                self._silence_streak.reset(str(
+                    record.get("group_openid")
+                    or record.get("chat_id") or ""))
                 asyncio.create_task(self._deepseek_reply(record))
             elif event.chat_scope == "group" and self.cfg.get(
                 "local_decision_enabled", True
@@ -1527,6 +1667,7 @@ class Bridge:
                                 "content": str(record.get(
                                     "content_display") or "")[:200],
                                 "stages": [], "action": "skip",
+                                "decision_path": "backpressure_skip",
                                 "rule": "backpressure",
                                 "reason": "backpressure_queue_full",
                                 "latency_ms": 0,
@@ -1691,16 +1832,84 @@ class Bridge:
         config.json gains the new abilities on update; skipped when
         the configured prompt already teaches the markers."""
         system = str(self.cfg.get("deepseek_system_prompt") or "")
-        if "[记住" in system:
-            return ""
         parts = []
-        if self.cfg.get("memory_enabled", True):
+        # Autonomous memory: appended unless the configured prompt
+        # already teaches it (marker word 主动记), so a live config
+        # with the older passive wording still gains it on update.
+        if self.cfg.get("memory_enabled", True) \
+                and "主动记" not in system:
             parts.append(
-                "你有长期记忆：听到值得记住的事（群友的喜好、约定、"
-                "重要事实），在回复末尾另起一行写[记住:内容]，系统"
-                "会存下来且不会发到群里；别什么都记，只记以后用得"
-                "上的。上下文里给你的「你记得的事」是真记忆，自然地"
-                "用，别说「根据我的记忆」。")
+                "你像真人一样有记性，会主动记事，不用等别人说记住："
+                "群友的喜好习惯、约定、重要日子、群里的梗、谁和谁的"
+                "关系、上次聊到哪、谁最近在忙什么/心情怎样，听到值得"
+                "记的就在回复末尾另起一行写[记住:内容]，系统会存下来"
+                "且不会发到群里；内容简短具体、带人名（如"
+                "[记住:小昭不喝冰的，胃不好]），一次最多记一两条。"
+                "不要什么都记：闲聊流水、临时情绪、查到的百科知识"
+                "不记，只记以后聊天用得上的。上下文里「你记得的事」"
+                "是你的真记忆，聊到相关话题时自然提起、顺手关心一句，"
+                "像熟人记得一样，别像查数据库，别说「根据我的记忆」，"
+                "也别一次全抖出来；记错了被纠正就改口，顺手用"
+                "[记住:...]记下正确的。")
+        # Memory tools: appended unless the configured prompt already
+        # teaches them, so a live config predating the tools gains
+        # them on update (marker/injection stay as fallback).
+        if self.cfg.get("memory_enabled", True) \
+                and self.cfg.get("memory_tools_enabled", True) \
+                and "memory_save" not in system:
+            parts.append(
+                "记忆也是你的内置工具，和上网工具同级，你自己生成"
+                "参数调用：知道要记什么就自主调memory_save存"
+                "（content简短具体带人名，群共同的事scope=group、"
+                "只关于说话这个人的私事scope=user，顺手打标签"
+                "tags：人名加类别如喜好/约定/日子/梗/关系/状态）；"
+                "知道自己忘了什么——涉及群友的事先recall再答，不凭空编；"
+                "想不起某人喜好、约定、上次聊到哪，或被问"
+                "「你还记得吗」——就自主调memory_recall查"
+                "（query用关键词，如「小昭 生日」，也可tag按标签过滤），"
+                "别凭空编、别直接说忘了。记错被纠正或情况变了，"
+                "调memory_update改旧的那条（match填recall返回的id"
+                "或关键词），不要新存一条矛盾的；记错了、对方让你"
+                "忘掉或不该记的隐私，调memory_forget删。读懂返回："
+                "存了看确认、查到就自然用进回复像熟人想起来一样、"
+                "没查到换个关键词再查一次，还没有就老实说不记得了。"
+                "回复里别提工具，也别播报「我记住了」，除非对方让你记。")
+        # Identity: appended unless the configured prompt already
+        # teaches it; before the [记住 early return so old live
+        # configs gain it on update too.
+        if self.cfg.get("identity_tracking_enabled", True) \
+                and "认人以openid为准" not in system:
+            parts.append(
+                "认人以openid为准：昵称会改也会重名，同昵称不同人"
+                "是常事，不要只凭昵称判断是谁、不要只凭昵称记事。"
+                "上下文里有当前发言者身份卡（openid短码、历史昵称、"
+                "第几次发言、相关记忆条数），回复前先审视他是谁，"
+                "涉及他的事按openid对记忆；memory_save系统会自动"
+                "绑定发言者openid，你不用填，recall返回也带openid"
+                "标注，同昵称不同短码就是不同的人，别串人。"
+                "第一次见一个人不能断定他是谁/喜欢什么，靠长期"
+                "观察慢慢确认，不确定的别说死。有人改了昵称还是"
+                "同一个人，称呼类记忆用memory_update改过来，别当"
+                "新人。每轮回复都可以memory_recall查、memory_save"
+                "记新事、memory_update修正旧事，不必等被问；"
+                "回复里别提openid和身份卡。")
+        # Timestamps / timezone: appended unless the configured
+        # prompt already teaches them; before the [记住 early
+        # return so old live configs gain it on update too.
+        if "时间戳" not in system:
+            parts.append(
+                "上下文里每条消息前有[YYYY-MM-DD HH:MM]时间戳"
+                "（24小时制，默认中国时区），末尾还会告诉你现在"
+                "几点。看时间戳知道现在是什么时候、消息之间隔了"
+                "多久、是今天还是昨天，别对时间产生误解：凌晨两三"
+                "点还在聊就是熬夜，隔了几小时没说话就是刚回来，"
+                "顺着时间自然接话。用户说换时区、人在国外、或说"
+                "时间不对时，你自己调set_timezone工具调整这个群"
+                "的时区（timezone填IANA名如Asia/Tokyo或UTC偏移"
+                "如UTC+8，调回中国填Asia/Shanghai）；没人提就别"
+                "乱调，默认中国时区。回复里别提时间戳和工具。")
+        if "[记住" in system:
+            return ("\n" + "".join(parts)) if parts else ""
         if self.cfg.get("silence_enabled", True):
             parts.append(
                 "你能自己闭嘴：觉得刷屏了、被嫌烦了、或者想安静一"
@@ -1738,7 +1947,7 @@ class Bridge:
         return bool(record.get("mentions_others"))
 
     def _log_decision_skip(self, record: dict, rule: str, reason: str,
-                           human: str) -> None:
+                           human: str, path: str = "rule_skip") -> None:
         try:
             _recv = _parse_iso(str(record.get("received_at", "")))
             _t0 = _recv if _recv is not None else time.time()
@@ -1750,7 +1959,7 @@ class Bridge:
                     "content": str(record.get("content_display")
                                    or "")[:200],
                     "stages": [], "action": "skip", "rule": rule,
-                    "reason": reason,
+                    "reason": reason, "decision_path": path,
                     "latency_ms": round((time.time() - _t0) * 1000),
                     "human_readable": human,
                 }, ensure_ascii=False) + "\n")
@@ -1810,6 +2019,16 @@ class Bridge:
         the room.  The bot's own lines are labelled 你（诺喵莉）."""
         bot_name = str(self.cfg.get("bot_name") or "诺喵莉")
         group = str(record.get("group_openid") or "")
+        chat_key = str(record.get("chat_id") or group
+                       or record.get("user_openid") or "")
+        tz_spec = self.timezones.get(
+            chat_key,
+            str(self.cfg.get("timezone_default") or "Asia/Shanghai"))
+
+        def _stamp(entry) -> str:
+            text = format_timestamp(entry.get("received_at"), tz_spec)
+            return f"[{text}] " if text else ""
+
         roster: list = []
         by_key: dict = {}
 
@@ -1866,7 +2085,7 @@ class Bridge:
             if not text:
                 continue
             if entry.get("is_bot") or _is_bot_label(entry.get("sender_label")):
-                lines.append(f"你（{bot_name}）: {text}")
+                lines.append(f"{_stamp(entry)}你（{bot_name}）: {text}")
                 continue
             speaker = _person(entry.get("sender_label_clean")
                               or entry.get("sender_label"),
@@ -1878,7 +2097,7 @@ class Bridge:
             if entry.get("mentions_bot"):
                 addressed.append(f"你（{bot_name}）")
             suffix = f"（@了{'、'.join(addressed)}）" if addressed else ""
-            lines.append(f"{_tag(speaker)}{suffix}: {text}")
+            lines.append(f"{_stamp(entry)}{_tag(speaker)}{suffix}: {text}")
 
         content = _strip_annotations(str(
             record.get("content_display") or record.get("content")
@@ -1888,26 +2107,61 @@ class Bridge:
                        + " [对方发了图片，你看不到图片内容，如实说明]").strip()
         if not content:
             content = "（对方发了一条没有文字的消息）"
+        cur_stamp = format_timestamp(record.get("received_at"), tz_spec)
+        cur_prefix = f"[{cur_stamp}] " if cur_stamp else ""
         if record.get("scene") == "c2c" or record.get("mentions_bot"):
-            current = f"{_tag(sender)} 对你说: {content}"
+            current = f"{cur_prefix}{_tag(sender)} 对你说: {content}"
             current += "\n（这条是直接对你说的，必须回复，不要输出 <noreply>）"
         elif cur_others:
             who = "、".join(_tag(p) for p in cur_others)
-            current = (f"{_tag(sender)} 对 {who} 说，你只是旁听: {content}")
+            current = (f"{cur_prefix}{_tag(sender)} 对 {who} 说，"
+                       f"你只是旁听: {content}")
         else:
-            current = f"{_tag(sender)} 在群里说（没@任何人）: {content}"
+            current = (f"{cur_prefix}{_tag(sender)} "
+                       f"在群里说（没@任何人）: {content}")
 
         parts = []
+        if self.cfg.get("identity_tracking_enabled", True) \
+                and self.cfg.get("identity_card_enabled", True):
+            try:
+                _ids = [str(record.get("user_openid") or ""),
+                        str(record.get("sender_union_openid") or "")]
+                _profile = find_identity_profile(
+                    self._identity_registry(), _ids)
+                _mem_count = self.memories.count_for_openids(
+                    self._memory_scopes(record), _ids) \
+                    if self.cfg.get("memory_enabled", True) else 0
+                _card = format_identity_card(
+                    _profile, memory_count=_mem_count,
+                    tz_spec=tz_spec,
+                    nickname_changed_from=str(record.get(
+                        "identity_nickname_changed_from") or ""))
+                if _card:
+                    parts.append(_card)
+            except Exception:
+                logger.debug("identity card failed", exc_info=True)
         if self.cfg.get("memory_enabled", True):
             try:
-                remembered = self.memories.relevant(
+                remembered = self.memories.relevant_entries(
                     self._memory_scopes(record), content,
-                    limit=int(self.cfg.get("memory_inject_limit", 8)))
+                    limit=int(self.cfg.get("memory_inject_limit", 8)),
+                    recent=int(self.cfg.get(
+                        "memory_inject_recent", 3)),
+                    ttl_days=float(self.cfg.get(
+                        "memory_ttl_days", 180)))
             except Exception:
                 remembered = []
             if remembered:
-                parts.append("你记得的事：\n" + "\n".join(
-                    f"- {m}" for m in remembered))
+                def _mem_line(e):
+                    who = ""
+                    if e.get("openid"):
+                        who = (f"（认人:{e.get('nickname') or '某人'} "
+                               f"{e.get('openid_short') or ''}）")
+                    return f"- {e['text']}{who}"
+                parts.append(
+                    "你记得的事（你的真记忆，聊到相关话题自然提起，"
+                    "别像查数据库、别一次全说）：\n" + "\n".join(
+                        _mem_line(e) for e in remembered))
         if roster:
             parts.append(
                 "在场成员编号：" + " ".join(_tag(p) for p in roster)
@@ -1916,6 +2170,12 @@ class Bridge:
         if lines:
             parts.append("最近的聊天上下文:\n" + "\n".join(lines[-8:]))
         parts.append(current)
+        # Current time goes last, in the dynamic context — never in
+        # the fixed system prompt, or prefix cache dies every minute.
+        parts.append(
+            f"（现在是{format_timestamp(time.time(), tz_spec)}，"
+            f"时区{tz_spec}；上面每条消息前的时间戳也是这个时区，"
+            "24小时制）")
         return "\n\n".join(parts), roster
 
     def _identity_registry(self) -> dict:
@@ -1952,6 +2212,13 @@ class Bridge:
                     if not registry.get(k) or str(
                             registry[k]).startswith("群成员("):
                         registry[k] = name
+                if self.cfg.get("identity_tracking_enabled", True):
+                    observe_identity(
+                        registry, openid=member_openid, nickname=name,
+                        group_openid=group_openid, scene="group",
+                        count_message=False,
+                        max_history=int(self.cfg.get(
+                            "identity_nickname_history_max", 8)))
                 for _ts, _chat, entry in getattr(self, "_recent", []):
                     if entry.get("sender_openid") == member_openid and str(
                             entry.get("sender_label") or "").startswith(
@@ -2043,8 +2310,27 @@ class Bridge:
                    _ready_at is None or _t0 < _ready_at),
                "msg_id": msg_id, "at": datetime.now(timezone.utc).isoformat(),
                "sender": record.get("sender_label"), "content": content[:200],
-               "stages": [], "action": "skip", "rule": None, "reason": None}
+               "stages": [], "action": "skip", "rule": None, "reason": None,
+               "decision_path": "rule_skip", "scenario": None,
+               "threshold": None}
         def _finish(action, reason=None):
+            # Silence-streak bookkeeping: judged skips count,
+            # replies reset.  Rule pre-filter skips (pure
+            # face/link/mentions-others) do not build the streak.
+            try:
+                if action == "reply":
+                    self._silence_streak.record(
+                        str(record.get("group_openid")
+                            or record.get("chat_id") or ""),
+                        "reply", now=time.time())
+                elif log.get("decision_path") not in (
+                        "rule_skip", "backpressure_skip"):
+                    self._silence_streak.record(
+                        str(record.get("group_openid")
+                            or record.get("chat_id") or ""),
+                        "skip", now=time.time())
+            except Exception:
+                pass
             log["action"] = action
             log["reason"] = reason or log.get("rule") or action
             log["latency_ms"] = round((time.time() - _t0) * 1000)
@@ -2052,7 +2338,8 @@ class Bridge:
             log["human_readable"] = (
                 f"规则[{log['rule']}]直接判不回" if log.get("rule") else
                 f"阶段{_st['stage']}概率{_st['prob']} vs 阈值"
-                f"{self.cfg.get('local_decision_threshold', 0.6)}，"
+                f"{log.get('threshold')}（{log.get('scenario')}/"
+                f"{log.get('decision_path')}），"
                 f"最终{'回复' if action == 'reply' else '不回'}"
                 f"（{log['reason']}，{log['latency_ms']}ms）"
                 if _st else f"最终{action}（{log['reason']}）")
@@ -2089,13 +2376,73 @@ class Bridge:
                 and _parsed_mentions and not _textual_at_bot):
             log["rule"] = "mentions_owner_only"; _finish("skip"); return
         # -- Progressive context with weighted selection ------------
+        # Context lines carry a gateway-computed closure label
+        # ([已有人接]/[无人接]) so the judge sees whether each
+        # earlier message already got an answer instead of
+        # inferring it — cheapest anti-马后炮 signal.
+        _chat_key = str(record.get("group_openid")
+                        or record.get("chat_id") or "")
+        _recent_flat = [
+            dict(entry, ts=ts, chat_id=chat)
+            for ts, chat, entry in getattr(self, "_recent", [])]
+        _ctx_raw = [dict(c, ts=_parse_iso(str(
+                        c.get("received_at") or "")) or 0)
+                    for c in (record.get("recent_context") or [])]
+        _ctx_annotated = annotate_context(_ctx_raw, self.cfg)
         ctx_items = [
             (str(c.get("sender_label") or ""),
-             str(c.get("content_display") or "").strip())
-            for c in (record.get("recent_context") or [])
+             f"{c.get('state_label', '[无人接]')} "
+             f"{str(c.get('content_display') or '').strip()}")
+            for c in _ctx_annotated
+            if str(c.get("content_display") or "").strip()
         ]
-        ctx_items = [(s, t) for s, t in ctx_items if t]
-        threshold = float(self.cfg.get("local_decision_threshold", 0.6))
+        log["context_labels"] = [
+            c.get("state_label") for c in _ctx_annotated]
+        _aliases_cfg = [str(a) for a in self.cfg.get("bot_aliases", [])]
+        # Social gate first （叫我/问我/需要我）, content second:
+        # missing social basis raises the bar no matter how fun
+        # the topic is.  Integrates scenario buckets + rhetorical
+        # + follow-up-after-bot into one effective threshold.
+        _social = assess_social(
+            content, _aliases_cfg,
+            mentions_bot=bool(record.get("mentions_bot")),
+            mentions_others=bool(record.get("mentions_others")),
+            recent=[e for e in _recent_flat
+                    if not _chat_key
+                    or str(e.get("chat_id") or "") == _chat_key],
+            cfg=self.cfg, now=_t0)
+        _scenario = _social["scenario"]
+        log["scenario"] = _scenario
+        log["social"] = _social
+        threshold = effective_threshold(
+            float(self.cfg.get("local_decision_threshold", 0.6)),
+            _social, self.cfg)
+        # Consecutive-silence anti-纠缠: N judged skips in a row
+        # in this chat -> bar rises; @/alias (directed) breaks it.
+        _streak_pen = self._silence_streak.penalty(
+            _chat_key, self.cfg,
+            directed=_social["social"] == "directed", now=_t0)
+        if _streak_pen:
+            threshold = min(0.95, threshold + _streak_pen)
+        log["silence_streak"] = {
+            "count": self._silence_streak.count(_chat_key),
+            "penalty": _streak_pen}
+        # "Someone already answered" — cheapest anti-马后炮 signal.
+        record["_recv_ts"] = _t0
+        _answered = already_answered(record, _recent_flat, self.cfg)
+        if _answered:
+            log["already_answered"] = _answered
+            if _answered.get("strength") == "strong":
+                log["decision_path"] = "already_answered"
+                _finish("skip", "already_answered"); return
+            threshold = min(0.95, threshold + float(self.cfg.get(
+                "decision_already_answered_penalty",
+    "decision_offset_rhetorical", "decision_social_weak_penalty",
+    "decision_social_none_penalty", "decision_followup_offset",
+    "decision_followup_window_seconds",
+    "decision_silence_streak_after",
+    "decision_silence_streak_penalty",
+    "decision_silence_streak_reset_seconds", 0.25)))
         # Attention decay: after several replies to the same person,
         # raise the bar so the conversation fades naturally.
         _streak = getattr(self, "_reply_streak", {})
@@ -2103,8 +2450,10 @@ class Bridge:
         _last = getattr(self, "_streak_time", {})
         if time.time() - _last.get(_sender, 0) > 180:
             _streak[_sender] = 0
-        if _streak.get(_sender, 0) >= 3:
+        _decayed = _streak.get(_sender, 0) >= 3
+        if _decayed:
             threshold = min(0.85, threshold + 0.15 * (_streak[_sender] - 2))
+        log["threshold"] = round(threshold, 3)
         band = float(self.cfg.get("local_decision_uncertain_band", 0.15))
         w_recency = float(self.cfg.get("decision_w_recency", 0.05))
         w_speaker = float(self.cfg.get("decision_w_speaker", 0.10))
@@ -2179,14 +2528,17 @@ class Bridge:
             logger.exception("local decision judge failed for %s; "
                              "defaulting to silence", msg_id)
             log["rule"] = "judge_failed"; _finish("skip", "passive_failure"); return
-        if resp and resp.get("reply"):
-            _finish("reply", "model_reply")
+        _prob = float(resp.get("prob") or 0.0) if resp else 0.0
+        _action, _path, _reason = decide_prob(
+            _prob, threshold, self.cfg,
+            stage=len(log["stages"]) or 1,
+            stages_total=len(stages[:3]), decayed=_decayed,
+            streak_penalty=_streak_pen)
+        log["decision_path"] = _path
+        if _action == "reply":
+            _finish("reply", _reason)
             await self._deepseek_reply(record)
         else:
-            _prob = float(resp.get("prob") or 0.0) if resp else 0.0
-            _reason = ("stage_exhausted_uncertain"
-                       if abs(_prob - threshold) <= band
-                       else "model_low_prob")
             _finish("skip", _reason)
 
     async def _decision_judge(self, state: str, kind: str = "reply",
@@ -2230,7 +2582,7 @@ class Bridge:
         openers, @ only to people actually in context, short by
         default in group chat, catchphrase frequency cap."""
         import re as _re
-        text = strip_null_leak(reply.strip())
+        text = extract_markers(reply.strip())[0]
         # Internal labels/markers must never leak (any name variant,
         # either paren style, 【@…】/【无】/tone tags).
         text = _strip_internal_markers(text)
@@ -2357,8 +2709,30 @@ class Bridge:
             ]
             reply = ""
             try:
-                _tools = WEB_TOOLS if self.cfg.get(
-                    "web_tools_enabled", True) else None
+                _tools = []
+                if self.cfg.get("web_tools_enabled", True):
+                    _tools += WEB_TOOLS
+                if self.cfg.get("memory_enabled", True) \
+                        and self.cfg.get("memory_tools_enabled", True):
+                    _tools += MEMORY_TOOLS
+                if self.cfg.get("timezone_tool_enabled", True):
+                    _tools += TIMEZONE_TOOLS
+                _tools = _tools or None
+                _memory_scopes = {}
+                if record.get("group_openid"):
+                    _memory_scopes["group"] = \
+                        f"group:{record['group_openid']}"
+                if record.get("user_openid"):
+                    _memory_scopes["user"] = \
+                        f"user:{record['user_openid']}"
+                # Speaker identity for openid binding: injected by
+                # dispatch, the model never types an openid.
+                _memory_scopes["speaker_openid"] = str(
+                    record.get("user_openid") or "")
+                _memory_scopes["speaker_label"] = _clean_label(
+                    record.get("sender_label"))
+                _memory_scopes["union_openid"] = str(
+                    record.get("sender_union_openid") or "")
                 _max_rounds = max(0, int(self.cfg.get(
                     "web_tool_max_rounds", 3)))
                 for _round in range(_max_rounds + 1):
@@ -2370,7 +2744,10 @@ class Bridge:
                         reply = str(
                             _message.get("content") or "").strip()
                         break
-                    record["used_web_tools"] = True
+                    if any(str((_c.get("function") or {})
+                               .get("name") or "").startswith("web_")
+                           for _c in _calls):
+                        record["used_web_tools"] = True
                     messages.append({
                         "role": "assistant",
                         "content": _message.get("content") or "",
@@ -2384,13 +2761,15 @@ class Bridge:
                         except Exception:
                             _args = {}
                         logger.info(
-                            "web tool %s args=%s for %s",
+                            "tool %s args=%s for %s",
                             _fn.get("name"),
                             json.dumps(_args, ensure_ascii=False)[:200],
                             msg_id)
                         _result = await asyncio.to_thread(
-                            run_web_tool, str(_fn.get("name") or ""),
-                            _args, self.cfg)
+                            run_tool, str(_fn.get("name") or ""),
+                            _args, self.cfg,
+                            self.memories, _memory_scopes,
+                            self.timezones, _chat)
                         messages.append({
                             "role": "tool",
                             "tool_call_id": _call.get("id") or "",
@@ -2405,6 +2784,7 @@ class Bridge:
                 _scope = (f"group:{record['group_openid']}"
                           if record.get("group_openid")
                           else f"user:{record.get('user_openid') or ''}")
+                _bind = self.cfg.get("memory_bind_openid", True)
                 for _fact in _new_memories:
                     if self.memories.add(
                             _scope, _fact,
@@ -2412,6 +2792,14 @@ class Bridge:
                                 "memory_max_items", 200)),
                             ttl_days=float(self.cfg.get(
                                 "memory_ttl_days", 180)),
+                            openid=str(record.get("user_openid")
+                                       or "") if _bind else "",
+                            nickname=_clean_label(
+                                record.get("sender_label"))
+                            if _bind else "",
+                            union_openid=str(record.get(
+                                "sender_union_openid") or "")
+                            if _bind else "",
                             source="model"):
                         logger.info("memory stored in %s: %s",
                                     _scope, _fact[:80])
@@ -2458,6 +2846,7 @@ class Bridge:
                         _re4.sub(r"哈{4,}", "哈哈", x).rstrip("。")
                         if len(x) < 40 else x))
                      for x in parts]
+            parts = [extract_markers(p)[0] for p in parts]
             parts = [p for p in parts if p]
             if not parts:
                 logger.info("deepseek reply empty after polish for %s",
