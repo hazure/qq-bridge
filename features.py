@@ -690,6 +690,36 @@ class MemoryStore:
                     total += 1
         return total
 
+    def bot_nicknames(self, scopes=None) -> list:
+        """Names members call the bot, learned from active memories
+        (「X叫我喵莉/莉」) plus explicit 称呼/昵称/外号-tagged entries.
+        The decision layer merges these into alias matching so a
+        remembered nickname summons her without a config edit."""
+        now = time.time()
+        data = self._load()
+        self._ensure_fields(data)
+        texts, tagged = [], []
+        for scope, entries in data.items():
+            if scopes is not None and scope not in scopes:
+                continue
+            for e in self._prune(entries, now):
+                if not self._is_active(e):
+                    continue
+                texts.append(str(e.get("text") or ""))
+                tags = [str(t) for t in (e.get("tags") or [])]
+                if {"称呼", "昵称", "外号", "别名"} & set(tags):
+                    for t in tags:
+                        if t in ("称呼", "昵称", "外号", "别名", "梗",
+                                 "喜好", "约定", "日子", "关系",
+                                 "状态") or t.startswith("oid-"):
+                            continue
+                        tagged.extend(_clean_nickname_candidate(t))
+        out = extract_bot_nicknames(texts)
+        for name in tagged:
+            if name not in out:
+                out.append(name)
+        return out
+
 
 _MEMORY_COMMAND_RE = re.compile(
     r"^(?:帮我|帮忙)?记住[，,：:\s]*(.{2,200})$", re.S)
@@ -1981,14 +2011,154 @@ _GENERIC_QUESTION_RE = re.compile(
     r"anyone|anybody|does anyone", re.I)
 
 
+# ── bot nicknames: config aliases + names learned from memory ─────
+# The bot remembers what members call it (「星野梓の猫喵叫我喵莉/莉」)
+# but the decision layer never read that memory, so shouting the
+# learned name got silence.  Learned names are extracted from active
+# memories and merged into alias matching automatically — no config
+# edit needed when a new nickname sticks.  Multi-char names are
+# strong aliases (plain substring); a single CJK char （莉） is a
+# weak alias: it only counts as a summons with summon context
+# （莉理理我 / 莉在吗 / 莉，…), never inside another word （茉莉/莉莉）.
+BUILTIN_BOT_ALIASES = ("诺喵莉", "诺喵", "喵莉", "AyaSanKo", "aya",
+                       "Aya", "机器人", "猫娘")
+
+_NICKNAME_PATTERNS = (
+    # X叫我喵莉/莉 · 管我叫喵莉 · 喊我喵莉 · 称呼我为喵莉
+    re.compile(r"(?:管我叫|喊我|叫我|称呼我为?|称我为)"
+               r"[「『\"'“]?\s*([^\s，。！？!?、；;：:「」『』\"'”]{1,16})"),
+    # 我叫你喵莉 · 以后叫你喵莉 · 大家叫你喵莉
+    re.compile(r"叫你[「『\"'“]?\s*([^\s，。！？!?、；;：:「」『』\"'”]{1,16})"),
+    # 你的昵称/外号/小名是喵莉 · 诺喵莉的昵称是喵莉
+    re.compile(r"(?:你的|诺喵莉的|机器人的|猫娘的)(?:昵称|外号|小名|别名)"
+               r"(?:是|叫|为)?[「『\"'“]?\s*"
+               r"([^\s，。！？!?、；;：:「」『』\"'”]{1,16})"),
+)
+_NICKNAME_STOP = {
+    "什么", "名字", "一声", "一下", "我", "你", "她", "他", "它",
+    "机器人", "猫娘", "诺喵莉", "诺喵", "了", "的", "吧", "呀",
+    "啊", "呢", "吗", "好吗", "可以吗", "行吗",
+}
+_NICKNAME_TRAIL = re.compile(
+    r"(了|吧|呀|啊|呢|吗|好吗|可以吗|行吗|就行|就好|就可以)+$")
+
+
+def _clean_nickname_candidate(raw: str) -> list:
+    """One captured blob -> nickname candidates.  「喵莉/莉」 splits
+    into both; trailing particles and stopwords are dropped."""
+    out = []
+    for part in re.split(r"[/／、，,或和与·・]+", str(raw or "")):
+        name = part.strip("「」『』\"'“”‘’()（）[]【】@# ")
+        name = _NICKNAME_TRAIL.sub("", name)
+        # A capture that swallowed a verb phrase is not a name.
+        if not name or len(name) > 6 or name in _NICKNAME_STOP:
+            continue
+        if re.search(r"[的了是是在有和跟被把让给对从到去来上下里中]"
+                     r".{2,}$", name) and len(name) > 3:
+            continue
+        if name not in out:
+            out.append(name)
+    return out
+
+
+def extract_bot_nicknames(texts) -> list:
+    """Learned bot nicknames from memory texts, order-preserving.
+
+    Only first-person / addressed-to-bot phrasings count （叫我X /
+    叫你X / 你的昵称是X): 「大家都叫她小莉」is about someone else
+    and must not turn 小莉 into a bot alias."""
+    out = []
+    for text in texts or ():
+        for pat in _NICKNAME_PATTERNS:
+            for m in pat.finditer(str(text or "")):
+                for name in _clean_nickname_candidate(m.group(1)):
+                    if name not in out:
+                        out.append(name)
+    return out
+
+
+def split_aliases(aliases) -> tuple:
+    """(strong, weak): weak = single CJK char, summon-context only."""
+    strong, weak = [], []
+    for a in aliases or ():
+        a = str(a or "").strip()
+        if not a:
+            continue
+        if len(a) == 1 and "\u4e00" <= a <= "\u9fff":
+            if a not in weak:
+                weak.append(a)
+        elif a.lower() not in {s.lower() for s in strong}:
+            strong.append(a)
+    return strong, weak
+
+
+def merge_bot_aliases(cfg_aliases=(), learned=()) -> tuple:
+    """Effective (strong, weak) aliases: built-ins ∪ config ∪ memory.
+
+    Built-ins always apply: the live config.json is preserved across
+    auto-updates, so a nickname added only to the repo config would
+    never reach the running bot."""
+    return split_aliases(list(BUILTIN_BOT_ALIASES)
+                         + list(cfg_aliases or ())
+                         + list(learned or ()))
+
+
+# Summon context after a weak (single-char) nickname: 莉理理我 /
+# 莉在吗 / 莉出来 / 莉呢 / 莉？… — but not 莉莉 (a name) or 莉亚.
+_WEAK_SUMMON_SUFFIX = re.compile(
+    r"^(?:理理我|理我|在吗|在不在|在么|出来|回我|说话|听见|听得到|"
+    r"醒醒|别睡|看看|帮我|救我|过来|呢|呀|啊|嘛|哦|喔|啦|"
+    r"[？?！!~～…、，,：:\s]|$)")
+
+
+def _weak_alias_summoned(text: str, weak: str) -> bool:
+    """Single-char nickname counts only as a call, not inside a word:
+    茉莉花 / 莉莉 / 小莉来了 never summon; 莉理理我 / 莉在吗 do."""
+    for m in re.finditer(re.escape(weak), text):
+        before = text[:m.start()]
+        after = text[m.end():]
+        # Preceded by a CJK char -> part of a longer word/name
+        # （茉莉、小莉、玛莉）, unless that char is itself a call
+        # particle boundary handled by punctuation above.
+        if before and "\u4e00" <= before[-1] <= "\u9fff":
+            continue
+        if _WEAK_SUMMON_SUFFIX.match(after):
+            return True
+    return False
+
+
+def alias_summon(content: str, aliases=(), weak_aliases=()):
+    """(summoned, matched_alias): strong substring or weak-context."""
+    text = str(content or "")
+    low = text.lower()
+    for a in aliases or ():
+        if a and str(a).lower() in low:
+            return True, str(a)
+    for a in weak_aliases or ():
+        if a and _weak_alias_summoned(text, str(a)):
+            return True, str(a)
+    return False, ""
+
+
+def bot_alias_context_line(aliases=(), weak_aliases=()) -> str:
+    """One line for the judge context: these names all mean the bot,
+    so the decision model knows a learned nickname is a summons."""
+    names = [str(a) for a in (aliases or ()) if a] + \
+            [str(a) for a in (weak_aliases or ()) if a]
+    if not names:
+        return ""
+    return ("（群里叫" + "/".join(names)
+            + "都是在叫你，听到这些称呼就是对你说话）")
+
+
 def classify_question_target(content: str, aliases=(),
-                             mentions_bot: bool = False) -> str:
+                             mentions_bot: bool = False,
+                             weak_aliases=()) -> str:
     """Addressing of a group message: 'directed' (@bot / alias call),
     'generic' (泛指提问: 有人知道吗…), 'question' (plain question,
     no explicit addressee), or 'chat'."""
     text = str(content or "")
-    if mentions_bot or any(a and str(a).lower() in text.lower()
-                           for a in aliases):
+    if mentions_bot or alias_summon(text, aliases, weak_aliases)[0]:
         return "directed"
     if not _QUESTION_RE.search(text):
         return "chat"
@@ -2065,7 +2235,8 @@ def already_answered(record: dict, recent: list, cfg: dict,
 
 def assess_social(content: str, aliases=(), mentions_bot: bool = False,
                   mentions_others: bool = False, recent: list = (),
-                  cfg: dict = None, now: Optional[float] = None) -> dict:
+                  cfg: dict = None, now: Optional[float] = None,
+                  weak_aliases=()) -> dict:
     """Social gate first: is this calling me / asking me / needing
     me?  Content being fun to answer must not override a missing
     social basis.  Returns {scenario, social, penalty, reason}
@@ -2079,7 +2250,8 @@ def assess_social(content: str, aliases=(), mentions_bot: bool = False,
     none: idle chat, rhetorical questions, talk aimed at others.
     """
     cfg = cfg or {}
-    scenario = classify_question_target(content, aliases, mentions_bot)
+    scenario = classify_question_target(content, aliases, mentions_bot,
+                                        weak_aliases)
     if scenario == "directed":
         return {"scenario": scenario, "social": "directed",
                 "penalty": 0.0, "reason": "called_bot"}

@@ -29,12 +29,14 @@
   "bot_aliases": [
     "诺喵莉",
     "诺喵",
+    "喵莉",
     "AyaSanKo",
     "aya",
     "Aya",
     "机器人",
     "猫娘"
   ],
+  "bot_alias_dynamic_enabled": true,
   "reconnect_notice_max_age_seconds": 600,
   "mentions_others_block": true,
   "recall_own_enabled": true,

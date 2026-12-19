@@ -122,6 +122,7 @@ from features import (
     SilenceStreak, annotate_context, assess_social,
     already_answered, classify_question_target, decide_prob,
     effective_threshold, scenario_threshold,
+    alias_summon, bot_alias_context_line, merge_bot_aliases,
 )
 
 BASE = Path(os.environ.get("QQ_BRIDGE_HOME", Path(__file__).resolve().parent))
@@ -444,7 +445,14 @@ DEFAULT_CONFIG: dict = {
     "owner_name": "",
     "bot_name": "",
     "bot_member_openids": [],
-    "bot_aliases": ["AyaSanKo", "aya", "机器人", "猫娘"],
+    # Built-in aliases always apply (live config.json survives
+    # auto-updates, so repo-config-only names would never land);
+    # config adds more, and nicknames learned in memory （叫我喵莉）
+    # merge in dynamically.  Single-char learned names （莉） are
+    # weak: summon context only, never inside another word （茉莉）.
+    "bot_aliases": ["诺喵莉", "诺喵", "喵莉", "AyaSanKo", "aya",
+                    "机器人", "猫娘"],
+    "bot_alias_dynamic_enabled": True,
     "group_reply_max_chars": 120,
     # ── memory / self-silence / web tools / moderation (2026-12-20) ──
     # Long-term memory (state/memories.json, per group + per user).
@@ -524,6 +532,7 @@ _BOOL_KEYS = ("typing", "group_full_messages", "actions_enabled",
               "decision_already_answered_enabled",
               "decision_silence_streak_enabled",
               "timezone_tool_enabled",
+              "bot_alias_dynamic_enabled",
               "recall_own_enabled")
 _INT_KEYS = (
     "reply_window_seconds", "group_reply_window_seconds",
@@ -927,6 +936,7 @@ class Bridge:
         self.timezones = TimezoneStore(STATE)
         self._moderation_hits: dict = {}  # openid -> [timestamps]
         self._silence_streak = SilenceStreak()  # per-chat skip run
+        self._alias_cache: tuple = (0.0, [], [])  # (mem mtime, s, w)
         self._detector = None
         self._detector_key = None
         self.qq = QQApi(api)
@@ -955,6 +965,40 @@ class Bridge:
                 downloader,
                 log_tag="QQBridge",
             )
+
+    def _bot_aliases(self) -> tuple:
+        """Effective (strong, weak) bot aliases for summons.
+
+        Built-ins ∪ config bot_aliases ∪ nicknames learned in memory
+        (「X叫我喵莉/莉」): she remembered being called 喵莉 but the
+        decision layer never read that memory, so shouting it got
+        silence.  Learned names merge automatically — no config
+        edit when a new nickname sticks.  Cached on memories.json
+        mtime so the per-message cost is one stat()."""
+        learned = []
+        if self.cfg.get("bot_alias_dynamic_enabled", True) \
+                and self.cfg.get("memory_enabled", True):
+            try:
+                mtime = self.memories.path.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            cached_mtime, cached_s, cached_w = self._alias_cache
+            if mtime and mtime == cached_mtime:
+                return cached_s, cached_w
+            try:
+                learned = self.memories.bot_nicknames()
+            except Exception:
+                logger.debug("learned nickname scan failed",
+                             exc_info=True)
+            strong, weak = merge_bot_aliases(
+                self.cfg.get("bot_aliases", []), learned)
+            self._alias_cache = (mtime, strong, weak)
+            if learned:
+                logger.info("bot nicknames from memory: %s "
+                            "(strong=%s weak=%s)",
+                            learned, strong, weak)
+            return strong, weak
+        return merge_bot_aliases(self.cfg.get("bot_aliases", []), [])
 
     def reload_config(self) -> bool:
         """Hot-reload config.json when its mtime changed.
@@ -1502,9 +1546,11 @@ class Bridge:
             if ("bot" in _sender_label.lower() or "机器人" in _sender_label) \
                     and "AyaSanKo" not in _sender_label:
                 return
-            _aliases = [str(a).lower() for a in self.cfg.get(
-                "bot_aliases", ["AyaSanKo", "aya", "机器人", "猫娘"])]
-            _alias_summoned = any(a in content.lower() for a in _aliases)
+            _aliases, _weak_aliases = self._bot_aliases()
+            _alias_summoned, _matched_alias = alias_summon(
+                content, _aliases, _weak_aliases)
+            if _matched_alias:
+                record["matched_alias"] = _matched_alias
             _addressed = bool(record.get("mentions_bot")
                               or _alias_summoned
                               or event.chat_scope == "c2c")
@@ -1555,7 +1601,7 @@ class Bridge:
             # Explicit memory command: 「记住xxx」 addressed to the bot.
             if self.cfg.get("memory_enabled", True) and _addressed:
                 _fact = parse_memory_command(
-                    content, self.cfg.get("bot_aliases", []))
+                    content, _aliases + _weak_aliases)
                 if _fact:
                     _scope = (f"group:{record['group_openid']}"
                               if record.get("group_openid")
@@ -1623,7 +1669,7 @@ class Bridge:
                          or record.get("sender_is_owner")
                          or event.chat_scope == "c2c") \
                     and _is_recall_own_command(
-                        content, self.cfg.get("bot_aliases", [])):
+                        content, _aliases + _weak_aliases):
                 _trigger = str(self.cfg.get(
                     "recall_own_trigger", "owner")).lower()
                 if _trigger == "anyone" or record.get("sender_is_owner") \
@@ -1634,7 +1680,8 @@ class Bridge:
                     "recall-own command from non-owner ignored (%s)",
                     record.get("sender_label"))
             _q_target = classify_question_target(
-                content, _aliases, bool(record.get("mentions_bot")))
+                content, _aliases, bool(record.get("mentions_bot")),
+                _weak_aliases)
             record["question_target"] = _q_target
             # Generic questions (有人知道吗) are not a summons: they
             # go through the judge at the high generic threshold.
@@ -2109,7 +2156,8 @@ class Bridge:
             content = "（对方发了一条没有文字的消息）"
         cur_stamp = format_timestamp(record.get("received_at"), tz_spec)
         cur_prefix = f"[{cur_stamp}] " if cur_stamp else ""
-        if record.get("scene") == "c2c" or record.get("mentions_bot"):
+        if record.get("scene") == "c2c" or record.get("mentions_bot") \
+                or record.get("matched_alias"):
             current = f"{cur_prefix}{_tag(sender)} 对你说: {content}"
             current += "\n（这条是直接对你说的，必须回复，不要输出 <noreply>）"
         elif cur_others:
@@ -2121,6 +2169,12 @@ class Bridge:
                        f"在群里说（没@任何人）: {content}")
 
         parts = []
+        try:
+            _alias_line = bot_alias_context_line(*self._bot_aliases())
+            if _alias_line:
+                parts.append(_alias_line)
+        except Exception:
+            logger.debug("alias context line failed", exc_info=True)
         if self.cfg.get("identity_tracking_enabled", True) \
                 and self.cfg.get("identity_card_enabled", True):
             try:
@@ -2363,10 +2417,11 @@ class Bridge:
         # @-rule only fires on a successful parse. If the platform
         # mention markup is absent/unparsed, fall through to the
         # model instead of guessing. Textual aliases are configurable.
-        _aliases = [str(a) for a in self.cfg.get(
-            "bot_aliases", ["AyaSanKo", "机器人", "猫娘"])]
-        _textual_at_bot = any(
-            ("@" + a) in content or a in content for a in _aliases)
+        _aliases, _weak_aliases = self._bot_aliases()
+        _textual_at_bot, _matched_alias = alias_summon(
+            content, _aliases, _weak_aliases)
+        log["bot_aliases"] = _aliases + _weak_aliases
+        log["matched_alias"] = _matched_alias
         _parsed_mentions = bool(record.get("mentions_raw")) or "@" in content
         if self._mentions_others_blocked(record, _textual_at_bot):
             log["rule"] = "mentions_others"
@@ -2398,13 +2453,12 @@ class Bridge:
         ]
         log["context_labels"] = [
             c.get("state_label") for c in _ctx_annotated]
-        _aliases_cfg = [str(a) for a in self.cfg.get("bot_aliases", [])]
         # Social gate first （叫我/问我/需要我）, content second:
         # missing social basis raises the bar no matter how fun
         # the topic is.  Integrates scenario buckets + rhetorical
         # + follow-up-after-bot into one effective threshold.
         _social = assess_social(
-            content, _aliases_cfg,
+            content, _aliases, weak_aliases=_weak_aliases,
             mentions_bot=bool(record.get("mentions_bot")),
             mentions_others=bool(record.get("mentions_others")),
             recent=[e for e in _recent_flat
@@ -2510,6 +2564,13 @@ class Bridge:
                 stage3, _ = _fill(rest, 600, stage2)
                 stages.append("\n".join(
                     [ln for _i, ln in sorted(stage3)] + [content]))
+        # Tell the judge every name that means her — config aliases
+        # plus nicknames learned in memory （喵莉/莉） — or it reads
+        # a learned-name summons as talk about someone else.
+        _alias_line = bot_alias_context_line(_aliases, _weak_aliases)
+        if _alias_line:
+            stages = [_alias_line + "\n" + st for st in stages]
+            log["alias_context"] = _alias_line
         # Hard cap: at most 3 stages; still uncertain -> silence.
         resp = None
         try:

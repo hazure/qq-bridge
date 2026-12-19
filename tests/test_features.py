@@ -31,6 +31,8 @@ from features import (  # noqa: E402
     SilenceStreak, annotate_context, assess_social,
     already_answered, classify_question_target, decide_prob,
     effective_threshold, scenario_threshold,
+    alias_summon, bot_alias_context_line, extract_bot_nicknames,
+    merge_bot_aliases, split_aliases,
 )
 
 PASS = 0
@@ -779,6 +781,73 @@ def test_decode():
     finally:
         F._host_is_public=orig
 
+def test_aliases(tmp):
+    # Learned nickname extraction: only bot-addressed phrasings.
+    check("nickname extract slash",
+          extract_bot_nicknames(["星野梓の猫喵叫我喵莉/莉"])
+          == ["喵莉", "莉"])
+    check("nickname extract call-you",
+          extract_bot_nicknames(["以后叫你小喵吧"]) == ["小喵"])
+    check("nickname extract nickname-is",
+          extract_bot_nicknames(["你的昵称是莉莉子"]) == ["莉莉子"])
+    check("nickname ignore third person",
+          extract_bot_nicknames(["大家都叫她小莉"]) == [])
+    check("nickname ignore plain fact",
+          extract_bot_nicknames(["小昭喜欢喝冰可乐"]) == [])
+    # Memory store -> learned nicknames (the 喵莉 incident).
+    store = MemoryStore(Path(tmp) / "alias-mem")
+    store.add("group:g1", "星野梓の猫喵叫我喵莉/莉", source="model")
+    store.add("group:g1", "小昭胃不好，不喝冰的", source="model")
+    learned = store.bot_nicknames()
+    check("memory nicknames learned", learned == ["喵莉", "莉"])
+    store.add("group:g1", "群里给我的称呼", tags=["称呼", "小诺"],
+              source="tool")
+    check("memory nicknames tagged",
+          "小诺" in store.bot_nicknames())
+    # Merge: built-ins always apply even if live config lacks them.
+    strong, weak = merge_bot_aliases(
+        ["诺喵莉", "诺喵", "AyaSanKo", "aya", "机器人", "猫娘"],
+        learned)
+    check("alias merge strong has miaoli", "喵莉" in strong)
+    check("alias merge weak single char", weak == ["莉"])
+    check("alias split", split_aliases(["喵莉", "莉", "aya"])
+          == (["喵莉", "aya"], ["莉"]))
+    # Summons: the screenshot cases direct-reply.
+    for text in ("喵莉", "喵莉理理我", "莉理理我", "莉在吗",
+                 "莉", "莉，出来", "诺喵莉在吗"):
+        check(f"summon {text}",
+              alias_summon(text, strong, weak)[0]
+              and classify_question_target(
+                  text, strong, weak_aliases=weak) == "directed")
+    # Ordinary 莉 words never summon.
+    for text in ("茉莉花开了", "莉莉来了", "小莉说她不来",
+                 "今天买了茉莉茶", "玛莉亚唱歌真好听",
+                 "这个莉字怎么写"):
+        check(f"no summon {text}",
+              not alias_summon(text, strong, weak)[0]
+              and classify_question_target(
+                  text, strong, weak_aliases=weak) != "directed")
+    soc = assess_social("喵莉理理我", strong, weak_aliases=weak,
+                        cfg={})
+    check("social directed via learned alias",
+          soc["scenario"] == "directed" and soc["social"] == "directed")
+    line = bot_alias_context_line(strong, weak)
+    check("alias context line",
+          "喵莉" in line and "莉" in line and "都是在叫你" in line)
+    daemon_src = (Path(__file__).parent.parent / "daemon.py").read_text(
+        encoding="utf-8")
+    for key in ("bot_alias_dynamic_enabled", "_bot_aliases",
+                "alias_summon", "bot_alias_context_line",
+                "merge_bot_aliases", "matched_alias", "喵莉"):
+        check(f"alias wired: {key}", key in daemon_src)
+    cfg_json = json.loads(
+        (Path(__file__).parent.parent / "config.json").read_text(
+            encoding="utf-8"))
+    check("config alias miaoli", "喵莉" in cfg_json["bot_aliases"])
+    check("config alias dynamic flag",
+          cfg_json.get("bot_alias_dynamic_enabled") is True)
+
+
 def test_decision():
     aliases = ["诺喵莉", "诺喵", "aya"]
     check("directed alias", classify_question_target(
@@ -957,6 +1026,7 @@ def main():
         test_identity(tmp)
         test_silence(tmp)
         test_timezone(tmp)
+        test_aliases(tmp)
     test_markers_and_commands()
     test_web()
     test_decode()
