@@ -64,7 +64,7 @@ restart_bridge(){
     kill -TERM "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null
     sleep 5
     kill -9 "-$p" 2>/dev/null || kill -9 "$p" 2>/dev/null
-    command -v pkill >/dev/null && pkill -9 -f decision_judge.py 2>/dev/null
+    command -v pkill >/dev/null && pkill -9 -f decision_judge.py; pkill -9 -f "python app.py" 2>/dev/null
   fi
   start_bridge
 }

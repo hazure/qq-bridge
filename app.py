@@ -45,6 +45,15 @@ class H(BaseHTTPRequestHandler):
         self.send_response(200); self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body)
     def log_message(self,*a): pass
 port=int(os.environ.get("PORT","8000"))
-threading.Thread(target=HTTPServer(("0.0.0.0",port),H).serve_forever,daemon=True).start()
+try:
+    _srv=HTTPServer(("0.0.0.0",port),H)
+    threading.Thread(target=_srv.serve_forever,daemon=True).start()
+except OSError as _e:
+    _crash_fh.write(f"[{_time.strftime('%F %T')}] health port {port} unavailable ({_e}); continuing without it\n")
+# authoritative pid file (watchdog/updater kill by this)
+try:
+    open("state/bridge.pid","w").write(str(os.getpid()))
+except Exception:
+    pass
 import daemon, asyncio, sys
 sys.exit(asyncio.run(daemon.main()))

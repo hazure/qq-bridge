@@ -47,7 +47,7 @@ kill_bridge(){
   kill -TERM "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null
   sleep "$KILL_GRACE"
   kill -9 "-$p" 2>/dev/null || kill -9 "$p" 2>/dev/null
-  command -v pkill >/dev/null && pkill -9 -f decision_judge.py 2>/dev/null
+  command -v pkill >/dev/null && pkill -9 -f decision_judge.py; pkill -9 -f "python app.py" 2>/dev/null
   return 0
 }
 start_bridge(){ eval "$START_CMD"; date +%s > state/bridge_started_at; }
