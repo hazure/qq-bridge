@@ -334,6 +334,9 @@
 
 ### web_*
 
+- 临时开放：仓库配置 `plugins.web.enabled=true`、`allowFrom=["*"]` 只在群聊对有平台身份的用户开放 `web_fetch` / `web_search`，仍需明确发送 `/tool web_fetch {"url":"https://example.com"}`；普通聊天不授权。恢复限定账号时把 `*` 替换为具体发送者 OpenID；紧急停用设 `enabled=false`。已有部署使用共享 `config.json`，升级代码不会覆盖这份文件。
+- `web_allow_proxy_fake_ip`：缺省 `false`，当前代理环境配置显式开启。只对 `web_fetch` 严格匹配 `web_allowed_hosts` 具体域名（不继承父域名）且全部解析为 `198.18.0.0/15` 的目标生效。仅在可信 Fake-IP 代理接管连接时开启。每次跳转和连接前复验；混合解析、字面 Fake-IP 不放行。搜索及媒体下载仍只接受公网解析。切回真实 DNS 后关闭此项。
+- 群主可 @机器人发送 `诊断 web_fetch https://example.com`。仍走插件授权，执行 GET 到响应头，返回拒绝分类、跳转次数和 HTTP 状态，不转发正文或原始 URL。不要在群里发送带凭据的地址。
 - `web_fetch_max_bytes` = `512000`
 - `web_fetch_max_chars` = `4000`
 - `web_search_max_chars` = `3000`

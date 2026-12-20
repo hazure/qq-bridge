@@ -54,6 +54,7 @@
   "silence_default_minutes": 10,
   "silence_max_minutes": 120,
   "web_tools_enabled": true,
+  "web_allow_proxy_fake_ip": true,
   "web_allowed_hosts": [
     "moegirl.org.cn",
     "wikipedia.org",
@@ -221,7 +222,7 @@
   "bot_role_check_enabled": true,
   "bot_role_probe_ttl_seconds": 3600,
   "decision_cache_ttl_seconds": 120,
-  "plugins": {},
+  "plugins": {"web": {"enabled": true, "allowFrom": ["*"]}},
   "action_allowlist": [],
   "media_allowed_hosts": ["qpic.cn", "multimedia.nt.qq.com"],
   "web_search_allowed_hosts": [

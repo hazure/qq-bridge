@@ -188,10 +188,14 @@ class ToolRegistry:
                 "我在这个群只是普通成员，做不了。",
                 ok=False, tool=name)
         if (not self._enabled(tool, ctx.cfg or {}) or not ctx.sender
-                or ctx.sender not in plugin_config(ctx.cfg, tool.plugin)['allowFrom']
                 or (tool.group_only and ctx.scene != 'group')):
             return ToolResult(f"工具调用失败：{name} 未启用。",
                               ok=False, tool=name)
+        allowed = plugin_config(ctx.cfg, tool.plugin)['allowFrom']
+        group_web = (ctx.scene == 'group' and tool.plugin == 'web'
+                     and name in ('web_fetch', 'web_search') and '*' in allowed)
+        if not group_web and ctx.sender not in allowed:
+            return ToolResult(f"工具调用失败：{name} 无权限。", ok=False, tool=name)
         if (not valid_arguments(args, tool.parameters) or ctx.approval != (name, args)
                 or not valid_arguments(ctx.approval[1], tool.parameters)):
             return ToolResult('工具参数或本轮授权不匹配。', ok=False, tool=name)
