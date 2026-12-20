@@ -1,13 +1,8 @@
-import os
-for _f in (".env","credentials.env"):
-    try:
-        for _line in open(_f):
-            _line=_line.strip()
-            if "=" in _line and not _line.startswith("#"):
-                _k,_v=_line.split("=",1); os.environ.setdefault(_k.strip(),_v.strip())
-    except FileNotFoundError:
-        pass
+if __name__ != "qq_bridge_app":
+    from bootstrap import main
+    raise SystemExit(main())
 import os, threading
+os.umask(0o077)  # state files 0600 / dirs 0700 by default
 try:
     os.nice(0)  # Altare: no CPU-second quota, judge needs CPU
 except OSError:
@@ -47,6 +42,11 @@ except (OSError, ValueError):
 from http.server import ThreadingHTTPServer
 from pathlib import Path as _Path
 try:
+    from features import secure_state_permissions as _secure_state
+    _secure_state(_Path("state"))
+except Exception:
+    pass
+try:
     from features import make_feedback_api_handler as _make_api
     _api_enabled = True
     _usage_enabled = True
@@ -74,16 +74,18 @@ except Exception:
             body=b"qq-bridge alive"
             self.send_response(200); self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body)
         def log_message(self,*a): pass
-port=int(os.environ.get("PORT","8000"))
-try:
-    _srv=ThreadingHTTPServer(("0.0.0.0",port),H)
-    threading.Thread(target=_srv.serve_forever,daemon=True).start()
-except OSError as _e:
-    _crash_fh.write(f"[{_time.strftime('%F %T')}] health port {port} unavailable ({_e}); continuing without it\n")
+def start_health():
+    port = int(os.environ.get('PORT', '8000'))
+    host = os.environ.get("QQ_BRIDGE_BIND_HOST", "127.0.0.1")
+    try:
+        server = ThreadingHTTPServer((host, port), H)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    except OSError as exc:
+        _crash_fh.write(f"[{_time.strftime('%F %T')}] health port {port} unavailable ({exc}); continuing without it\n")
 # authoritative pid file (watchdog/updater kill by this)
 try:
     open("state/bridge.pid","w").write(str(os.getpid()))
 except OSError:
     pass  # watchdog falls back to process scan; see watchdog.sh
 import daemon, asyncio, sys
-sys.exit(asyncio.run(daemon.main()))
+sys.exit(asyncio.run(daemon.main(start_health=start_health)))

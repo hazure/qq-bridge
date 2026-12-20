@@ -7,6 +7,7 @@ set -u
 BRIDGE_DIR="${BRIDGE_DIR:-/root/qq-bridge}"
 cd "$BRIDGE_DIR" || exit 1
 mkdir -p state logs
+umask 077
 LOG="logs/watchdog.log"
 INTERVAL="${WATCHDOG_INTERVAL:-30}"
 STALE="${HEARTBEAT_STALE_S:-300}"
@@ -17,6 +18,18 @@ START_CMD="${START_CMD:-cd $BRIDGE_DIR/current && setsid $BRIDGE_DIR/.venv/bin/p
 log(){ echo "[$(date '+%F %T')] $*" >> "$LOG"; }
 
 # single instance
+exec 9>>state/.maintenance.lock || exit 75
+if ! python3 - <<'PY'
+import fcntl
+try:
+    fcntl.flock(9, fcntl.LOCK_SH | fcntl.LOCK_NB)
+except BlockingIOError:
+    raise SystemExit(75)
+PY
+then
+  log 'maintenance lock unavailable, watchdog startup deferred (75)'
+  exit 75
+fi
 if [ -f state/watchdog.pid ] && kill -0 "$(cat state/watchdog.pid 2>/dev/null)" 2>/dev/null \
    && [ "$(cat state/watchdog.pid)" != "$$" ]; then
   log "watchdog already running pid $(cat state/watchdog.pid), exit"; exit 0
@@ -35,6 +48,16 @@ except Exception:
     print(999999)
 PY
 }
+runtime_mode(){
+  python3 - <<'PY' 2>/dev/null || echo online
+import json
+try:
+    d=json.load(open("state/runtime_mode.json"))
+    print(d.get("runtime_mode") or d.get("mode") or "online")
+except Exception:
+    print("online")
+PY
+}
 restarts_last_hour(){
   local now cutoff n=0 t
   now=$(date +%s); cutoff=$((now-3600))
@@ -44,10 +67,19 @@ restarts_last_hour(){
 }
 start_bridge(){
   log "starting bridge"
-  eval "$START_CMD"
+  eval "$START_CMD" 9>&-
   date +%s > state/bridge_started_at
   sleep 3
-  if pid_alive; then log "bridge running pid $(bridge_pid)"; else log "bridge failed to start"; fi
+  if pid_alive; then
+    local mode; mode=$(runtime_mode)
+    if [ "$mode" = "offline_safe" ]; then
+      log "bridge running pid $(bridge_pid) mode=offline_safe (liveness=heartbeat only, gateway_ready not required)"
+    else
+      log "bridge running pid $(bridge_pid) mode=$mode"
+    fi
+  else
+    log "bridge failed to start"
+  fi
 }
 restart_bridge(){
   local reason="$1" n; n=$(restarts_last_hour)

@@ -1,5 +1,5 @@
 qqbot-agent-sdk==1.2.2
-httpx
-edge-tts
-Pillow
-tzdata
+httpx==0.29.0
+edge-tts==7.4.2
+Pillow==13.0.0
+tzdata==2026.6

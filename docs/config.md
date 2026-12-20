@@ -195,6 +195,8 @@
 - `memory_enabled` = `true`
 - `memory_inject_limit` = `8`
 - `memory_inject_recent` = `3`
+- `memory_inject_low_trust_max` = `2`（单次注入低信任记忆上限）
+- `memory_inject_low_trust_when_trusted` = `false`（默认有高信任命中时不注入低信任；仅当本轮无高信任命中时最多注入 N 条）
 - `memory_max_items` = `200`
 - `memory_recall_max_chars` = `2000`
 - `memory_recall_max_limit` = `10`
@@ -341,3 +343,42 @@
 - `web_tools_enabled` = `true`
 
 敏感词追加 `moderation_extra_words`；群管模型 `moderation_model` 可填 HuggingFace 分类模型 id，留空只用词表+Laya。
+
+## 安全相关开关（新增）
+
+工具默认关闭。启用示例：`"plugins":{"web":{"enabled":true,"allowFrom":["具体发送者 OpenID"]}}`，并开启对应功能开关。仅当前 QQ 消息整条为 `/tool web_search {"query":"示例"}` 时允许这一轮执行一次同名、同参数的调用。网页、OCR、记忆、模型和工具返回都不能追加授权。缺失或空名单、未知群管身份均拒绝。普通聊天不再自动调用工具。旧配置升级须显式授权；紧急关闭用 `plugins: {}`。
+
+`media_allowed_hosts` 独立限制图片、语音及文件下载，空或未配置时禁用下载；语音和图片共用归档大小、超时上限且拒绝跳转。语音下载失败仍可使用 QQ 事件自带的识别文字。`action_allowlist` 只授权可信本机动作队列中的明确动作名，缺失或空数组时拒绝。不要对群成员开放队列写权限。模型不能通过 `send_media` 读取 state 中的业务数据。
+
+- `memory_model_write_enabled`（默认 `false`）：模型自主 `memory_save` 关闭；只有用户明确“记住…”会写入。开启后写入条目记为 `origin=model_self`、`trust_level=low`，注入/召回带 `[UNTRUSTED:memory]`。
+- `web_allowed_hosts`：`web_fetch` 的目标域名白名单；`web_search_allowed_hosts`：`web_search` 搜索引擎域名白名单（两者独立，空列表表示全部拒绝）。
+- `QQ_BRIDGE_BIND_HOST`（环境变量，默认 `127.0.0.1`）：健康/反馈 API 监听地址；仅在可信反向代理后设为 `0.0.0.0`。
+- 撤回联动需要会话和来源消息 ID。旧记忆缺少信任元数据时按 `legacy_unknown`/`low` 处理；信任等级不能代替来源标识。
+- 更新器默认要求提交通过 `git verify-commit`；启用前请配置签名提交与 GitHub 分支保护（Require signed commits），失败告警写入 `state/UPDATE_ALERT` 需监控；临时例外 `VERIFY_SIGNATURES=0`。
+
+## 注入与搜索白名单语义补充
+
+- 记忆注入：高信任记忆优先，低信任记忆受 `memory_inject_low_trust_max` 限制；默认 `memory_inject_low_trust_when_trusted=false`，即高信任命中时低信任记忆不注入。高信任命中定义：当轮相关记忆召回集合中只要存在 `trust_level=trusted` 的条目即算命中（没有额外分数阈值）；决策日志的 `memory_injection` 事件记录 `high_trust_hit`、`low_trust_injected_count`、`low_trust_skipped_due_to_trusted` 便于调参。
+- 每条回复独立计时。收到新片段时，若未闭合的平台标签超过 `stream_tag_hold_max_chars=64` 或已等待 `stream_tag_hold_timeout_seconds=2` 秒，删除起始括号。全角等兼容字符也参与检查。
+- `web_fetch_max_redirects=3` 允许跟随三次跳转，每跳重新校验白名单。超限拒绝并只记录限制值。短链接可能需要调高上限，先核对整条跳转链的域名。
+- 默认 `decisions_log_max_bytes=5000000`、`decisions_log_backups=2`。写入整批会超限时先轮转，再将整批写入新文件。如果单条本身就超过上限，该批直接追加并记录大小告警，下一批正常写入时再判断轮转。`.1` 和 `.2` 权限为 0600，按代数覆盖，无固定天数。
+- 在线心跳的 `decision_write_latency.p50_ms`、`p99_ms` 统计当前进程最近 256 次决策日志写盘耗时，含等待文件锁和轮转。单次达到 50 ms 时记录警告，不含 JSON 序列化和强制磁盘同步。
+- `FEEDBACK_API_TOKEN` 去掉首尾空白后至少 16 字符。升级前可在可信终端用 `openssl rand -hex 16` 生成并同步更新服务端和调用方。过短会禁用全部 `/api/*` 并提示重新生成，根路径和 `/health` 仍可访问。机器人在线模式由另外三项必需凭据决定。
+- `web_search_allowed_hosts` 限制的是发送搜索查询的目标搜索引擎域名（出站请求），不是搜索结果 URL 的域名；抓取结果 URL 仍需通过 `web_allowed_hosts`。两者配合：只配搜索白名单而不配抓取白名单时，搜索结果链接调用 `web_fetch` 仍会被拒绝；需要抓取结果站点时请把目标域名加入 `web_allowed_hosts`。
+- 记忆注入统计事件只在有记忆召回/注入时写入 `decisions.jsonl`；`decisions.jsonl` 按 `decisions_log_max_bytes` 自动轮转。
+- `/api/status` 在 offline_safe 下保持本地只读可访问并返回 `status=degraded`，`/api/feedback` 读写均 403。
+
+## M2 撤回数据约定
+
+撤回候选使用场景、会话和命令 ID 的摘要命名。仅持久化已授权的命令可在重投或重连时恢复。群主控身份依据 `allow_openids` 的平台 ID，昵称不能授权。普通非撤回队列仍使用消息 ID。
+
+在线心跳扫描 `pending_cleanup` 和有独立成功回执的 `requesting`，只补本地清理。未取得回执的 `requesting`（超时或中断）禁止自动重发。停机备份后由运维对照 QQ 核实：已撤改为 `pending_cleanup`，明确未撤改为 `bound` 后重试原任务，无法确定则保持原状。不能保证远端严格恰好一次。已完成和空命令去重保留至少 30 天，按会话下次变更清理；未完成不淘汰。`retracted_sources.json` 同样至少保留 30 天，下一次撤回清理过期标记。写前在决策或记忆锁内查标记，先发布标记再分别扫描存储，不反向嵌套锁。迟到决策脱敏、记忆写入拒绝。
+
+沿用 `recall_own_enabled`、`recall_own_trigger` 及上述轮转配置。队列撤回还需要 `actions_enabled` 和 `action_allowlist` 显式授权。
+
+- **追踪**：保留 `state/own_messages.json` 的 `chat_id → 列表`，每会话最近 20 条，兼容 `id/scene/at/preview/source_msg_id/ref_idx` 和旧引用解析。按场景、会话、发送 ID 去重。恢复信息只作旧读者可忽略的增量元数据，不把成功记录留作可撤候选，不另建追踪栈。
+- **命令与目标**：自撤以 `(scene, chat_id, 命令 msg_id)` 识别重放，首次绑定同会话最新机器人消息的 `id`；显式撤回直接指定平台目标。缺必要标识拒绝执行。同会话串行选择和确认，并发重复合并；请求前持久化绑定，不预先弹出。失败不改日志或记忆，重试仍用原目标，即使期间有新发送。成功只移除该目标，持久化完成标记；重放或重启后不得再选上一条。只有新命令才可选新目标。平台结果不明时保留原绑定，不推断成功。
+- **联动键**：撤机器人回复时用追踪中的 `source_msg_id`，不是机器人发送 ID 或命令 ID；群管撤成员消息用被撤消息 ID。动作撤已追踪回复同自撤，直接撤来源消息同群管。来源不明不猜测。两部分键均须非空、完整且相等，禁止按文本、前缀或仅消息 ID 匹配。
+- **决策**：写入补齐 `chat_id`、`msg_id`，保持 `batch=1`、轮转及延迟统计。追加、轮转、联动共用主文件锁。检查当前 `state/decisions.jsonl` 和所有实际保留的数字代 `.1…N`（不写死两代），按 `(chat_id 或旧 group_openid, msg_id)` 处理所有命中行。标记 `retracted/retract_reason/retracted_at`，已有 `content/content_display/sender/sender_label/human_readable/ranked` 均替换为 `[retracted]`。保留坏行和无关记录，逐文件原子替换、权限 0600，跳过符号链接。
+- **记忆**：在 `state/memories.json` 所有作用域按 `(source_chat_id, source_msg_id)` 软删除全部命中项，召回和注入排除已删项；不能只查发命令者的作用域。旧条目缺任一来源字段、跨会话同 ID、同文不同来源均保留。
+- **恢复**：平台成功后先记录待清理状态，再逐项联动；部分写入失败须可见，重试只补未完成的本地操作，不重复请求 QQ，不重复改写已处理时间。文件锁不跨网络等待。诊断不输出预览、消息原文或原始异常载荷。

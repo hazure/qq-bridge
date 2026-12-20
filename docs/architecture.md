@@ -10,7 +10,25 @@ QQ 事件 → 解析成 event(record) → 判定链 pre_judge → 决策 → 生
 2. **判定链 pre_judge**（`plugin_core.JudgeChain`，priority 升序）：群管信号(10) → @别人防抢答(20) → 已有人接(30) → 连续沉默(40)。每环返回 `JudgeVerdict`：PASS 继续、BLOCK 沉默（带 decision_path 写日志）、DEFER 交给概率判断。阈值增量累加。
 3. **决策**：@她/喊别名/指向性疑问直接回；其余走本地 Laya 三阶段概率判断，与分桶阈值（directed/question/generic/chat/rhetorical）+ 社交属性 + 判定链增量比较，不确定带默认沉默。决策写 `state/decisions.jsonl`（decision_path/scenario/threshold）。
 4. **生成**：DeepSeek function calling，工具列表由注册表按场景/角色/开关动态生成；固定前缀保缓存，动态后缀放身份卡/记忆/当前消息/时间。
-5. **发送/后处理**：分段、打字延迟、引用气泡、markdown 降级、表情包/语音等富媒体。当前没有发送后钩子（post_send 尚未实现）。
+5. **发送/后处理**。`daemon.Bridge` 管理队列、配额、重试与归档。`outbound_sender.OutboundSender` 统一处理文本、引用、Markdown 降级、流式、媒体、卡片、提醒和主动消息的 QQ 请求。动作队列也经该模块调度。上传文件名用文件内容 SHA-256 加安全扩展名，本地文件保留原名。当前没有发送后钩子。
+
+## M2 撤回边界
+
+原来的先 pop 再请求会在平台失败时丢失目标，重放时还可能误撤上一条。现在自撤、群管和动作队列经过同一处理器，先绑定目标，再确认平台结果，最后使用 `features.py` 的存储原语清理记录。
+
+### 模块接口
+
+- `daemon.Bridge` 保留命令识别、权限、群管判断、动作白名单、队列和反馈。保留 `async _recall_last_own(record) -> None`、`_write_decision(record, row) -> None`、`_track_own_message(scene, chat_id, result, text="", source_msg_id="") -> None` 薄委托；后者同时保留 `daemon` 模块入口。`daemon._pop_last_own_message(chat_id)` 仅兼容旧调用，生产撤回不得用它选目标。
+- `retract_handler.RetractHandler(state_dir, cfg, qq)` 由 Bridge 惰性取得；调用时解析 `daemon.STATE`，按目录隔离实例和 writer，支持测试替换状态目录和纯存储调用。
+- 同步 `track_own_message(...)`、`write_decision(record, row)` 对应上述参数；`own_messages(scene, chat_id)` 返回引用解析所需的追踪快照，`latency_stats()` 供心跳读取。发送成功后由 M1 调追踪入口，追踪失败不得重发。普通发送、交互唤醒和撤回提示仍走 `OutboundSender`。
+- `async recall_last_own(record)` 返回 `recalled / duplicate / empty / failed / pending_cleanup`，前两者静默；无目标或平台失败由 Bridge 短提示，提示不得入候选。`pending_cleanup` 表示平台已成功，只重试本地联动。
+- `async recall(scene, chat_id, msg_id, *, hidetip=False)` 是自撤、群管和动作的共同执行入口，保留显式目标调用的 QQ 返回值和平台异常。动作在既有开关、白名单和参数检查后，先把 `recall_group/c2c/guild/dm` 的 `group_openid/openid/channel_id/guild_id` 和 `message_id` 映射到该入口，频道和私信透传 `hidetip`。只允许非撤回动作进入 M1 通用分发。所有入口都执行 `offline_safe` 检查，未知场景拒绝。
+
+### 边界门禁（`tests/test_retract_handler.py`）
+
+并发中的同命令返回 `in_progress`，不能提前归档。`uncertain` 隔离平台结果不明的请求；恢复消费者随在线心跳启动，凭成功记录只做本地联动。
+
+扫描 `daemon.py` 和 `outbound_sender.py`：禁止直接调用或取出 QQ 的四个 `recall_*` 方法（含别名、`getattr`）、自行发撤回 DELETE、直接读写追踪文件或调用 `retract_turn` 等联动原语；禁止构造 `decisions.jsonl` 写入路径、创建其 writer 或直接追加、轮转、改写。允许白名单字符串、薄委托和统计读取。`qqapi.py` 保留底层接口定义。动态动作另用 mock 验证四种撤回均经过 handler、无法落入通用 `getattr`。数据与恢复约定见 [配置说明](config.md#m2-撤回数据约定)。
 
 ## 钩子：能挂哪、不能挂哪
 
@@ -46,3 +64,4 @@ QQ 事件 → 解析成 event(record) → 判定链 pre_judge → 决策 → 生
 - 运维会改的阈值/频率/开关/别名/敏感词/提示词进 config，代码只留默认值；只出现一次的常量不抽配置
 - 插件失败隔离：加载/调用异常记日志降级跳过，不拖垮回复链
 - 改判定/工具先跑 `bash test.sh` 与回放（tests/replay.py），误触发率不涨才合并
+- 回放基线按 backend 分键（`tests/fixtures/replay_baseline.json` 的 `backends`）：CI 门禁覆盖 `rules_only`；`torch` 后端回放需在带 Laya 权重的环境手动执行 `python3 tests/replay.py --backend torch` 并单独维护基线，未接入 CI

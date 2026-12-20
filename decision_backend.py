@@ -33,6 +33,20 @@ BASE = Path(__file__).resolve().parent
 MODEL_ID = os.environ.get("LAYA_MODEL", "convaiinnovations/laya-multilingual")
 
 
+def scrubbed_env(extra=None) -> dict:
+    """Child-process env without bridge secrets/API tokens."""
+    env = {}
+    for key, value in os.environ.items():
+        up = key.upper()
+        if any(m in up for m in ("SECRET", "KEY", "TOKEN", "PASSWORD",
+                                 "PASSWD", "CREDENTIAL")):
+            continue
+        env[key] = value
+    if extra:
+        env.update(extra)
+    return env
+
+
 class DecisionBackend:
     """Common interface: async judge(state, kind, threshold, cfg)."""
 
@@ -118,8 +132,8 @@ class TorchBackend(DecisionBackend):
         async with self._lock:
             proc = self._proc
             if proc is None or proc.returncode is not None:
-                env = dict(os.environ, HF_HUB_OFFLINE="1",
-                           TRANSFORMERS_OFFLINE="1")
+                env = scrubbed_env({"HF_HUB_OFFLINE": "1",
+                                    "TRANSFORMERS_OFFLINE": "1"})
                 proc = await asyncio.create_subprocess_exec(
                     str(self._interpreter(self.base)),
                     str(self.base / "decision_judge.py"),

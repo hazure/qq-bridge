@@ -11,7 +11,9 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -28,7 +30,7 @@ from features import (  # noqa: E402
     parse_mediawiki_results, parse_search_results,
     parse_silence_command, strip_null_leak,
     parse_dsml_tool_calls, strip_tool_markup,
-    parse_unsilence_command, run_memory_tool, run_tool, run_web_tool,
+    parse_unsilence_command, run_memory_tool, run_tool as dispatch, run_web_tool,
     validate_public_url,
     web_fetch, web_search, decode_bytes,
     SilenceStreak, annotate_context, assess_social,
@@ -64,6 +66,20 @@ from features import (  # noqa: E402
 )
 
 PASS = 0
+
+
+def authorized_config():
+    from features import build_tool_registry
+    cfg = {'plugins': {}}
+    for tool in build_tool_registry().tools.values():
+        cfg['plugins'][tool.plugin] = {'enabled': True, 'allowFrom': ['tester']}
+        cfg.update(dict.fromkeys(tool.config_keys, True))
+    return cfg
+
+
+def run_tool(name, args, cfg, *stores, **kwargs):
+    return dispatch(name, args, {**authorized_config(), **cfg}, *stores,
+                    sender='tester', approval=(name, args.copy()), **kwargs)
 
 
 def check(name, cond):
@@ -113,7 +129,7 @@ def test_memory(tmp):
 def test_memory_tools(tmp):
     store = MemoryStore(Path(tmp) / "tools")
     scopes = {"group": "group:g1", "user": "user:u1"}
-    cfg = {"memory_max_items": 200, "memory_ttl_days": 180}
+    cfg = {"memory_max_items": 200, "memory_ttl_days": 180, "memory_model_write_enabled": True}
     # tool schemas: same level as web tools, params as specified
     names = [t["function"]["name"] for t in MEMORY_TOOLS]
     check("memory tools names", names == ["memory_save",
@@ -289,7 +305,7 @@ def test_memory_tools(tmp):
 
 def test_identity(tmp):
     cfg = {"memory_max_items": 200, "memory_ttl_days": 180,
-           "memory_bind_openid": True}
+           "memory_bind_openid": True, "memory_model_write_enabled": True}
     store = MemoryStore(Path(tmp) / "identity")
     scopes = {"group": "group:g1", "user": "user:AAA111xyz",
               "speaker_openid": "AAA111xyz", "speaker_label": "小昭",
@@ -609,6 +625,16 @@ def test_moderation():
     check("tinybert clean", det2.check("正常聊天") is None)
     det2._pipeline = lambda text: [{"label": "违规", "score": 0.5}]
     check("tinybert below threshold", det2.check("擦边") is None)
+    daemon_src = (Path(__file__).parent.parent / "daemon.py").read_text(
+        encoding="utf-8")
+    check("moderation_hit written before judge chain",
+          'record["moderation_hit"] = bool(_hit)' in daemon_src)
+    from plugins.judges_impl import ModerationJudge
+    from plugin_core import JudgeContext
+    verdict = ModerationJudge().judge(JudgeContext(
+        record={}, cfg={}, extras={"moderation_hit": True}))
+    check("moderation judge surfaces hit signal",
+          verdict.data.get("moderation_hit") is True)
 
 
 def test_daemon_wiring():
@@ -1195,6 +1221,16 @@ def test_feedback(tmp):
               code == 200 and st_off["status"] == "degraded"
               and st_off["runtime_mode"] == "offline_safe"
               and st_off["decision_backend"] == "rules_only")
+        code, body = call(port, "GET", "/api/feedback?status=new",
+                          token="test-token-123")
+        check("api offline feedback read closed 403",
+              code == 403 and "offline_safe" in body)
+        code, body = call(
+            port, "POST", "/api/feedback/ack",
+            token="test-token-123",
+            body=json.dumps({"ids": [e["id"]], "status": "done"}))
+        check("api offline ack closed 403",
+              code == 403 and "offline_safe" in body)
         (state / "runtime_mode.json").unlink()
         code, body = call(port, "GET",
                           "/api/feedback?status=new",
@@ -1557,9 +1593,10 @@ def test_markdown_and_cache():
     daemon_src = (root / "daemon.py").read_text(encoding="utf-8")
     check("md wired detection", "looks_like_markdown(p)" in daemon_src
           and '"markdown_reply_enabled": True' in daemon_src)
+    sender_src = (root / 'outbound_sender.py').read_text(encoding='utf-8')
     check("md wired downgrade",
-          "markdown_to_plain(text)" in daemon_src
-          and "same msg_id/msg_seq" in daemon_src)
+          "markdown_to_plain(text)" in sender_src
+          and "same msg_id/msg_seq" in sender_src)
     check("md no hardcoded group markdown",
           '"markdown": record.get("scene") == "group"'
           not in daemon_src)
@@ -1806,7 +1843,7 @@ def test_voice_card(tmp):
     check("daemon voice/card wired, no mute tool",
           "VOICE_TOOLS" in daemon_src
           and "CARD_TOOLS" in daemon_src
-          and "_send_card_part" in daemon_src
+          and "_send_card_part" in (root / 'outbound_sender.py').read_text()
           and "MUTE_TOOLS" not in daemon_src
           and "mute_member" not in
           (root / "features.py").read_text(encoding="utf-8"))
@@ -1845,7 +1882,7 @@ def test_quote(tmp):
         encoding="utf-8"))
     check("quote wired config+daemon",
           cfg_file.get("quote_reply_enabled") is True
-          and "message_reference" in daemon_src
+          and "message_reference" in (root / 'outbound_sender.py').read_text()
           and "quote_ref_idx" in daemon_src
           and "引用回复" in cfg_file["deepseek_system_prompt"])
     check("capability quote",
@@ -2160,11 +2197,11 @@ def test_vision_media_members(tmp):
     _os.environ.pop("VISION_API_KEY", None)
     # media: local confinement + queue + fallback
     base = Path(tmp) / "bridge"
-    (base / "state").mkdir(parents=True)
-    (base / "state" / "clip.mp4").write_bytes(b"x" * 10)
+    (base / "state/media").mkdir(parents=True)
+    (base / "state/media" / "clip.mp4").write_bytes(b"x" * 10)
     pending = []
     out = run_media_tool("send_media",
-        {"kind": "video", "source": "state/clip.mp4",
+        {"kind": "video", "source": "state/media/clip.mp4",
          "caption": "看这个"}, {},
         {"chat_id": "g1", "state_dir": base / "state",
          "base_dir": base, "pending": pending,
@@ -2329,7 +2366,7 @@ def test_streaming(tmp):
         encoding="utf-8"))
     check("stream wired + endpoint fixed",
           cfg_file.get("stream_reply_enabled") is True
-          and "stream_messages" in daemon_src
+          and "stream_messages" in (root / 'outbound_sender.py').read_text()
           and "/stream_messages" in qqapi_src
           and "_deepseek_chat_stream" in daemon_src)
     check("capability stream",
@@ -3230,14 +3267,14 @@ def test_tool_registry():
                "send_sticker", "see_image", "list_members",
                "set_reminder"} <= names)
     member = [d["function"]["name"] for d in
-              tool_definitions({}, "member", "group")]
+              tool_definitions(authorized_config(), "member", "group")]
     admin = [d["function"]["name"] for d in
-             tool_definitions({}, "admin", "group")]
+             tool_definitions(authorized_config(), "admin", "group")]
     check("member excludes admin tools",
           "list_members" not in member
           and "list_members" in admin)
     private = [d["function"]["name"] for d in
-               tool_definitions({}, "admin", "private")]
+               tool_definitions(authorized_config(), "admin", "private")]
     check("private excludes group-only",
           "list_members" not in private)
     check("role gate before run",
@@ -3256,7 +3293,8 @@ def test_tool_registry():
         parameters={"type": "object", "properties": {}},
         run=lambda a, c: "pong"))
     check("custom tool registers",
-          custom.run("ping_tool", {}, ToolContext()) == "pong")
+          custom.run("ping_tool", {}, ToolContext(sender='tester', approval=('ping_tool', {}),
+                     cfg={'plugins': {'': {'enabled': True, 'allowFrom': ['tester']}}})) == "pong")
 
 def test_plugins_and_judges(tmp):
     from plugins import discover, judge_chain, load_plugins, \
@@ -3347,6 +3385,30 @@ def test_entry_and_backend(tmp):
           aff.get("prob") == 0.0 and aff.get("severity") == 0)
     check("select backend offline safe rules_only",
           select_backend(cfg, offline_safe=True).name == "rules_only")
+    from features import tool_definitions
+    normal_tools = {
+        d["function"]["name"]
+        for d in tool_definitions(authorized_config(), "admin", "group")}
+    check("normal tools include web",
+          "web_search" in normal_tools and "web_fetch" in normal_tools)
+    old_offline = os.environ.get("QQ_BRIDGE_OFFLINE_SAFE")
+    os.environ["QQ_BRIDGE_OFFLINE_SAFE"] = "1"
+    try:
+        offline_tools = {
+            d["function"]["name"]
+            for d in tool_definitions(authorized_config(), "admin", "group")}
+    finally:
+        if old_offline is None:
+            os.environ.pop("QQ_BRIDGE_OFFLINE_SAFE", None)
+        else:
+            os.environ["QQ_BRIDGE_OFFLINE_SAFE"] = old_offline
+    check("offline tools exclude outbound web",
+          "web_search" not in offline_tools
+          and "web_fetch" not in offline_tools
+          and "memory_save" in offline_tools)
+    check("offline deepseek guard present",
+          "offline_safe_active()" in (root / "daemon.py").read_text(
+              encoding="utf-8"))
     env = dict(os.environ, QQBOT_APP_ID="", QQBOT_APP_SECRET="",
                DEEPSEEK_API_KEY="", QQ_BRIDGE_DECISION_BACKEND="")
     proc = subprocess.run(
@@ -3365,6 +3427,49 @@ def test_entry_and_backend(tmp):
           "QQBOT_APP_SECRET=" not in proc.stdout)
 
 
+def test_feedback_concurrency(tmp):
+    from features import FeedbackStore
+    store = FeedbackStore(Path(tmp) / "feedback_concurrency")
+    status, seed = store.add("bug", "seed concurrent title", "detail",
+                             "reason", max_per_hour=0)
+    check("feedback concurrency seed", status == "recorded")
+    start = threading.Event()
+    errors = []
+
+    def adder(tid):
+        try:
+            start.wait()
+            for i in range(150):
+                st, _entry = store.add(
+                    "bug", f"conc-{tid}-{uuid.uuid4().hex}",
+                    "detail", "reason", max_per_hour=0)
+                if st != "recorded":
+                    errors.append((tid, i, st))
+        except Exception as exc:
+            errors.append(repr(exc))
+
+    def acker():
+        try:
+            start.wait()
+            for i in range(1000):
+                store.ack([seed["id"]], "done" if i % 2 else "seen")
+        except Exception as exc:
+            errors.append(repr(exc))
+
+    threads = [threading.Thread(target=adder, args=(t,))
+               for t in range(2)]
+    threads.append(threading.Thread(target=acker))
+    for t in threads:
+        t.start()
+    start.set()
+    for t in threads:
+        t.join(timeout=120)
+    entries = store.entries()
+    check("feedback concurrent add/ack 1000 rounds zero loss",
+          not errors and not any(t.is_alive() for t in threads)
+          and len(entries) == 1 + 2 * 150)
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         test_memory(tmp)
@@ -3374,6 +3479,7 @@ def main():
         test_timezone(tmp)
         test_aliases(tmp)
         test_feedback(tmp)
+        test_feedback_concurrency(tmp)
         test_stickers(tmp)
         test_cost_ledger_and_trim(tmp)
         test_voice_card(tmp)

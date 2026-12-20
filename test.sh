@@ -13,7 +13,9 @@ if [ "${1:-}" = "replay" ]; then
 fi
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-tar --exclude=.git --exclude=.env --exclude=state --exclude=__pycache__ \
+tar --exclude=.git --exclude='*.env' --exclude='.env*' --exclude=state-backups \
+    --exclude=logs --exclude=backups --exclude=inbox --exclude=outbox --exclude=events --exclude=actions --exclude=proactive --exclude=done \
+    --exclude=.venv --exclude=.venv-decision --exclude=state --exclude=__pycache__ \
     --exclude=deploy_key -cf - . | (cd "$TMP" && tar -xf -)
 # Prefer the committed (sanitized) config over the live one, but only
 # overwrite when git actually produced it: in an archive extract without
@@ -30,7 +32,8 @@ run() { echo "== $*"; timeout 300 python3 "$@" || fail=1; }
 case "${1:-all}" in
   all)
     run tests/test_features.py
-    run -m unittest tests.test_plugins tests.test_integration
+    run tests/test_security.py
+    run -m unittest tests.test_plugins tests.test_integration tests.test_tool_policy tests.test_daemon_helpers tests.test_outbound tests.test_retract_handler
     run tests/replay.py
     ;;
   decision)
