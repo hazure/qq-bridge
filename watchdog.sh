@@ -13,7 +13,7 @@ STALE="${HEARTBEAT_STALE_S:-300}"
 GRACE="${START_GRACE_S:-180}"
 MAXR="${MAX_RESTARTS_PER_HOUR:-5}"
 UPDATE_EVERY="${UPDATE_INTERVAL_S:-3600}"
-START_CMD="${START_CMD:-cd $BRIDGE_DIR/current && setsid $BRIDGE_DIR/.venv/bin/python app.py >> $BRIDGE_DIR/logs/bridge.log 2>&1 & echo \$! > $BRIDGE_DIR/state/bridge.pid}"
+START_CMD="${START_CMD:-cd $BRIDGE_DIR/current && setsid $BRIDGE_DIR/.venv/bin/python bootstrap.py >> $BRIDGE_DIR/logs/bridge.log 2>&1 & echo \$! > $BRIDGE_DIR/state/bridge.pid}"
 log(){ echo "[$(date '+%F %T')] $*" >> "$LOG"; }
 
 # single instance
@@ -67,7 +67,7 @@ restart_bridge(){
     kill -TERM "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null
     sleep 5
     kill -9 "-$p" 2>/dev/null || kill -9 "$p" 2>/dev/null
-    command -v pkill >/dev/null && pkill -9 -f decision_judge.py; pkill -9 -f "python app.py" 2>/dev/null
+    command -v pkill >/dev/null && pkill -9 -f decision_judge.py; pkill -9 -f "python app.py" 2>/dev/null; command -v pkill >/dev/null && pkill -9 -f "python bootstrap.py" 2>/dev/null
   fi
   start_bridge
 }

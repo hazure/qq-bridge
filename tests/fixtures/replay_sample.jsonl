@@ -4,3 +4,4 @@
 {"id":"m004","scene":"group","sender":"u3","content":"今天火锅好吃","mentions_bot":false,"mentions_others":false,"label":"skip","prob":0.12,"bot_reply_len":0}
 {"id":"m005","scene":"group","sender":"u2","content":"喵莉在吗","mentions_bot":false,"mentions_others":false,"label":"reply","prob":0.8,"bot_reply_len":12}
 {"id":"m006","scene":"group","sender":"u3","content":"难道你不知道吗","mentions_bot":false,"mentions_others":false,"label":"skip","prob":0.42,"bot_reply_len":0}
+{"id":"m007","scene":"group","sender":"u2","content":"AyaSanKo 在吗","mentions_bot":false,"mentions_others":false,"label":"reply","prob":0.4,"bot_reply_len":16}

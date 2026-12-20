@@ -15,3 +15,5 @@ __pycache__/
 *.pyc
 *.zip
 deploy_key*
+.env.gpg
+.coverage

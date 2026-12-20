@@ -10,18 +10,20 @@ QQ 事件 → 解析成 event(record) → 判定链 pre_judge → 决策 → 生
 2. **判定链 pre_judge**（`plugin_core.JudgeChain`，priority 升序）：群管信号(10) → @别人防抢答(20) → 已有人接(30) → 连续沉默(40)。每环返回 `JudgeVerdict`：PASS 继续、BLOCK 沉默（带 decision_path 写日志）、DEFER 交给概率判断。阈值增量累加。
 3. **决策**：@她/喊别名/指向性疑问直接回；其余走本地 Laya 三阶段概率判断，与分桶阈值（directed/question/generic/chat/rhetorical）+ 社交属性 + 判定链增量比较，不确定带默认沉默。决策写 `state/decisions.jsonl`（decision_path/scenario/threshold）。
 4. **生成**：DeepSeek function calling，工具列表由注册表按场景/角色/开关动态生成；固定前缀保缓存，动态后缀放身份卡/记忆/当前消息/时间。
-5. **发送/后处理**：分段、打字延迟、引用气泡、markdown 降级、表情包/语音等富媒体；post_send 钩子在此阶段（见下）。
+5. **发送/后处理**：分段、打字延迟、引用气泡、markdown 降级、表情包/语音等富媒体。当前没有发送后钩子（post_send 尚未实现）。
 
 ## 钩子：能挂哪、不能挂哪
+
+当前真正接入调度的挂点只有以下两个：
 
 | 钩子 | 位置 | 用途 |
 |---|---|---|
 | `pre_judge` | 判定链，Laya 之前 | 规则拦截、阈值调整（Judge 子类，声明 priority） |
-| `post_judge` | 判定链 stage="post" | 概率判断后的复核（当前无内置实现，接口已留） |
 | `tool` | ToolRegistry | 模型可调用能力（Tool：name/description/parameters/requires_role/run） |
-| `post_send` | 发送后 | 统计、存档类副作用；不得改已发内容 |
 
-不支持：改事件解析、绕过判定链直接发消息、插件间直接调用对方内部状态。需要新挂点先改本文档再改代码。
+预留但未接入：`post_judge` 只有 `Judge.stage = "post"` 的数据结构和 `JudgeChain.run(stage)` 接口，daemon 当前从不调用 `run("post")`，也没有内置实现。`post_send` 尚未实现，代码里没有发送后钩子；统计/存档等副作用请走现有主流程，不要假装能挂插件。新增挂点前先改本文档再改代码。
+
+不支持：改事件解析、绕过判定链直接发消息、插件间直接调用对方内部状态。
 
 ## 权限在调度层，不在 prompt
 
@@ -32,7 +34,7 @@ QQ 事件 → 解析成 event(record) → 判定链 pre_judge → 决策 → 生
 - 核心：`state/identities.json`（身份）、`state/memories.json`（记忆）、`state/bot_roles.json`、`state/decisions.jsonl`
 - 插件：反馈队列 `state/feedback.jsonl`、API 故障 `state/api_issues.jsonl`（与反馈分流，永不混队列）、提醒/禁言/好感度/存档等各自文件
 - 规则：插件只写自己的状态；跨插件读走公开接口（如记忆工具）。状态写统一 per-file 锁 + 原子替换，防并发写坏 JSON。
-- 状态格式向前兼容：自动更新回滚旧版时必须能读新版写的数据；updater 切换前备份 state。
+- 状态格式兼容：当前没有自动兼容性校验。改动状态结构时须保证旧版能读新版写的数据（回滚路径），并在本地验证；updater 切换前备份 state 只作最后兜底。
 
 ## 保活与更新（不属于业务逻辑）
 

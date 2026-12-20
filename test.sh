@@ -31,6 +31,7 @@ case "${1:-all}" in
   all)
     run tests/test_features.py
     run -m unittest tests.test_plugins tests.test_integration
+    run tests/replay.py
     ;;
   decision)
     run -m unittest tests.test_integration

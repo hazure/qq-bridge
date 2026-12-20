@@ -25,15 +25,19 @@ echo "[3/6] bridge venv (.venv)"
 
 echo "[4/6] decision venv (.venv-decision, torch CPU ~200MB)"
 [ -x .venv-decision/bin/python ] || python3 -m venv .venv-decision
-.venv-decision/bin/pip install -q --upgrade pip
+.venv-decision/bin/pip install -q --upgrade pip || true
 # CPU-only torch wheel; without the extra index pip pulls CUDA build (GBs).
-.venv-decision/bin/pip install -q --extra-index-url https://download.pytorch.org/whl/cpu \
-  -r requirements-decision.txt
+# Platforms without a torch wheel (Termux ARM64) keep going: daemon selects
+# the explicit rules_only decision backend instead of failing startup.
+if ! .venv-decision/bin/pip install -q --extra-index-url https://download.pytorch.org/whl/cpu \
+  -r requirements-decision.txt; then
+  echo "!! decision env unavailable (torch/laya); will use rules_only fallback"
+fi
 
 echo "[5/6] Laya weights -> state/laya-cache (HF convaiinnovations/laya-multilingual, ~647MB, first run only)"
 export HF_HOME="$PWD/state/laya-cache"
 if [ ! -d "$HF_HOME/hub/models--convaiinnovations--laya-multilingual" ]; then
-  .venv-decision/bin/python - <<'PY'
+  .venv-decision/bin/python - <<'PY' || echo "!! Laya weights unavailable; rules_only fallback remains active"
 import os
 os.environ.setdefault("HF_HOME", os.path.join(os.getcwd(), "state", "laya-cache"))
 from huggingface_hub import snapshot_download
@@ -44,16 +48,13 @@ else
   echo "weights already cached, skip download"
 fi
 
-echo "[6/6] env check"
-if [ ! -f .env ]; then
+echo "[6/6] env check (bootstrap: empty keys enter offline_safe)"
+if [ ! -f .env ] && [ ! -f .env.gpg ]; then
   cp .env.example .env; chmod 600 .env
-  echo "!! created .env from example - fill QQBOT_APP_ID / QQBOT_APP_SECRET / DEEPSEEK_API_KEY then re-run"
-  exit 1
+  echo "!! created .env from example - fill QQBOT_APP_ID / QQBOT_APP_SECRET / DEEPSEEK_API_KEY or encrypt to .env.gpg"
 fi
-chmod 600 .env
-for k in QQBOT_APP_ID QQBOT_APP_SECRET DEEPSEEK_API_KEY; do
-  grep -q "^$k=.\+" .env || { echo "!! $k empty in .env"; exit 1; }
-done
+[ -f .env ] && chmod 600 .env
+.venv/bin/python bootstrap.py --check
 
 if [ "${1:-}" = "--install" ]; then echo "install done"; exit 0; fi
 

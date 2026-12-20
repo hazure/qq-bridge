@@ -2,3 +2,4 @@ qqbot-agent-sdk==1.2.2
 httpx
 edge-tts
 Pillow
+tzdata
