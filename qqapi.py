@@ -23,8 +23,25 @@ from typing import Any, Optional
 
 
 class QQApi:
-    def __init__(self, client: Any) -> None:
+    def __init__(self, client: Any, on_error=None) -> None:
         self.c = client
+        # on_error(operation, exception): evidence sink for QQ
+        # official API failures (api_issues.jsonl, log-only).
+        self.on_error = on_error
+
+    def _report(self, operation: str, exc: BaseException) -> None:
+        if self.on_error is not None:
+            try:
+                self.on_error(operation, exc)
+            except Exception:
+                pass
+
+    async def _guarded(self, operation: str, coro):
+        try:
+            return await coro
+        except Exception as exc:
+            self._report(operation, exc)
+            raise
 
     async def _req(
         self,
@@ -43,7 +60,14 @@ class QQApi:
             )
             if qs:
                 path = f"{path}?{qs}"
-        return await self.c.request(method, path, json_body)
+        try:
+            return await self.c.request(method, path, json_body)
+        except Exception as exc:
+            # Path may embed openids; keep only the route shape.
+            import re as _re
+            shape = _re.sub(r"/[A-Za-z0-9_\-]{16,}", "/{id}", path)
+            self._report(f"{method} {shape}", exc)
+            raise
 
     # -- identity ---------------------------------------------------------
 
@@ -63,22 +87,22 @@ class QQApi:
     # -- sending (thin wrappers over the SDK's send helpers) ---------------
 
     async def send_c2c(self, openid: str, content: str, **kw) -> Any:
-        return await self.c.send_text("c2c", openid, content, **kw)
+        return await self._guarded("send_c2c", self.c.send_text("c2c", openid, content, **kw))
 
     async def send_group(self, group_openid: str, content: str, **kw) -> Any:
-        return await self.c.send_text("group", group_openid, content, **kw)
+        return await self._guarded("send_group", self.c.send_text("group", group_openid, content, **kw))
 
     async def send_guild(self, channel_id: str, content: str, **kw) -> Any:
-        return await self.c.send_text("guild", channel_id, content, **kw)
+        return await self._guarded("send_guild", self.c.send_text("guild", channel_id, content, **kw))
 
     async def send_dm(self, guild_id: str, content: str, **kw) -> Any:
-        return await self.c.send_text("dm", guild_id, content, **kw)
+        return await self._guarded("send_dm", self.c.send_text("dm", guild_id, content, **kw))
 
     async def send_typing(self, openid: str, msg_id: str) -> Any:
-        return await self.c.send_typing(openid, msg_id)
+        return await self._guarded("send_typing", self.c.send_typing(openid, msg_id))
 
     async def ack_interaction(self, interaction_id: str, code: int = 0) -> Any:
-        return await self.c.acknowledge_interaction(interaction_id, code)
+        return await self._guarded("ack_interaction", self.c.acknowledge_interaction(interaction_id, code))
 
     # -- recalls ------------------------------------------------------------
 
@@ -483,13 +507,14 @@ class QQApi:
     # -- C2C streaming messages ------------------------------------------------------------------------------
 
     async def stream_c2c_message(self, openid: str, body: dict) -> Any:
-        """POST /v2/users/{openid}/messages with the streaming variant:
-        the body carries a stream descriptor (input_state 1=generating
-        / 10=done, an increasing index, content_type text|markdown);
-        the first chunk returns the stream message id, later chunks
-        reference it.  Body is passed through verbatim so callers
-        follow the current docs exactly.  C2C only."""
-        return await self._req("POST", f"/v2/users/{openid}/messages", json_body=body)
+        """POST /v2/users/{openid}/stream_messages: input_mode
+        append|replace, input_state 1=generating / 10=done,
+        index from 0 increasing, content_type text|markdown,
+        content_raw, msg_id/msg_seq; first chunk returns id,
+        later chunks carry it as stream_msg_id.  C2C only."""
+        return await self._req(
+            "POST", f"/v2/users/{openid}/stream_messages",
+            json_body=body)
 
     # -- group management (permission-gated: whitelist / bot must be group admin) ----------------------------
 

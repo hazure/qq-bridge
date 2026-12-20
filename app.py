@@ -48,14 +48,21 @@ from pathlib import Path as _Path
 try:
     from features import make_feedback_api_handler as _make_api
     _api_enabled = True
+    _usage_enabled = True
+    _usage_tz = "Asia/Shanghai"
     try:
         _cfg = _json.load(open("config.json"))
         _api_enabled = bool(_cfg.get("feedback_api_enabled", True))
+        _usage_enabled = bool(_cfg.get("usage_ledger_enabled", True))
+        _usage_tz = str(_cfg.get("timezone_default")
+                        or "Asia/Shanghai")
     except Exception:
         pass
     H = _make_api(_Path("state"),
                   token=os.environ.get("FEEDBACK_API_TOKEN", ""),
-                  enabled=_api_enabled)
+                  enabled=_api_enabled,
+                  usage_enabled=_usage_enabled,
+                  usage_timezone=_usage_tz)
 except Exception:
     from http.server import BaseHTTPRequestHandler
     class H(BaseHTTPRequestHandler):

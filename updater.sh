@@ -83,7 +83,7 @@ prepare_release(){ # commit -> releases/<short>
     git -C "$REPO_DIR" archive "$commit" | tar -x -C "$dir.tmp" || return 1
     for s in $SHARED; do ln -sfn "../../$s" "$dir.tmp/$s"; done
     # compile + smoke: import daemon module pieces without starting bridge
-    (cd "$dir.tmp" && "$BRIDGE_DIR/.venv/bin/python" -m py_compile daemon.py app.py qqapi.py admin.py decision_judge.py features.py) || { log "compile failed $short"; rm -rf "$dir.tmp"; return 1; }
+    (cd "$dir.tmp" && "$BRIDGE_DIR/.venv/bin/python" -m py_compile daemon.py app.py qqapi.py admin.py decision_judge.py features.py stickers_gen.py) || { log "compile failed $short"; rm -rf "$dir.tmp"; return 1; }
     (cd "$dir.tmp" && timeout 30 "$BRIDGE_DIR/.venv/bin/python" -c "
 import ast,sys
 tree=ast.parse(open('daemon.py').read())
