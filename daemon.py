@@ -113,6 +113,7 @@ from qqbot_agent_sdk.media_loader import MediaUploader
 from qqapi import QQApi
 from admin import AdminFacade, AdminServer, ensure_token
 from features import (
+    FEEDBACK_TOOLS, FeedbackStore,
     MEMORY_TOOLS, MemoryStore, ModerationDetector, SilenceStore,
     TIMEZONE_TOOLS, TimezoneStore, WEB_TOOLS, find_identity_profile,
     format_identity_card, format_timestamp, observe_identity,
@@ -503,6 +504,17 @@ DEFAULT_CONFIG: dict = {
     # zone itself via the set_timezone tool (per chat, persisted).
     "timezone_default": "Asia/Shanghai",
     "timezone_tool_enabled": True,
+    # Feedback to Muse (feature_feedback tool -> state/feedback.jsonl
+    # queue; Muse reads it on the daily check for the owner to
+    # approve — no inbound channel, so never real-time).  Hourly cap
+    # stops members spamming the queue through the bot.
+    "feedback_tool_enabled": True,
+    "feedback_max_per_hour": 5,
+    # Connector API on the health port for Muse to read the queue
+    # (GET /api/status, GET /api/feedback, POST /api/feedback/ack).
+    # Bearer token from env FEEDBACK_API_TOKEN; no token = API 403
+    # even when enabled.  app.py reads this switch from config.json.
+    "feedback_api_enabled": True,
 }
 
 
@@ -532,6 +544,7 @@ _BOOL_KEYS = ("typing", "group_full_messages", "actions_enabled",
               "decision_already_answered_enabled",
               "decision_silence_streak_enabled",
               "timezone_tool_enabled",
+              "feedback_tool_enabled", "feedback_api_enabled",
               "bot_alias_dynamic_enabled",
               "recall_own_enabled")
 _INT_KEYS = (
@@ -562,6 +575,7 @@ _INT_KEYS = (
     "web_fetch_max_bytes", "web_fetch_max_chars",
     "web_search_max_results", "moderation_threshold",
     "moderation_cooldown_minutes", "moderation_max_per_hour",
+    "feedback_max_per_hour",
 )
 _STR_KEYS = ("agent_name", "reply_backend", "deepseek_model",
              "deepseek_system_prompt", "owner_name", "bot_name",
@@ -934,6 +948,7 @@ class Bridge:
         self.memories = MemoryStore(STATE)
         self.silence = SilenceStore(STATE)
         self.timezones = TimezoneStore(STATE)
+        self.feedback = FeedbackStore(STATE)
         self._moderation_hits: dict = {}  # openid -> [timestamps]
         self._silence_streak = SilenceStreak()  # per-chat skip run
         self._alias_cache: tuple = (0.0, [], [])  # (mem mtime, s, w)
@@ -1955,6 +1970,21 @@ class Bridge:
                 "的时区（timezone填IANA名如Asia/Tokyo或UTC偏移"
                 "如UTC+8，调回中国填Asia/Shanghai）；没人提就别"
                 "乱调，默认中国时区。回复里别提时间戳和工具。")
+        # Feedback tool: appended unless the configured prompt
+        # already teaches it; before the [记住 early return so old
+        # live configs gain it on update too.
+        if self.cfg.get("feedback_tool_enabled", True) \
+                and "feature_feedback" not in system:
+            parts.append(
+                "你能向维护你的Claude反馈：有人问你想要什么功能、"
+                "你发现自己缺某个工具/能力、做某事出错或做不到时，"
+                "自己调feature_feedback工具把需求说清楚（kind选"
+                "feature/bug/limitation，title一句话说清想要什么，"
+                "detail写什么场景需要、reason写为什么需要）。"
+                "反馈记进队列，Claude定期查看并转给主人审，批准了"
+                "才会做，不是实时直达：调完告诉对方已记下会转达"
+                "就行，不要承诺一定做，不要编造Claude本人已经"
+                "实时收到。普通闲聊不要乱调用，一件事只反馈一次。")
         if "[记住" in system:
             return ("\n" + "".join(parts)) if parts else ""
         if self.cfg.get("silence_enabled", True):
@@ -2778,6 +2808,8 @@ class Bridge:
                     _tools += MEMORY_TOOLS
                 if self.cfg.get("timezone_tool_enabled", True):
                     _tools += TIMEZONE_TOOLS
+                if self.cfg.get("feedback_tool_enabled", True):
+                    _tools += FEEDBACK_TOOLS
                 _tools = _tools or None
                 _memory_scopes = {}
                 if record.get("group_openid"):
@@ -2794,6 +2826,18 @@ class Bridge:
                     record.get("sender_label"))
                 _memory_scopes["union_openid"] = str(
                     record.get("sender_union_openid") or "")
+                # Feedback source (scene + speaker), injected by
+                # dispatch like the memory openid binding.
+                _feedback_context = {
+                    "scene": "group" if record.get("group_openid")
+                             else "private",
+                    "group_openid": str(
+                        record.get("group_openid") or ""),
+                    "speaker_label": _clean_label(
+                        record.get("sender_label")),
+                    "speaker_openid": str(
+                        record.get("user_openid") or ""),
+                }
                 _max_rounds = max(0, int(self.cfg.get(
                     "web_tool_max_rounds", 3)))
                 for _round in range(_max_rounds + 1):
@@ -2830,7 +2874,8 @@ class Bridge:
                             run_tool, str(_fn.get("name") or ""),
                             _args, self.cfg,
                             self.memories, _memory_scopes,
-                            self.timezones, _chat)
+                            self.timezones, _chat,
+                            self.feedback, _feedback_context)
                         messages.append({
                             "role": "tool",
                             "tool_call_id": _call.get("id") or "",

@@ -37,6 +37,13 @@ Timezone   : context timestamps (YYYY-MM-DD HH:MM, 24h) in an
              explicit zone (default Asia/Shanghai, never the system
              zone); the model can switch a chat's zone itself with
              the set_timezone tool (state/timezone.json, per chat).
+Feedback   : state/feedback.jsonl queue via the feature_feedback
+             tool.  There is no inbound channel from the bridge host
+             to Muse, so feedback is NOT delivered in real time:
+             Muse reads the queue on the daily check, reports it to
+             the owner for approval, and only then is a feature
+             built / real-tested / uploaded.  Deduped by similar
+             title, rate-limited per hour.
 Moderation : every group message is screened.  Layers, cheapest
              first: (1) built-in + config sensitive-word list,
              (2) optional TinyBERT-style text-classification model
@@ -56,6 +63,7 @@ Moderation : every group message is screened.  Layers, cheapest
 
 from __future__ import annotations
 
+import hmac
 import html
 import ipaddress
 import logging
@@ -66,8 +74,10 @@ import socket
 import time
 import urllib.error
 import urllib.parse
+import urllib.parse as _urlparse
 import urllib.request
 import uuid
+from http.server import BaseHTTPRequestHandler
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -1691,17 +1701,494 @@ def run_memory_tool(name: str, arguments: dict, cfg: dict,
         return f"工具调用失败：{exc}"
 
 
+# Feedback to Muse as a first-class built-in tool, same level as
+# web_search / memory_*: the model files feature wishes / bugs /
+# limitations it hits.  Honest plumbing: the bridge host has no
+# inbound channel to Muse, so entries land in state/feedback.jsonl
+# and Muse picks them up on the daily check for the owner to
+# approve — never pretend real-time delivery.
+FEEDBACK_KINDS = ("feature", "bug", "limitation")
+FEEDBACK_PRIORITIES = ("low", "normal", "high")
+
+FEEDBACK_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "feature_feedback",
+            "description": "把你想要的功能、遇到的bug、或做不到的"
+                           "事反馈给维护你的Claude。有人问你想要什么"
+                           "功能、你发现自己缺某个工具/能力、做某事"
+                           "出错或做不到时，自己调用它把需求说清楚："
+                           "kind选feature（想要新功能）/bug（出错了）/"
+                           "limitation（做不到/缺能力），title一句话"
+                           "说清想要什么，detail写具体场景（什么时候"
+                           "需要、希望怎么用），reason写为什么需要。"
+                           "反馈会记进队列，Claude定期查看并转给主人"
+                           "审，批准了才会做——不是实时直达，不要承诺"
+                           "一定做、不要编造Claude本人已经实时收到。"
+                           "调完告诉对方已记下、会转达。普通闲聊不要"
+                           "乱调用，一件事只反馈一次，重复的系统会拦。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string",
+                             "enum": ["feature", "bug", "limitation"],
+                             "description": "feature=想要新功能；bug=出错了；limitation=做不到/缺能力"},
+                    "title": {"type": "string",
+                              "description": "一句话说清想要什么/出了什么问题，如「想要发猫猫表情包的功能」"},
+                    "detail": {"type": "string",
+                               "description": "具体场景：什么时候需要、希望怎么用、现在卡在哪"},
+                    "reason": {"type": "string",
+                               "description": "为什么需要这个，如「群友斗图我只能打字，接不上梗」"},
+                    "priority": {"type": "string",
+                                 "enum": ["low", "normal", "high"],
+                                 "description": "重要程度，默认normal；影响正常聊天才用high"},
+                },
+                "required": ["kind", "title", "detail", "reason"],
+            },
+        },
+    },
+]
+
+
+def _feedback_title_similar(a: str, b: str) -> bool:
+    """Similar feedback titles = same request.  Lower bar than
+    memory dedupe (titles are short: dropping 的 already drops
+    bigram Jaccard to ~0.73)."""
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if min(len(a), len(b)) >= 4 and (a in b or b in a):
+        return True
+    ga = {a[i:i + 2] for i in range(len(a) - 1)}
+    gb = {b[i:i + 2] for i in range(len(b) - 1)}
+    if not ga or not gb:
+        return False
+    return len(ga & gb) / len(ga | gb) >= 0.6
+
+
+class FeedbackStore:
+    """state/feedback.jsonl: one JSON object per line.
+
+    Entry: {id, at, at_ts, kind, title, detail, reason, priority,
+    scene, group_openid_short, speaker_label, speaker_openid_short,
+    status} with status starting "new" (Muse / the owner flip it
+    when reviewed).  Source scene + speaker are injected by tool
+    dispatch, never typed by the model.  Deduped on similar title,
+    rate-limited per hour so members cannot spam the queue."""
+
+    def __init__(self, state_dir: Path) -> None:
+        self.state_dir = Path(state_dir)
+        self.path = self.state_dir / "feedback.jsonl"
+
+    def entries(self) -> list:
+        out = []
+        try:
+            lines = self.path.read_text(
+                encoding="utf-8").splitlines()
+        except OSError:
+            return out
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(entry, dict):
+                out.append(entry)
+        return out
+
+    def add(self, kind: str, title: str, detail: str, reason: str,
+            priority: str = "normal", scene: str = "",
+            group_openid: str = "", speaker_label: str = "",
+            speaker_openid: str = "", max_per_hour: int = 5,
+            now: Optional[float] = None) -> tuple:
+        """Append one feedback entry.
+
+        Returns (status, entry): status is "recorded",
+        "duplicate" (entry = the existing similar one) or
+        "rate_limited" (entry = None)."""
+        now = time.time() if now is None else float(now)
+        existing = self.entries()
+        norm = _norm_memory(title)
+        for entry in existing:
+            other = _norm_memory(str(entry.get("title") or ""))
+            if norm and _feedback_title_similar(norm, other):
+                return "duplicate", entry
+        if max_per_hour and max_per_hour > 0:
+            recent = [e for e in existing
+                      if now - float(e.get("at_ts") or 0) < 3600]
+            if len(recent) >= int(max_per_hour):
+                return "rate_limited", None
+        entry = {
+            "id": "fb-" + uuid.uuid4().hex[:8],
+            "at": datetime.fromtimestamp(
+                now, timezone.utc).isoformat(),
+            "at_ts": now,
+            "kind": kind,
+            "title": title,
+            "detail": detail,
+            "reason": reason,
+            "priority": priority,
+            "scene": scene,
+            "group_openid_short": openid_short(group_openid),
+            "speaker_label": speaker_label,
+            "speaker_openid_short": openid_short(speaker_openid),
+            "status": "new",
+        }
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        with self.path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        logger.info("feedback recorded %s [%s] %s",
+                    entry["id"], kind, title[:80])
+        return "recorded", entry
+
+    def query(self, since: str = "", status: str = "",
+              limit: int = 100) -> list:
+        """Entries filtered for the connector API.
+
+        ``since`` is either a feedback id (entries after it, file
+        order; unknown id returns everything so nothing is lost)
+        or a time (epoch seconds or ISO string, entries at/after
+        it).  ``status`` filters exact status when given."""
+        entries = self.entries()
+        since = str(since or "").strip()
+        if since:
+            ids = [str(e.get("id") or "") for e in entries]
+            if since in ids:
+                entries = entries[ids.index(since) + 1:]
+            else:
+                ts = None
+                try:
+                    ts = float(since)
+                except ValueError:
+                    moment = _coerce_moment(since)
+                    ts = moment.timestamp() if moment else None
+                if ts is not None:
+                    entries = [e for e in entries
+                               if float(e.get("at_ts") or 0) >= ts]
+        if status:
+            entries = [e for e in entries
+                       if str(e.get("status") or "new") == status]
+        limit = max(1, min(int(limit or 100), 200))
+        return entries[-limit:] if len(entries) > limit else entries
+
+    def ack(self, ids: list, status: str,
+            now: Optional[float] = None) -> tuple:
+        """Flip entries to seen/done/rejected (Muse processed
+        them, so they are not reported twice).  Rewrites the
+        jsonl atomically.  Returns (updated_ids, missing_ids)."""
+        if status not in ("seen", "done", "rejected"):
+            raise ValueError(f"bad ack status: {status}")
+        now = time.time() if now is None else float(now)
+        wanted = [str(i) for i in ids or []]
+        entries = self.entries()
+        updated, found = [], set()
+        for entry in entries:
+            if str(entry.get("id") or "") in wanted:
+                entry["status"] = status
+                entry["acked_at"] = datetime.fromtimestamp(
+                    now, timezone.utc).isoformat()
+                updated.append(str(entry["id"]))
+                found.add(str(entry["id"]))
+        if updated:
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".jsonl.tmp")
+            tmp.write_text(
+                "".join(json.dumps(e, ensure_ascii=False) + "\n"
+                        for e in entries), encoding="utf-8")
+            os.replace(tmp, self.path)
+            logger.info("feedback ack %s -> %s", updated, status)
+        missing = [i for i in wanted if i not in found]
+        return updated, missing
+
+    def counts(self) -> dict:
+        out = {"total": 0, "new": 0}
+        for entry in self.entries():
+            out["total"] += 1
+            if str(entry.get("status") or "new") == "new":
+                out["new"] += 1
+        return out
+
+
+def run_feedback_tool(name: str, arguments: dict, cfg: dict,
+                      store: FeedbackStore,
+                      context: Optional[dict] = None) -> str:
+    """Execute feature_feedback; explicit text back for the model
+    (recorded id / already recorded / rate-limited), no raise."""
+    context = context or {}
+    try:
+        if name != "feature_feedback":
+            return f"未知工具：{name}"
+        kind = str(arguments.get("kind") or "").strip()
+        if kind not in FEEDBACK_KINDS:
+            return (f"没记下：kind只能是feature/bug/limitation，"
+                    f"你给的是「{kind}」。想清楚是哪类再反馈。")
+        def _clean(key, limit):
+            return re.sub(r"\s+", " ",
+                          str(arguments.get(key) or "")
+                          ).strip()[:limit]
+        title = _clean("title", 80)
+        detail = _clean("detail", 1000)
+        reason = _clean("reason", 300)
+        if len(title) < 2:
+            return "没记下：title太短或为空，一句话说清想要什么再反馈。"
+        if not detail or not reason:
+            return ("没记下：detail（什么场景需要）和reason"
+                    "（为什么需要）都要写，Claude和主人要靠"
+                    "这些判断做不做。")
+        priority = str(arguments.get("priority")
+                       or "normal").strip()
+        if priority not in FEEDBACK_PRIORITIES:
+            priority = "normal"
+        max_per_hour = int(cfg.get("feedback_max_per_hour", 5))
+        status, entry = store.add(
+            kind, title, detail, reason, priority=priority,
+            scene=str(context.get("scene") or ""),
+            group_openid=str(context.get("group_openid") or ""),
+            speaker_label=str(context.get("speaker_label") or ""),
+            speaker_openid=str(context.get("speaker_openid") or ""),
+            max_per_hour=max_per_hour)
+        if status == "duplicate":
+            return (f"这条已经记录过了（编号{entry.get('id')}："
+                    f"「{entry.get('title')}」），不用重复反馈。"
+                    "告诉对方这条之前记过、还在队列里等审就行，"
+                    "不要承诺一定做。")
+        if status == "rate_limited":
+            return (f"没记下：这一小时反馈已经记满{max_per_hour}条"
+                    "了，防刷屏限频。告诉对方这条先没记上，"
+                    "过阵子再说，不要反复重试。")
+        return (f"已记录反馈编号{entry['id']}：「{title}」。"
+                "它进了反馈队列，Claude定期查看并转给主人审，"
+                "批准了才会做，不是实时直达。告诉对方已记下"
+                "会转达就行，不要承诺一定做，也不要说Claude"
+                "本人已经实时收到了。")
+    except Exception as exc:
+        return f"工具调用失败：{exc}"
+
+
+
+# ── feedback connector API (read-mostly, for Muse) ───────────────────
+# Served by app.py on the health port (8000); Altare Network maps an
+# extra port + HTTPS domain onto it.  Bearer token from env
+# FEEDBACK_API_TOKEN; no token (or feedback_api_enabled=false) ->
+# every /api/* route is 403, health root stays as before.  Only
+# status/feedback data leaves; never config or secrets.
+
+FEEDBACK_API_MAX_BODY = 16384
+FEEDBACK_API_RATE_PER_MINUTE = 60
+
+
+def detect_bridge_version(state_dir: Path) -> str:
+    """Best-effort running commit: updater state, then release dir
+    name (releases/<short-commit> is the cwd under the updater)."""
+    state = _read_json(Path(state_dir) / "update_state.json", {})
+    if isinstance(state, dict) and state.get("current"):
+        return str(state["current"])[:40]
+    name = Path.cwd().name
+    if re.fullmatch(r"[0-9a-f]{7,40}", name):
+        return name
+    return os.environ.get("QQ_BRIDGE_VERSION", "")[:40]
+
+
+def make_feedback_api_handler(state_dir: Path, token: str = "",
+                              enabled: bool = True,
+                              version: str = ""):
+    """BaseHTTPRequestHandler subclass for health + feedback API."""
+    store = FeedbackStore(Path(state_dir))
+    state_path = Path(state_dir)
+    hits: dict = {}
+
+    class FeedbackAPIHandler(BaseHTTPRequestHandler):
+        server_version = "qq-bridge"
+        sys_version = ""
+
+        def log_message(self, *args):  # keep bridge log clean
+            pass
+
+        # -- helpers -------------------------------------------------
+        def _send_json(self, code: int, obj: dict) -> None:
+            body = json.dumps(obj, ensure_ascii=False).encode()
+            self.send_response(code)
+            self.send_header("Content-Type",
+                             "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _rate_limited(self) -> bool:
+            now = time.time()
+            ip = self.client_address[0] if self.client_address else ""
+            window = [t for t in hits.get(ip, []) if now - t < 60]
+            window.append(now)
+            hits[ip] = window
+            return len(window) > FEEDBACK_API_RATE_PER_MINUTE
+
+        def _authorized(self) -> bool:
+            """403 when API off / no token, 401 on bad token."""
+            if not enabled or not token:
+                self._send_json(403, {
+                    "ok": False,
+                    "error": "feedback api disabled "
+                             "(no FEEDBACK_API_TOKEN configured)"})
+                return False
+            header = str(self.headers.get("Authorization") or "")
+            presented = header[7:].strip()                 if header.lower().startswith("bearer ") else ""
+            if not presented or not hmac.compare_digest(
+                    presented, token):
+                self._send_json(401, {"ok": False,
+                                      "error": "unauthorized"})
+                return False
+            return True
+
+        # -- routes --------------------------------------------------
+        def do_GET(self):
+            parsed = _urlparse.urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            if path in ("/", "/health"):
+                body = b"qq-bridge alive"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if not path.startswith("/api/"):
+                self._send_json(404, {"ok": False,
+                                      "error": "not found"})
+                return
+            if self._rate_limited():
+                self._send_json(429, {"ok": False,
+                                      "error": "rate limited"})
+                return
+            if not self._authorized():
+                return
+            params = _urlparse.parse_qs(parsed.query)
+            def _one(key):
+                values = params.get(key) or [""]
+                return str(values[0])
+            if path == "/api/status":
+                hb = _read_json(state_path / "heartbeat.json", {})
+                age = None
+                if isinstance(hb, dict) and hb.get("ts"):
+                    age = round(time.time() - float(hb["ts"]), 1)
+                counts = store.counts()
+                self._send_json(200, {
+                    "ok": True,
+                    "version": version
+                               or detect_bridge_version(state_path),
+                    "heartbeat_age_s": age,
+                    "heartbeat_fresh": age is not None and age < 60,
+                    "gateway_ready": bool(
+                        isinstance(hb, dict)
+                        and hb.get("gateway_ready")),
+                    "feedback_new": counts["new"],
+                    "feedback_total": counts["total"],
+                    "server_time": datetime.now(
+                        timezone.utc).isoformat(),
+                })
+                return
+            if path == "/api/feedback":
+                status = _one("status")
+                if status and status not in (
+                        "new", "seen", "done", "rejected"):
+                    self._send_json(400, {
+                        "ok": False,
+                        "error": "status must be "
+                                 "new/seen/done/rejected"})
+                    return
+                try:
+                    limit = int(_one("limit") or 100)
+                except ValueError:
+                    limit = 100
+                entries = store.query(since=_one("since"),
+                                      status=status, limit=limit)
+                self._send_json(200, {"ok": True,
+                                      "count": len(entries),
+                                      "feedback": entries})
+                return
+            self._send_json(404, {"ok": False,
+                                  "error": "not found"})
+
+        def do_POST(self):
+            parsed = _urlparse.urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            if path != "/api/feedback/ack":
+                self._send_json(404, {"ok": False,
+                                      "error": "not found"})
+                return
+            if self._rate_limited():
+                self._send_json(429, {"ok": False,
+                                      "error": "rate limited"})
+                return
+            if not self._authorized():
+                return
+            ctype = str(self.headers.get("Content-Type") or "")
+            if "application/json" not in ctype.lower():
+                self._send_json(415, {
+                    "ok": False,
+                    "error": "content-type must be application/json"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length")
+                             or 0)
+            except ValueError:
+                length = 0
+            if length <= 0 or length > FEEDBACK_API_MAX_BODY:
+                self._send_json(413, {
+                    "ok": False,
+                    "error": f"body must be 1.."
+                             f"{FEEDBACK_API_MAX_BODY} bytes"})
+                return
+            try:
+                payload = json.loads(
+                    self.rfile.read(length).decode("utf-8"))
+            except Exception:
+                self._send_json(400, {"ok": False,
+                                      "error": "invalid json"})
+                return
+            ids = payload.get("ids") if isinstance(payload, dict)                 else None
+            status = str(payload.get("status") or "")                 if isinstance(payload, dict) else ""
+            if not isinstance(ids, list) or not ids \
+                    or len(ids) > 100 \
+                    or not all(isinstance(i, str) for i in ids):
+                self._send_json(400, {
+                    "ok": False,
+                    "error": "ids must be a list of 1..100 strings"})
+                return
+            if status not in ("seen", "done", "rejected"):
+                self._send_json(400, {
+                    "ok": False,
+                    "error": "status must be seen/done/rejected"})
+                return
+            updated, missing = store.ack(ids, status)
+            self._send_json(200, {"ok": True, "updated": updated,
+                                  "missing": missing,
+                                  "status": status})
+
+    return FeedbackAPIHandler
+
+
 def run_tool(name: str, arguments: dict, cfg: dict,
              memory_store: Optional[MemoryStore] = None,
              memory_scopes: Optional[dict] = None,
              timezone_store: Optional[TimezoneStore] = None,
-             chat_id: str = "") -> str:
-    """Unified tool dispatch: web + memory + timezone tools."""
+             chat_id: str = "",
+             feedback_store: Optional[FeedbackStore] = None,
+             feedback_context: Optional[dict] = None) -> str:
+    """Unified tool dispatch: web + memory + timezone + feedback."""
     if name == "set_timezone":
         if timezone_store is None:
             return "工具调用失败：时区工具未启用。"
         return run_timezone_tool(name, arguments, cfg,
                                  timezone_store, chat_id)
+    if name == "feature_feedback":
+        if feedback_store is None:
+            return "工具调用失败：反馈工具未启用。"
+        return run_feedback_tool(name, arguments, cfg,
+                                 feedback_store, feedback_context)
     if name in ("memory_save", "memory_recall",
                 "memory_update", "memory_forget"):
         if memory_store is None:

@@ -17,7 +17,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from features import (  # noqa: E402
-    FetchError, MEMORY_TOOLS, MemoryStore, ModerationDetector,
+    FEEDBACK_TOOLS, FeedbackStore, FetchError, MEMORY_TOOLS,
+    MemoryStore, ModerationDetector, make_feedback_api_handler,
+    run_feedback_tool,
     SilenceStore, TIMEZONE_TOOLS, TimezoneStore, WEB_TOOLS,
     find_identity_profile, format_identity_card, format_timestamp,
     observe_identity, openid_short, parse_timezone,
@@ -1019,6 +1021,228 @@ def test_decision():
                 "[已有人接]", "[无人接]", "silence_streak"):
         check(f"decision wired: {key}", key in daemon_src)
 
+def test_feedback(tmp):
+    import http.client
+    from http.server import ThreadingHTTPServer
+    state = Path(tmp) / "feedback"
+    store = FeedbackStore(state)
+    ctx = {"scene": "group", "group_openid": "GROUPOID123456",
+           "speaker_label": "星野梓の猫喵",
+           "speaker_openid": "USEROID1234567"}
+    cfg = {"feedback_max_per_hour": 2}
+    names = [t["function"]["name"] for t in FEEDBACK_TOOLS]
+    check("feedback tool registered", names == ["feature_feedback"])
+    desc = FEEDBACK_TOOLS[0]["function"]["description"]
+    check("feedback tool honest delivery",
+          "不是实时直达" in desc and "不要承诺" in desc)
+    out = run_tool("feature_feedback",
+                   {"kind": "feature", "title": "想要发猫猫表情包的功能",
+                    "detail": "群友斗图时只能打字", "reason": "接不上梗",
+                    "priority": "normal"},
+                   cfg, feedback_store=store, feedback_context=ctx)
+    check("feedback recorded with id",
+          "已记录反馈编号fb-" in out and "不要承诺一定做" in out)
+    entries = store.entries()
+    e = entries[0]
+    check("feedback entry fields",
+          e["kind"] == "feature" and e["status"] == "new"
+          and e["scene"] == "group"
+          and e["speaker_label"] == "星野梓の猫喵"
+          and e["speaker_openid_short"] == "oid-USEROI"
+          and e["group_openid_short"] == "oid-GROUPO"
+          and "USEROID1234567" not in json.dumps(e))
+    check("feedback jsonl persisted",
+          (state / "feedback.jsonl").exists())
+    dup = run_feedback_tool(
+        "feature_feedback",
+        {"kind": "feature", "title": "想要发猫猫表情包功能",
+         "detail": "x场景", "reason": "y原因"}, cfg, store, ctx)
+    check("feedback dedupe similar title",
+          "已经记录过了" in dup and len(store.entries()) == 1)
+    bad = run_feedback_tool(
+        "feature_feedback",
+        {"kind": "wish", "title": "想要东西", "detail": "d",
+         "reason": "r"}, cfg, store, ctx)
+    check("feedback bad kind rejected", "kind只能是" in bad)
+    empty = run_feedback_tool(
+        "feature_feedback",
+        {"kind": "bug", "title": "出错了", "detail": "",
+         "reason": ""}, cfg, store, ctx)
+    check("feedback detail/reason required", "都要写" in empty)
+    # truncation
+    long_out = run_feedback_tool(
+        "feature_feedback",
+        {"kind": "limitation", "title": "题" * 200,
+         "detail": "详" * 2000, "reason": "因" * 500},
+        {"feedback_max_per_hour": 99}, store, ctx)
+    e2 = store.entries()[-1]
+    check("feedback truncation",
+          "已记录" in long_out and len(e2["title"]) == 80
+          and len(e2["detail"]) == 1000 and len(e2["reason"]) == 300)
+    # rate limit: cfg allows 2/hour, already 2 recorded
+    limited = run_feedback_tool(
+        "feature_feedback",
+        {"kind": "feature", "title": "想要语音聊天功能",
+         "detail": "d场景", "reason": "r原因"}, cfg, store, ctx)
+    check("feedback rate limited",
+          "限频" in limited and len(store.entries()) == 2)
+    # query since id / time / status
+    check("feedback query since id",
+          [x["id"] for x in store.query(since=e["id"])]
+          == [e2["id"]])
+    check("feedback query since time",
+          len(store.query(since=str(e["at_ts"] - 1))) == 2
+          and store.query(since=str(e["at_ts"] + 9999)) == [])
+    check("feedback query status filter",
+          len(store.query(status="new")) == 2
+          and store.query(status="done") == [])
+    # ack transitions
+    updated, missing = store.ack([e["id"], "fb-nope"], "seen")
+    check("feedback ack seen",
+          updated == [e["id"]] and missing == ["fb-nope"]
+          and store.entries()[0]["status"] == "seen"
+          and store.counts() == {"total": 2, "new": 1})
+    store.ack([e["id"]], "done")
+    check("feedback ack done",
+          store.entries()[0]["status"] == "done")
+    try:
+        store.ack([e["id"]], "new")
+        check("feedback ack bad status raises", False)
+    except ValueError:
+        check("feedback ack bad status raises", True)
+
+    # ── connector API over real HTTP on an ephemeral port ──
+    (state / "heartbeat.json").write_text(json.dumps(
+        {"ts": time.time(), "gateway_ready": True}),
+        encoding="utf-8")
+    (state / "update_state.json").write_text(json.dumps(
+        {"current": "abc1234deadbeef"}), encoding="utf-8")
+
+    def serve(handler):
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        import threading
+        threading.Thread(target=srv.serve_forever,
+                         daemon=True).start()
+        return srv, srv.server_address[1]
+
+    def call(port, method, path, token=None, body=None,
+             ctype="application/json"):
+        conn = http.client.HTTPConnection("127.0.0.1", port,
+                                          timeout=5)
+        headers = {}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        if body is not None:
+            headers["Content-Type"] = ctype
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+        data = resp.read().decode("utf-8")
+        conn.close()
+        return resp.status, data
+
+    srv, port = serve(make_feedback_api_handler(
+        state, token="test-token-123", enabled=True))
+    try:
+        code, body = call(port, "GET", "/")
+        check("api health root unchanged",
+              code == 200 and body == "qq-bridge alive")
+        code, _ = call(port, "GET", "/api/status")
+        check("api no token header 401", code == 401)
+        code, _ = call(port, "GET", "/api/status", token="wrong")
+        check("api wrong token 401", code == 401)
+        code, body = call(port, "GET", "/api/status",
+                          token="test-token-123")
+        st = json.loads(body)
+        check("api status fields",
+              code == 200 and st["version"] == "abc1234deadbeef"
+              and st["heartbeat_fresh"] and st["gateway_ready"]
+              and st["feedback_new"] == 1
+              and st["feedback_total"] == 2)
+        code, body = call(port, "GET",
+                          "/api/feedback?status=new",
+                          token="test-token-123")
+        fb = json.loads(body)
+        check("api feedback status=new",
+              code == 200 and fb["count"] == 1
+              and fb["feedback"][0]["id"] == e2["id"])
+        code, body = call(
+            port, "GET", f"/api/feedback?since={e['id']}",
+            token="test-token-123")
+        check("api feedback since id",
+              json.loads(body)["count"] == 1)
+        code, _ = call(port, "GET", "/api/feedback?status=bogus",
+                       token="test-token-123")
+        check("api feedback bad status 400", code == 400)
+        code, body = call(
+            port, "POST", "/api/feedback/ack",
+            token="test-token-123",
+            body=json.dumps({"ids": [e2["id"], "fb-nope"],
+                             "status": "rejected"}))
+        ack = json.loads(body)
+        check("api ack rejected + missing",
+              code == 200 and ack["updated"] == [e2["id"]]
+              and ack["missing"] == ["fb-nope"]
+              and store.entries()[-1]["status"] == "rejected")
+        code, _ = call(port, "POST", "/api/feedback/ack",
+                       token="test-token-123",
+                       body=json.dumps({"ids": [e2["id"]],
+                                        "status": "new"}))
+        check("api ack bad status 400", code == 400)
+        code, _ = call(port, "POST", "/api/feedback/ack",
+                       token="test-token-123", body="ids=x",
+                       ctype="text/plain")
+        check("api ack non-json 415", code == 415)
+        code, _ = call(port, "POST", "/api/feedback/ack",
+                       token="test-token-123",
+                       body="x" * 20000)
+        check("api ack oversize body 413", code == 413)
+        code, _ = call(port, "GET", "/api/nope",
+                       token="test-token-123")
+        check("api unknown route 404", code == 404)
+    finally:
+        srv.shutdown()
+    # no token configured -> API closed, health still up
+    srv, port = serve(make_feedback_api_handler(
+        state, token="", enabled=True))
+    try:
+        code, _ = call(port, "GET", "/api/status",
+                       token="anything")
+        check("api no token configured 403", code == 403)
+        code, body = call(port, "GET", "/")
+        check("api closed health still 200",
+              code == 200 and body == "qq-bridge alive")
+    finally:
+        srv.shutdown()
+    # disabled switch -> 403 even with token
+    srv, port = serve(make_feedback_api_handler(
+        state, token="test-token-123", enabled=False))
+    try:
+        code, _ = call(port, "GET", "/api/feedback",
+                       token="test-token-123")
+        check("api disabled switch 403", code == 403)
+    finally:
+        srv.shutdown()
+    # daemon/config wiring
+    root = Path(__file__).parent.parent
+    daemon_src = (root / "daemon.py").read_text(encoding="utf-8")
+    for key in ("feedback_tool_enabled", "feedback_max_per_hour",
+                "feedback_api_enabled", "FEEDBACK_TOOLS",
+                "FeedbackStore", "feature_feedback"):
+        check(f"feedback wired daemon: {key}", key in daemon_src)
+    app_src = (root / "app.py").read_text(encoding="utf-8")
+    check("feedback wired app token env",
+          "FEEDBACK_API_TOKEN" in app_src
+          and "make_feedback_api_handler" in app_src)
+    cfg_file = json.loads((root / "config.json").read_text(
+        encoding="utf-8"))
+    check("feedback wired config.json",
+          cfg_file.get("feedback_tool_enabled") is True
+          and cfg_file.get("feedback_max_per_hour") == 5
+          and cfg_file.get("feedback_api_enabled") is True
+          and "feature_feedback" in
+          cfg_file.get("deepseek_system_prompt", ""))
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         test_memory(tmp)
@@ -1027,6 +1251,7 @@ def main():
         test_silence(tmp)
         test_timezone(tmp)
         test_aliases(tmp)
+        test_feedback(tmp)
     test_markers_and_commands()
     test_web()
     test_decode()

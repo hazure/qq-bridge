@@ -13,6 +13,7 @@ QQ 官方机器人桥：本地小模型判断要不要接话，DeepSeek 生成�
 - 上网工具：DeepSeek function calling 接 `web_search`（免 key 搜索）/ `web_fetch`（抓网页正文），学术/事实问题查证再答；只允许公网 http/https，防内网 SSRF，超时/大小/轮次都有限制
 - 群管监控：每条群消息过敏感检测（敏感词表 + 可选 TinyBERT 类分类模型 + 本地 Laya 判断层），命中直接撤回该成员消息并提醒，豁免回复判断；主人/白名单不撤，同人限频，记录在 `state/moderation.jsonl`
 - 时间感知：上下文每条消息带 `[YYYY-MM-DD HH:MM]` 时间戳（24 小时制），当前时间注入上下文末尾；默认中国时区 `Asia/Shanghai`（不看服务器系统时区），群友说换时区/人在国外时机器人自己调 `set_timezone` 工具按群调整并持久化（`state/timezone.json`）
+- 向 Muse 反馈（内置工具）：`feature_feedback` 与上网/记忆工具同级，机器人被问想要什么功能、或发现自己缺能力/出错时，自己生成参数把需求（kind/title/detail/reason/priority）记进 `state/feedback.jsonl` 队列（带来源群/私聊、发言人昵称+openid 短码、status=new），同标题近似去重、每小时限频防刷。机器人侧不是实时送达（只落盘队列）：Muse 通过连接器 API 读取队列、汇报给主人审，批准后才预制功能、实测回贴、再上传发布；机器人只会说已记下会转达，不承诺一定做。连接器 API 挂在健康端口（默认 8000，健康根路径 `GET /` 不变）：`GET /api/status`（版本/心跳新鲜度/READY/未读反馈数）、`GET /api/feedback?since=<id或时间>&status=new`、`POST /api/feedback/ack {ids,status:seen/done/rejected}` 回写状态防重复汇报。鉴权 Bearer token 读环境变量 `FEEDBACK_API_TOKEN`（`.env`，见 `.env.example`），未配置 token 或 `feedback_api_enabled=false` 时 `/api/*` 全部 403 关闭；带限流、只接受 JSON、body 上限 16KB，不返回配置/密钥。对外暴露需在主机面板给 8000 加端口+HTTPS 域名（如 Altare Network），token 同时存入 Muse 安全存储供连接器调用
 - 看门狗保活：进程崩溃/假死自动重启，限频防刷
 - 自动更新：每小时检查新版本，原子切换，健康检查失败自动回滚旧版
 
@@ -32,5 +33,5 @@ bash start.sh          # 自动装依赖、下载判断模型权重并启动
 机器人名字、别名、人设、判断阈值等都在 `config.json`，改完重启生效。
 密钥只放在 `.env`，不要提交到仓库。
 
-记忆/禁言/上网/群管各有开关和上限（`memory_*`、`silence_*`、`web_*`、`moderation_*`）；默认时区 `timezone_default`、时区工具开关 `timezone_tool_enabled`；身份开关 `memory_bind_openid`/`identity_tracking_enabled`/`identity_card_enabled`、昵称历史上限 `identity_nickname_history_max`。
+记忆/禁言/上网/群管各有开关和上限（`memory_*`、`silence_*`、`web_*`、`moderation_*`）；默认时区 `timezone_default`、时区工具开关 `timezone_tool_enabled`；反馈工具开关 `feedback_tool_enabled`、每小时上限 `feedback_max_per_hour`、连接器 API 开关 `feedback_api_enabled`（token 在 `.env` 的 `FEEDBACK_API_TOKEN`，无 token 不开）；身份开关 `memory_bind_openid`/`identity_tracking_enabled`/`identity_card_enabled`、昵称历史上限 `identity_nickname_history_max`。
 群管模型可替换：`moderation_model` 填任意 HuggingFace 文本分类模型 id（如 TinyBERT 中文分类模型，留空则只用词表+Laya），`moderation_threshold` 为命中阈值（默认 0.85，保守防误杀），`moderation_extra_words` 追加敏感词。

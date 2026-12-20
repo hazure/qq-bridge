@@ -38,15 +38,34 @@ try:
         os.remove("state/clean_exit")
 except Exception:
     pass
-from http.server import BaseHTTPRequestHandler, HTTPServer
-class H(BaseHTTPRequestHandler):
-    def do_GET(self):
-        body=b"qq-bridge alive"
-        self.send_response(200); self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body)
-    def log_message(self,*a): pass
+# Health root (GET /) + feedback connector API for Muse on the same
+# port: GET /api/status, GET /api/feedback, POST /api/feedback/ack.
+# Bearer token from env FEEDBACK_API_TOKEN (.env); unset token or
+# config feedback_api_enabled=false -> /api/* is 403, health root
+# unchanged.  Altare Network maps an extra HTTPS domain onto this.
+from http.server import ThreadingHTTPServer
+from pathlib import Path as _Path
+try:
+    from features import make_feedback_api_handler as _make_api
+    _api_enabled = True
+    try:
+        _cfg = _json.load(open("config.json"))
+        _api_enabled = bool(_cfg.get("feedback_api_enabled", True))
+    except Exception:
+        pass
+    H = _make_api(_Path("state"),
+                  token=os.environ.get("FEEDBACK_API_TOKEN", ""),
+                  enabled=_api_enabled)
+except Exception:
+    from http.server import BaseHTTPRequestHandler
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body=b"qq-bridge alive"
+            self.send_response(200); self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body)
+        def log_message(self,*a): pass
 port=int(os.environ.get("PORT","8000"))
 try:
-    _srv=HTTPServer(("0.0.0.0",port),H)
+    _srv=ThreadingHTTPServer(("0.0.0.0",port),H)
     threading.Thread(target=_srv.serve_forever,daemon=True).start()
 except OSError as _e:
     _crash_fh.write(f"[{_time.strftime('%F %T')}] health port {port} unavailable ({_e}); continuing without it\n")
