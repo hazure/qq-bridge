@@ -82,7 +82,6 @@ import logging
 import json
 import os
 import re
-import socket
 import threading
 import time
 import urllib.error
@@ -3448,28 +3447,35 @@ class FetchError(Exception):
     pass
 
 
-def _host_is_public(host: str) -> bool:
-    """True only when every resolved address is a public IP.
-    Blocks loopback / private / link-local / reserved (SSRF)."""
+def _host_is_public(host: str, *, fake_host=None) -> bool:
     host = (host or "").strip().strip("[]").lower()
-    if not host or host in ("localhost",) or host.endswith(".local"):
+    if not host or host == "localhost" or host.endswith((".local", ".localhost")):
         return False
     try:
-        infos = socket.getaddrinfo(host, None)
-    except OSError:
-        return False
-    if not infos:
-        return False
-    for info in infos:
-        ip = ipaddress.ip_address(info[4][0])
-        if (ip.is_private or ip.is_loopback or ip.is_link_local
-                or ip.is_multicast or ip.is_reserved
-                or ip.is_unspecified):
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        if not public_transport.public(literal):
             return False
+    try:
+        public_transport.resolve(host, None, fake_host=fake_host)
+    except public_transport.DestinationError as exc:
+        raise FetchError(str(exc)) from exc
     return True
 
 
-def validate_public_url(url: str, allowed_hosts=None) -> str:
+def _proxy_domain(host, allowed_hosts):
+    # Exact ASCII DNS names only. Exclude alternative numeric IPv4 spellings,
+    # IPv6, percent escapes and suffix-only matches against the normal policy.
+    if not isinstance(allowed_hosts, (list, tuple)) or not host or not re.fullmatch(
+            r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}', host):
+        return None
+    return host if any(isinstance(x, str) and host == x.strip().lower()
+                       for x in allowed_hosts) else None
+
+
+def validate_public_url(url: str, allowed_hosts=None, *, fake_host=None) -> str:
     parsed = urllib.parse.urlparse(str(url or "").strip())
     if parsed.scheme not in ("http", "https"):
         raise FetchError("only http/https URLs are allowed")
@@ -3479,8 +3485,12 @@ def validate_public_url(url: str, allowed_hosts=None) -> str:
         raise FetchError("URLs with credentials are not allowed")
     if allowed_hosts is not None and not _host_allowed(
             parsed.hostname, allowed_hosts):
-        raise FetchError(f"host not in allowlist: {parsed.hostname}")
-    if not _host_is_public(parsed.hostname):
+        raise FetchError("host not in allowlist")
+    if fake_host and fake_host == _proxy_domain(parsed.hostname, allowed_hosts):
+        valid = _host_is_public(parsed.hostname, fake_host=fake_host)
+    else:
+        valid = _host_is_public(parsed.hostname)
+    if not valid:
         raise FetchError("host does not resolve to a public address")
     return parsed.geturl()
 
@@ -3546,14 +3556,20 @@ WEB_UNTRUSTED_NOTE = (
 def web_fetch(url: str, *, timeout: float = 15,
               max_bytes: int = 512_000, max_chars: int = 4000,
               opener=None, allowed_hosts=None,
-              max_redirects: int = 3) -> str:
+              max_redirects: int = 3, allow_proxy_fake_ip=False, trace=None) -> str:
     """Fetch a public URL and return extracted plain text (truncated).
     Redirects are followed manually so every hop is re-validated;
     exceeding max_redirects refuses the fetch (does not silently stop)."""
-    current = validate_public_url(url, allowed_hosts=allowed_hosts)
-    open_fn = opener or public_transport.opener(_NoRedirect()).open
+    current = url
     redirects = 0
     while True:
+        if trace is not None:
+            trace.update(redirects=redirects, status=None)
+        host = urllib.parse.urlparse(current).hostname
+        fake_host = (_proxy_domain(host, allowed_hosts)
+                     if allow_proxy_fake_ip is True else None)
+        current = validate_public_url(current, allowed_hosts=allowed_hosts, fake_host=fake_host)
+        open_fn = opener or public_transport.opener(_NoRedirect(), fake_host=fake_host).open
         req = urllib.request.Request(current, headers={
             "User-Agent": "Mozilla/5.0 (compatible; qq-bridge/1.0)",
             "Accept": "text/html,text/plain,application/json;q=0.8",
@@ -3561,23 +3577,16 @@ def web_fetch(url: str, *, timeout: float = 15,
         try:
             resp = open_fn(req, timeout=timeout)
         except urllib.error.HTTPError as exc:
-            if exc.code in (301, 302, 303, 307, 308):
-                location = exc.headers.get("Location") or ""
-                redirects += 1
-                if redirects > max(0, int(max_redirects)):
-                    logger.warning("web_fetch refused: redirect limit=%d", max_redirects)
-                    raise FetchError(
-                        f"too many redirects (max {max_redirects}); refused",
-                    ) from exc
-                current = validate_public_url(
-                    urllib.parse.urljoin(current, location),
-                    allowed_hosts=allowed_hosts)
-                continue
-            raise FetchError(f"HTTP {exc.code} 访问 {current} 失败，换个地址或站点重试") from exc
+            resp = exc
         except Exception as exc:
-            raise FetchError(f"抓取 {current} 失败：{exc}（超时/连接问题可换站点重试）") from exc
+            reason = getattr(exc, 'reason', exc)
+            if isinstance(reason, public_transport.DestinationError):
+                raise FetchError(str(reason)) from exc
+            raise FetchError('connection_failed') from exc
         with resp:
-            status = getattr(resp, "status", 200) or 200
+            status = getattr(resp, "code", None) or getattr(resp, "status", 200) or 200
+            if trace is not None:
+                trace['status'] = status
             if status in (301, 302, 303, 307, 308):
                 location = resp.headers.get("Location") or ""
                 redirects += 1
@@ -3585,22 +3594,22 @@ def web_fetch(url: str, *, timeout: float = 15,
                     logger.warning("web_fetch refused: redirect limit=%d", max_redirects)
                     raise FetchError(
                         f"too many redirects (max {max_redirects}); refused")
-                current = validate_public_url(
-                    urllib.parse.urljoin(current, location),
-                    allowed_hosts=allowed_hosts)
+                current = urllib.parse.urljoin(current, location)
                 continue
             if status != 200:
-                raise FetchError(f"HTTP {status} 访问 {current} 失败，换个地址或站点重试")
+                raise FetchError(f"HTTP {status} 访问失败")
+            if trace is not None:
+                return 'OK'  # diagnostics stop at headers; never return remote content
             ctype = (resp.headers.get("Content-Type") or "").lower()
             if ctype and not any(t in ctype for t in (
                     "text/", "json", "xml", "javascript")):
-                raise FetchError(f"unsupported content type: {ctype}")
+                raise FetchError("unsupported content type")
             body = resp.read(max(1024, int(max_bytes)) + 1)
         raw = decode_bytes(body, ctype)
         text = html_to_text(raw) if "<" in raw[:2000] else raw.strip()
         if not text:
             raise FetchError(
-                f"页面 {current} 没有可提取的正文（可能需要JS渲染或登录），"
+                "页面没有可提取的正文（可能需要JS渲染或登录），"
                 "换一个页面或用web_search找其他来源")
         limit = max(500, int(max_chars))
         note = f"{WEB_UNTRUSTED_NOTE}\n"
@@ -3867,7 +3876,34 @@ WEB_TOOLS = [
 ]
 
 
-def run_web_tool(name: str, arguments: dict, cfg: dict) -> str:
+def diagnose_web_fetch(url, cfg, sender, member_role):
+    if member_role != 'owner':
+        return '仅群主可诊断'
+    args = {'url': url}
+    trace = {}
+    ctx = ToolContext(cfg=cfg, scene='group', sender=sender, member_role=member_role,
+                      approval=('web_fetch', args),
+                      extras={'_tool_name': 'web_fetch', 'web_trace': trace})
+    result = tool_registry().run('web_fetch', args, ctx)
+    if not result.ok:
+        return str(result)
+    reason = {
+        'host not in allowlist': '域名白名单拒绝',
+        'dns_resolve_failed': 'DNS 解析失败',
+        'non-public destination': 'SSRF 拒绝非公网地址',
+        'host does not resolve to a public address': 'SSRF 拒绝非公网地址',
+        'fake_ip_denied': 'SSRF 拒绝 Fake-IP（检查开关、精确域名及混合解析）',
+        'too many redirects': '超过重定向上限',
+        'connection_failed': '连接失败',
+    }
+    status = trace.get('status')
+    summary = next((v for k, v in reason.items() if k in result),
+                   '白名单、SSRF 通过' if status else 'URL 无效或连接失败')
+    return (f"web_fetch：{summary}；跳转 {trace.get('redirects', 0)} 次；"
+            f"HTTP {status or '未取得'}")
+
+
+def run_web_tool(name: str, arguments: dict, cfg: dict, *, trace=None) -> str:
     """Execute one tool call; errors come back as text for the model
     instead of raising, so generation can degrade gracefully."""
     timeout = float(cfg.get("web_tool_timeout_seconds", 15))
@@ -3884,6 +3920,7 @@ def run_web_tool(name: str, arguments: dict, cfg: dict) -> str:
                 max_bytes=int(cfg.get("web_fetch_max_bytes", 512_000)),
                 max_chars=int(cfg.get("web_fetch_max_chars", 4000)),
                 allowed_hosts=allowed,
+                trace=trace, allow_proxy_fake_ip=cfg.get('web_allow_proxy_fake_ip', False),
                 max_redirects=int(cfg.get("web_fetch_max_redirects", 3)))
         if name == "web_search":
             return web_search(
@@ -3892,7 +3929,13 @@ def run_web_tool(name: str, arguments: dict, cfg: dict) -> str:
                 max_chars=int(cfg.get("web_search_max_chars", 3000)),
                 allowed_hosts=search_allowed)
         return f"未知工具：{name}"
+    except FetchError as exc:
+        if name == 'web_fetch':
+            logger.warning('web_fetch rejected: %s', exc)
+        return f"工具调用失败：{exc}"
     except Exception as exc:
+        if name == 'web_fetch':
+            return '工具调用失败：URL 无效或连接失败'
         return f"工具调用失败：{exc}"
 
 
@@ -6709,7 +6752,8 @@ def _tool_handlers():
     requires_role, group_only).  Handlers adapt the legacy run_*
     signatures onto ToolContext.extras."""
     def web(args, ctx):
-        return run_web_tool(ctx.get("_tool_name", ""), args, ctx.cfg)
+        return run_web_tool(ctx.get("_tool_name", ""), args, ctx.cfg,
+                            trace=ctx.get('web_trace'))
     def memory(args, ctx):
         if ctx.get("memory_store") is None:
             return "工具调用失败：记忆工具未启用。"

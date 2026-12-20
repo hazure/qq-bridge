@@ -119,7 +119,7 @@ from features import (
     format_identity_card, format_timestamp, observe_identity,
     extract_markers, parse_memory_command, parse_silence_command,
     strip_null_leak, parse_dsml_tool_calls, strip_tool_markup,
-    parse_unsilence_command, run_tool, tool_definitions,
+    parse_unsilence_command, run_tool, tool_definitions, diagnose_web_fetch,
     _write_json_atomic, read_queue_json,
     SilenceStreak, annotate_context, assess_social,
     already_answered, classify_question_target, decide_prob,
@@ -454,6 +454,7 @@ DEFAULT_CONFIG: dict = {
     "silence_max_minutes": 120,
     # Web tools via DeepSeek function calling (web_search/web_fetch).
     "web_tools_enabled": True,
+    "web_allow_proxy_fake_ip": False,
     "web_tool_max_rounds": 3,
     "web_tool_timeout_seconds": 15,
     "web_fetch_max_bytes": 512000,
@@ -732,7 +733,7 @@ _BOOL_KEYS = ("typing", "group_full_messages", "actions_enabled",
               "memory_model_write_enabled",
               "memory_bind_openid", "identity_tracking_enabled",
               "identity_card_enabled",
-              "silence_enabled", "web_tools_enabled",
+              "silence_enabled", "web_tools_enabled", "web_allow_proxy_fake_ip",
               "moderation_enabled", "moderation_use_laya",
               "decision_already_answered_enabled",
               "decision_silence_streak_enabled",
@@ -1573,6 +1574,15 @@ class Bridge(OutboundSender):
             quick_text = self._quick_command_reply(content)
 
         target = INBOX / f"{msg_id}.json"
+        diagnostic = None
+        if (event_type == 'GROUP_AT_MESSAGE_CREATE' and event.chat_scope == 'group'
+                and not attachments and not event.msg_elements):
+            diagnostic = re.fullmatch(r'诊断\s+web_fetch\s+(\S+)', content)
+            if diagnostic:
+                if normalize_member_role(author.get('member_role')) != 'owner':
+                    return
+                content = '诊断 web_fetch'
+                quick_text = ''  # keep the URL out of inbox, recent context and model
         recall_candidate = False
         if (self.cfg.get('reply_backend') == 'deepseek' and event.chat_scope in ('group', 'c2c')
                 and self.cfg.get('recall_own_enabled', True) and '撤' in content):
@@ -1922,6 +1932,10 @@ class Bridge(OutboundSender):
                 attachments or record.get("msg_elements")):
             asyncio.create_task(self._archive_record_images(record))
         if quick_text is not None:
+            if diagnostic:
+                quick_text = await asyncio.to_thread(
+                    diagnose_web_fetch, diagnostic[1], self.cfg, sender,
+                    record['sender_member_role'])
             _write_json_atomic(
                 OUTBOX / f"{msg_id}.json", {"replies": [quick_text]}
             )
