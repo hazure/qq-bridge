@@ -1,0 +1,76 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  offline-tests:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install runtime dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt coverage
+      - name: Install decision dependencies (tolerant, non-blocking)
+        run: |
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu \
+            -r requirements-decision.txt || true
+      - name: Compile all Python files
+        run: python -m py_compile $(git ls-files '*.py')
+      - name: Unit tests with coverage gate
+        run: |
+          coverage erase
+          coverage run --source=plugin_core,plugins -m unittest tests.test_plugins tests.test_integration
+          coverage report --fail-under=85
+      - name: Full offline suite + replay gate
+        run: |
+          set -o pipefail
+          bash test.sh 2>&1 | tee test-output.log
+      - name: Replay baseline report
+        run: bash test.sh replay 2>&1 | tee replay-report.txt
+      - name: Offline-safe smoke with empty secrets
+        env:
+          QQBOT_APP_ID: ""
+          QQBOT_APP_SECRET: ""
+          DEEPSEEK_API_KEY: ""
+        run: |
+          python bootstrap.py --check 2>&1 | tee bootstrap-check.log
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          runtime = json.loads(Path("state/runtime_mode.json").read_text(encoding="utf-8"))
+          assert runtime["runtime_mode"] == "offline_safe", runtime
+          assert runtime["status"] == "degraded", runtime
+          assert runtime["decision_backend"] == "rules_only", runtime
+          print("offline safe smoke ok")
+          PY
+      - name: Upload test artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-artifacts-py${{ matrix.python-version }}
+          path: |
+            test-output.log
+            replay-report.txt
+            bootstrap-check.log
+            .coverage
+          if-no-files-found: ignore

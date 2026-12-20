@@ -21,7 +21,7 @@ mkdir -p logs state releases
 renice -n -5 -p $$ >/dev/null 2>&1 || true
 log(){ echo "[$(date '+%F %T')] $*"; }
 SHARED="state logs inbox outbox events actions proactive done .venv .venv-decision .env config.json"
-START_CMD="${START_CMD:-cd $BRIDGE_DIR/current && setsid $BRIDGE_DIR/.venv/bin/python app.py >> $BRIDGE_DIR/logs/bridge.log 2>&1 & echo \$! > $BRIDGE_DIR/state/bridge.pid}"
+START_CMD="${START_CMD:-cd $BRIDGE_DIR/current && setsid $BRIDGE_DIR/.venv/bin/python bootstrap.py >> $BRIDGE_DIR/logs/bridge.log 2>&1 & echo \$! > $BRIDGE_DIR/state/bridge.pid}"
 
 state_set(){ # phase current pending previous
   python3 - "$@" <<'PY'
@@ -47,7 +47,7 @@ kill_bridge(){
   kill -TERM "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null
   sleep "$KILL_GRACE"
   kill -9 "-$p" 2>/dev/null || kill -9 "$p" 2>/dev/null
-  command -v pkill >/dev/null && pkill -9 -f decision_judge.py; pkill -9 -f "python app.py" 2>/dev/null
+  command -v pkill >/dev/null && pkill -9 -f decision_judge.py; pkill -9 -f "python app.py" 2>/dev/null; command -v pkill >/dev/null && pkill -9 -f "python bootstrap.py" 2>/dev/null
   return 0
 }
 start_bridge(){ eval "$START_CMD"; date +%s > state/bridge_started_at; }
@@ -62,6 +62,16 @@ import json,time
 try:
  d=json.load(open('state/heartbeat.json')); print(int(time.time()-d['ts']), d.get('gateway_ready'))
 except Exception: print(999999, False)" 2>/dev/null)
+    local mode; mode=$(python3 -c "
+import json
+try:
+ d=json.load(open('state/runtime_mode.json')); print(d.get('runtime_mode') or d.get('mode') or 'online')
+except Exception: print('online')" 2>/dev/null)
+    if [ "$mode" = "offline_safe" ] \
+       && tail -n +"$((mark+1))" logs/bridge.log 2>/dev/null | grep -q "offline_safe mode" \
+       && [ "$(echo $hb | cut -d' ' -f1)" -lt 60 ]; then
+      log "healthy after ${waited}s (offline_safe+heartbeat fresh)"; return 0
+    fi
     if tail -n +"$((mark+1))" logs/bridge.log 2>/dev/null | grep -q "gateway READY" \
        && tail -n +"$((mark+1))" logs/bridge.log 2>/dev/null | grep -q "judge warmed up" \
        && [ "$(echo $hb | cut -d' ' -f1)" -lt 60 ]; then
@@ -83,7 +93,7 @@ prepare_release(){ # commit -> releases/<short>
     git -C "$REPO_DIR" archive "$commit" | tar -x -C "$dir.tmp" || return 1
     for s in $SHARED; do ln -sfn "../../$s" "$dir.tmp/$s"; done
     # compile + smoke: import daemon module pieces without starting bridge
-    (cd "$dir.tmp" && "$BRIDGE_DIR/.venv/bin/python" -m py_compile daemon.py app.py qqapi.py admin.py decision_judge.py features.py stickers_gen.py) || { log "compile failed $short"; rm -rf "$dir.tmp"; return 1; }
+    (cd "$dir.tmp" && "$BRIDGE_DIR/.venv/bin/python" -m py_compile daemon.py app.py bootstrap.py decision_backend.py qqapi.py admin.py decision_judge.py features.py stickers_gen.py) || { log "compile failed $short"; rm -rf "$dir.tmp"; return 1; }
     (cd "$dir.tmp" && timeout 30 "$BRIDGE_DIR/.venv/bin/python" -c "
 import ast,sys
 tree=ast.parse(open('daemon.py').read())

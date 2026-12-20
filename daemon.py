@@ -129,7 +129,7 @@ from features import (
     extract_markers, parse_memory_command, parse_silence_command,
     strip_null_leak, parse_dsml_tool_calls, strip_tool_markup,
     parse_unsilence_command, run_tool, tool_definitions,
-    AsyncJsonlWriter,
+    AsyncJsonlWriter, _write_json_atomic, read_queue_json,
     SilenceStreak, annotate_context, assess_social,
     already_answered, classify_question_target, decide_prob,
     effective_threshold, scenario_threshold,
@@ -146,6 +146,7 @@ from features import (
     relationship_note, ApiErrorLog, ApiIssueLog,
     ApiIssueEmailReporter, extract_request_id, api_fault_claim,
 )
+from decision_backend import RulesBackend, record_backend, select_backend
 
 BASE = Path(os.environ.get("QQ_BRIDGE_HOME", Path(__file__).resolve().parent))
 INBOX = BASE / "inbox"
@@ -164,6 +165,7 @@ CONFIG_FILE = Path(
 )
 
 OUTBOX_POLL_SECONDS = 1.0
+QUEUE_CORRUPT_GRACE_SECONDS = 5.0
 ASR_TIMEOUT_SECONDS = 25.0
 
 MEDIA_KIND_TO_TYPE = {
@@ -949,13 +951,6 @@ def _read_json(path: Path, default):
         return default
 
 
-def _write_json_atomic(path: Path, obj) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, path)
-
-
 # ── identity labels & internal markers ────────────────────────────────
 # Registry labels carry an internal annotation for the bot/owner
 # ("诺喵莉(机器人自己)", "星野梓の猫喵(Hazure本人)").  The annotation is
@@ -1291,6 +1286,15 @@ class Bridge:
                 downloader,
                 log_tag="QQBridge",
             )
+        self.decision_backend = select_backend(
+            self.cfg, base=BASE, state_dir=STATE,
+            offline_safe=os.environ.get("QQ_BRIDGE_OFFLINE_SAFE") == "1")
+        record_backend(STATE, self.decision_backend.name, {
+            "runtime_mode": os.environ.get("QQ_BRIDGE_RUNTIME_MODE", "online"),
+            "mode": os.environ.get("QQ_BRIDGE_RUNTIME_MODE", "online"),
+        })
+        logger.info("decision backend selected: %s",
+                    self.decision_backend.name)
 
     def _bot_aliases(self) -> tuple:
         """Effective (strong, weak) bot aliases for summons.
@@ -1952,6 +1956,7 @@ class Bridge:
             # the message @s someone else or the bot is silenced.
             if event.chat_scope == "group":
                 _hit = await self._moderation_check(record)
+                record["moderation_hit"] = bool(_hit)
                 if _hit:
                     if self._moderation_rate_ok(sender):
                         asyncio.create_task(
@@ -2118,6 +2123,8 @@ class Bridge:
                                 "content": str(record.get(
                                     "content_display") or "")[:200],
                                 "stages": [], "action": "skip",
+                                "backend": getattr(
+                                    self.decision_backend, "name", "unknown"),
                                 "decision_path": "backpressure_skip",
                                 "rule": "backpressure",
                                 "reason": "backpressure_queue_full",
@@ -2714,7 +2721,9 @@ class Bridge:
                     "sender": record.get("sender_label"),
                     "content": str(record.get("content_display")
                                    or "")[:200],
-                    "stages": [], "action": "skip", "rule": rule,
+                    "stages": [], "action": "skip",
+                    "backend": getattr(self.decision_backend, "name", "unknown"),
+                    "rule": rule,
                     "reason": reason, "decision_path": path,
                     "latency_ms": round((time.time() - _t0) * 1000),
                     "human_readable": human,
@@ -3173,15 +3182,33 @@ class Bridge:
 
     async def _warmup_judge(self) -> None:
         """Preload the decision model at startup so the first real
-        group message does not pay the ~20s cold load."""
+        group message does not pay the ~20s cold load.  The explicit
+        rules_only backend needs no model and is ready immediately."""
+        backend_name = getattr(self.decision_backend, "name", "unknown")
+        if backend_name == "rules_only" or isinstance(
+                self.decision_backend, RulesBackend):
+            self._judge_ready = True
+            self._judge_ready_at = time.time()
+            _write_json_atomic(STATE / "judge_ready.json", {
+                "ready_at": self._judge_ready_at,
+                "backend": backend_name,
+            })
+            logger.warning(
+                "decision backend rules_only active (torch Laya unavailable); "
+                "using alias/@/keyword rules fallback")
+            asyncio.create_task(self._recover_inbox())
+            return
         for attempt in range(3):
             try:
                 await self._decision_judge("群成员: 你好")
                 self._judge_ready = True
                 self._judge_ready_at = time.time()
-                _write_json_atomic(STATE / "judge_ready.json",
-                                   {"ready_at": self._judge_ready_at})
-                logger.info("local decision judge warmed up")
+                _write_json_atomic(STATE / "judge_ready.json", {
+                    "ready_at": self._judge_ready_at,
+                    "backend": backend_name,
+                })
+                logger.info("local decision judge warmed up (%s)",
+                            backend_name)
                 asyncio.create_task(self._recover_inbox())
                 return
             except Exception:
@@ -3213,6 +3240,7 @@ class Bridge:
                    _ready_at is None or _t0 < _ready_at),
                "msg_id": msg_id, "at": datetime.now(timezone.utc).isoformat(),
                "sender": record.get("sender_label"), "content": content[:200],
+               "backend": getattr(self.decision_backend, "name", "unknown"),
                "stages": [], "action": "skip", "rule": None, "reason": None,
                "decision_path": "rule_skip", "scenario": None,
                "threshold": None}
@@ -3461,9 +3489,10 @@ class Bridge:
 
     async def _decision_judge(self, state: str, kind: str = "reply",
                               threshold: Optional[float] = None) -> dict:
-        # Laya cache + short-circuit: identical state+kind within
-        # the TTL reuses the verdict (shared single model process
-        # below; no second copy is ever loaded).
+        # Backend result cache + short-circuit: identical state+kind
+        # within the TTL reuses the verdict.  The selected backend owns
+        # any model process; unsupported platforms use rules_only and
+        # say so in status/logs instead of silently failing.
         import hashlib as _hl
         _cache = getattr(self, "_judge_cache", None)
         if _cache is None:
@@ -3477,40 +3506,17 @@ class Bridge:
         if self._judge_lock is None:
             self._judge_lock = asyncio.Lock()
         async with self._judge_lock:
-            proc = self._judge_proc
-            if proc is None or proc.returncode is not None:
-                env = dict(os.environ, HF_HUB_OFFLINE="1",
-                           TRANSFORMERS_OFFLINE="1")
-                _venv_py = BASE / ".venv-decision" / "bin" / "python"
-                proc = await asyncio.create_subprocess_exec(
-                    str(_venv_py) if _venv_py.exists() else sys.executable,
-                    str(BASE / "decision_judge.py"),
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL,
-                    env=env,
-                )
-                self._judge_proc = proc
-                ready = await asyncio.wait_for(proc.stdout.readline(), timeout=180)
-                logger.info("local decision judge ready: %s",
-                            ready.decode("utf-8", "replace").strip())
-            req = json.dumps({
-                "state": state,
-                "kind": kind,
-                "threshold": float(threshold) if threshold is not None
-                else float(self.cfg.get("local_decision_threshold", 0.5)),
-            }, ensure_ascii=False) + "\n"
-            proc.stdin.write(req.encode("utf-8"))
-            await proc.stdin.drain()
-            line = await asyncio.wait_for(proc.stdout.readline(), timeout=60)
-            if not line:
-                self._judge_proc = None
-                raise RuntimeError("decision judge exited")
-            _resp = json.loads(line.decode("utf-8"))
+            resp = await self.decision_backend.judge(
+                state, kind=kind, threshold=threshold, cfg=self.cfg)
+            if not isinstance(resp, dict):
+                resp = {"reply": False, "prob": 0.0,
+                        "choice": "skip", "ms": 0}
+            resp = dict(resp)
+            resp.setdefault("backend", self.decision_backend.name)
             if len(_cache) > 512:
                 _cache.clear()
-            _cache[_key] = (time.time(), _resp)
-            return _resp
+            _cache[_key] = (time.time(), resp)
+            return resp
 
     def _polish_reply(self, reply: str, record: dict) -> str:
         """Generation-side polish: no internal labels, no AI-style
@@ -5230,10 +5236,11 @@ class Bridge:
 
     async def _handle_outbox_file(self, path: Path) -> None:
         msg_id = path.stem
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            return  # still being written; retry on the next poll
+        payload = read_queue_json(
+            path, DONE, grace_seconds=QUEUE_CORRUPT_GRACE_SECONDS,
+            now=time.time())
+        if payload is None:
+            return  # still being written or quarantined corrupt
         inbox_file = INBOX / f"{msg_id}.json"
         if not inbox_file.exists():
             logger.warning(
@@ -5242,10 +5249,15 @@ class Bridge:
             )
             self._archive(msg_id, "ORPHAN")
             return
-        try:
-            record = json.loads(inbox_file.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            logger.exception("inbox record %s unreadable", msg_id)
+        record = read_queue_json(
+            inbox_file, DONE, grace_seconds=QUEUE_CORRUPT_GRACE_SECONDS,
+            now=time.time())
+        if record is None:
+            if not inbox_file.exists():
+                logger.warning("inbox record %s corrupt; archiving %s as INVALID",
+                               msg_id, msg_id)
+                self._archive(msg_id, "INVALID",
+                              note="inbox record corrupt")
             return
         scene0 = str(record.get("scene") or "c2c")
         window = float(self.cfg.get(
@@ -5453,10 +5465,11 @@ class Bridge:
             await asyncio.sleep(1.0)
 
     async def _handle_action_file(self, path: Path) -> None:
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            return  # still being written; retry next poll
+        payload = read_queue_json(
+            path, DONE, grace_seconds=QUEUE_CORRUPT_GRACE_SECONDS,
+            now=time.time())
+        if payload is None:
+            return  # still being written or quarantined corrupt
         name = str(payload.get("action") or "")
         args = payload.get("args") or {}
         result: dict = {"action": name, "at": datetime.now(timezone.utc).isoformat()}
@@ -5491,10 +5504,11 @@ class Bridge:
             await asyncio.sleep(OUTBOX_POLL_SECONDS)
 
     async def _handle_proactive_file(self, path: Path) -> None:
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            return  # still being written; retry on the next poll
+        payload = read_queue_json(
+            path, DONE, grace_seconds=QUEUE_CORRUPT_GRACE_SECONDS,
+            now=time.time())
+        if payload is None:
+            return  # still being written or quarantined corrupt
         # Stale reconnect notice: queued while the gateway/process was
         # down and only picked up after a later restart. Archive it
         # instead of announcing a long-past disconnect to the group.
@@ -5767,6 +5781,79 @@ async def main() -> int:
         directory.mkdir(parents=True, exist_ok=True)
     setup_logging()
     config = load_config()
+
+    runtime_doc = _read_json(STATE / "runtime_mode.json", {})
+    offline_safe = (
+        os.environ.get("QQ_BRIDGE_OFFLINE_SAFE") == "1"
+        or (isinstance(runtime_doc, dict)
+            and runtime_doc.get("runtime_mode") == "offline_safe"))
+    if offline_safe:
+        backend = select_backend(config, base=BASE, state_dir=STATE,
+                                 offline_safe=True)
+        record_backend(STATE, backend.name, {
+            "mode": "offline_safe", "runtime_mode": "offline_safe",
+            "status": "degraded"})
+        logger.warning(
+            "offline_safe mode: missing/placeholder credentials; all "
+            "outbound calls disabled (decision_backend=%s)", backend.name)
+        loop = asyncio.get_running_loop()
+        stop_event = asyncio.Event()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, stop_event.set)
+            except NotImplementedError:
+                pass
+        started = time.time()
+        heartbeat_interval = max(1.0, float(
+            config.get("heartbeat_seconds", 20)))
+
+        async def _offline_heartbeat() -> None:
+            while True:
+                try:
+                    _write_json_atomic(STATE / "heartbeat.json", {
+                        "ts": time.time(),
+                        "pid": os.getpid(),
+                        "inbox_pending": 0,
+                        "uptime_s": round(time.time() - started),
+                        "gateway_ready": False,
+                        "gateway_down_s": 0,
+                        "msg_inflight": 0,
+                        "msg_timeouts": 0,
+                        "runtime_mode": "offline_safe",
+                        "status": "degraded",
+                        "decision_backend": backend.name,
+                    })
+                except Exception:
+                    logger.exception("offline heartbeat write failed")
+                try:
+                    await asyncio.wait_for(stop_event.wait(),
+                                           timeout=heartbeat_interval)
+                    return
+                except asyncio.TimeoutError:
+                    continue
+
+        watcher = asyncio.create_task(_offline_heartbeat())
+        logger.info("qq-bridge running in offline_safe mode (no outbound)")
+        try:
+            await stop_event.wait()
+        finally:
+            watcher.cancel()
+            try:
+                await watcher
+            except (asyncio.CancelledError, Exception):
+                pass
+            try:
+                await backend.close()
+            except Exception:
+                pass
+            try:
+                _write_json_atomic(STATE / "clean_exit", {
+                    "at": time.time(), "pid": os.getpid(),
+                    "reason": "offline_safe_signal"})
+            except Exception:
+                logger.exception("clean_exit marker write failed")
+            logger.info("qq-bridge stopped (offline_safe)")
+        return 0
 
     creds = load_credentials()
     if creds is None:
@@ -6052,6 +6139,19 @@ async def main() -> int:
             await ws.async_stop()
         except Exception:
             logger.exception("gateway async_stop failed during shutdown")
+        # Graceful-shutdown marker: app.py consumes it on next start to
+        # distinguish a planned stop (update/SIGTERM) from a crash so
+        # crash.log only flags real unclean exits. os._exit paths skip it.
+        try:
+            await bridge.decision_backend.close()
+        except Exception:
+            logger.exception("decision backend close failed")
+        try:
+            _write_json_atomic(STATE / "clean_exit",
+                               {"at": time.time(), "pid": os.getpid(),
+                                "reason": "signal"})
+        except Exception:
+            logger.exception("clean_exit marker write failed")
         logger.info("qq-bridge stopped")
     return 0
 

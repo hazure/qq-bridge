@@ -20,7 +20,7 @@
 
 ## 配置在哪
 
-- 密钥只在 `.env`（不进仓库）；其余参数全在 `config.json`，每个参数都真实生效，插件开关在 `plugins.<名字>.enabled`
+- 密钥只在 `.env`（不进仓库）；其余参数全在 `config.json`，每个参数都真实生效；工具插件开关在 `plugins.<名字>.enabled` 热生效，判定插件开关在各自 `plugins/<名字>/plugin.json` 的 `config.enabled`（重启生效）
 - 细节见 [docs/config.md](docs/config.md)
 
 ## 常见问题
@@ -35,3 +35,10 @@
 
 - [架构](docs/architecture.md) · [配置](docs/config.md) · [插件](docs/plugins.md)
 - [记忆](docs/memory.md) · [反馈与 API 故障](docs/feedback.md) · [功能细节](docs/features.md)
+
+## 入口与降级
+
+- 唯一入口是 `bootstrap.py`（`start.sh` / `watchdog.sh` / `updater.sh` 都通过它启动）：优先用 `gpg --decrypt` 在内存中解密 `.env.gpg`，没有则读取明文 `.env` 并提示迁移；密钥只从环境变量或 `.env.gpg` 加载，不写入日志
+- 可用 `bash scripts/encrypt_env.sh [公钥ID]` 生成 `.env.gpg`，`python bootstrap.py --check` 可只做启动前自检
+- 缺少 `QQBOT_APP_ID` / `QQBOT_APP_SECRET` / `DEEPSEEK_API_KEY` 时不抛异常，进入 `offline_safe`（不发起任何外部调用，心跳照常、`/api/status` 返回 `status=degraded` 与 `runtime_mode=offline_safe`）
+- 判定后端按 `torch` → `onnx` → `rules_only` 选择；没有 torch/ONNX 时显式落到规则后端（别名/@/关键词），日志、`/api/status` 的 `decision_backend` 和每条决策日志的 `backend` 都会标出 `rules_only`

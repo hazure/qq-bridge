@@ -7,27 +7,49 @@ Laya replay belongs on the host with the weights; export fixtures
 from decisions.jsonl joined with inbox records, scrubbing openids
 to u1/u2 (same person, same code) and dropping URLs/tokens.
 
-Usage: python3 tests/replay.py [fixture.jsonl] [--sweep]
-Reports FP/FN rates by scenario and reply-length stats; --sweep
-scans local_decision_threshold.  Never edits config: parameter
-changes still go through real-test + owner confirmation.
+Aliases and thresholds come from config.json (QQ_BRIDGE_CONFIG
+overrides the path).  The metrics are compared against
+tests/fixtures/replay_baseline.json: false-positive / false-negative
+regressions exit non-zero so the replay is a merge gate.
+
+Usage: python3 tests/replay.py [fixture.jsonl] [--sweep] [--no-gate]
+Never edits config: parameter changes still go through real-test +
+owner confirmation.
 """
 import json
+import os
 import statistics
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+ROOT = Path(__file__).resolve().parent.parent
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+BASELINE = FIXTURES / "replay_baseline.json"
+
+sys.path.insert(0, str(ROOT))
 import features  # noqa: E402
 
-ALIASES = ["诺喵莉", "诺喵", "喵莉", "aya", "机器人", "猫娘"]
+
+def load_config():
+    override = os.environ.get("QQ_BRIDGE_CONFIG")
+    path = Path(override) if override else ROOT / "config.json"
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"replay: cannot read config {path}: {exc}")
+    if not isinstance(cfg, dict):
+        raise SystemExit(f"replay: config {path} is not a JSON object")
+    if not isinstance(cfg.get("bot_aliases"), list):
+        cfg["bot_aliases"] = []
+    cfg.setdefault("local_decision_threshold", 0.3)
+    return cfg
 
 
 def decide(row, cfg):
     if row.get("mentions_others") and not row.get("mentions_bot"):
         return False, "rule_skip"
     social = features.assess_social(
-        row["content"], aliases=ALIASES,
+        row["content"], aliases=cfg.get("bot_aliases") or [],
         mentions_bot=row.get("mentions_bot", False), cfg=cfg)
     threshold = features.effective_threshold(
         cfg.get("local_decision_threshold", 0.3), social, cfg)
@@ -56,6 +78,20 @@ def run(rows, cfg):
     return tp, fp, fn, tn, by_bucket, lengths
 
 
+def metrics(rows, cfg):
+    tp, fp, fn, tn, _buckets, _lengths = run(rows, cfg)
+    n = tp + fp + fn + tn
+    return {
+        "n": n,
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "tn": tn,
+        "fp_rate": round(fp / (fp + tn), 6) if fp + tn else 0.0,
+        "fn_rate": round(fn / (fn + tp), 6) if fn + tp else 0.0,
+    }
+
+
 def report(rows, cfg):
     tp, fp, fn, tn, by_bucket, lengths = run(rows, cfg)
     n = tp + fp + fn + tn
@@ -70,21 +106,57 @@ def report(rows, cfg):
               f"max={max(lengths)}")
 
 
+def check_baseline(rows, cfg):
+    try:
+        baseline = json.loads(BASELINE.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"replay gate FAIL: cannot read baseline {BASELINE}: {exc}",
+              file=sys.stderr)
+        return False
+    current = metrics(rows, cfg)
+    failures = []
+    if current["n"] != baseline.get("n"):
+        failures.append(
+            f"fixture size changed: n={current['n']} vs baseline n={baseline.get('n')}")
+    if current["fp"] > int(baseline.get("fp", 0)):
+        failures.append(
+            f"false positives regressed: {current['fp']} > {baseline.get('fp')}")
+    if current["fp_rate"] > float(baseline.get("fp_rate", 0.0)) + 1e-9:
+        failures.append(
+            f"false-positive rate regressed: {current['fp_rate']:.3f} > "
+            f"{float(baseline.get('fp_rate', 0.0)):.3f}")
+    if current["fn_rate"] > float(baseline.get("fn_rate", 0.0)) + 1e-9:
+        failures.append(
+            f"false-negative rate regressed: {current['fn_rate']:.3f} > "
+            f"{float(baseline.get('fn_rate', 0.0)):.3f}")
+    if failures:
+        print("replay gate FAIL:", file=sys.stderr)
+        for item in failures:
+            print(f"  - {item}", file=sys.stderr)
+        return False
+    print("replay gate PASS (baseline: "
+          f"FP={baseline.get('fp')} FN={baseline.get('fn')} "
+          f"threshold={baseline.get('threshold')})")
+    return True
+
+
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    path = Path(args[0]) if args else Path(__file__).parent / \
-        "fixtures/replay_sample.jsonl"
+    path = Path(args[0]) if args else FIXTURES / "replay_sample.jsonl"
     rows = [json.loads(line) for line in
             path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    cfg = {"local_decision_threshold": 0.3}
+    cfg = load_config()
     report(rows, cfg)
     if "--sweep" in sys.argv:
         print("\nthreshold sweep (误触发/漏回):")
         for t in [0.20, 0.25, 0.30, 0.35, 0.40, 0.50, 0.60]:
-            tp, fp, fn, tn, _b, _l = run(
-                rows, {"local_decision_threshold": t})
+            swept = dict(cfg, local_decision_threshold=t)
+            _tp, fp, fn, _tn, _b, _l = run(rows, swept)
             print(f"  {t:.2f}: FP={fp} FN={fn}")
+    if "--no-gate" not in sys.argv and not check_baseline(rows, cfg):
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

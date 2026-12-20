@@ -155,13 +155,9 @@ class BotRoleStore:
 
     def _save(self) -> None:
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self._load(), ensure_ascii=False),
-                           encoding="utf-8")
-            tmp.replace(self.path)
+            _write_json_atomic(self.path, self._load())
         except Exception:
-            pass
+            logger.exception("bot role state save failed")
 
     def entry(self, group: str) -> dict:
         entry = self._load().get(str(group or ""))
@@ -176,10 +172,11 @@ class BotRoleStore:
         if not group or role == "unknown":
             return role
         now = time.time() if now is None else now
-        self._load()[str(group)] = {
-            "role": role, "source": source, "at": now,
-            "checked_at": now, "error_code": None}
-        self._save()
+        with _state_lock(self.path):
+            self._load()[str(group)] = {
+                "role": role, "source": source, "at": now,
+                "checked_at": now, "error_code": None}
+            self._save()
         return role
 
     def record_failure(self, group: str, error_code=None,
@@ -187,12 +184,13 @@ class BotRoleStore:
         if not group:
             return
         now = time.time() if now is None else now
-        entry = dict(self.entry(group))
-        entry.setdefault("role", "unknown")
-        entry["checked_at"] = now
-        entry["error_code"] = error_code
-        self._load()[str(group)] = entry
-        self._save()
+        with _state_lock(self.path):
+            entry = dict(self.entry(group))
+            entry.setdefault("role", "unknown")
+            entry["checked_at"] = now
+            entry["error_code"] = error_code
+            self._load()[str(group)] = entry
+            self._save()
 
     def should_probe(self, group: str, ttl_seconds: float = 3600,
                      now: Optional[float] = None) -> bool:
@@ -769,10 +767,16 @@ _STATE_LOCKS_GUARD = threading.Lock()
 
 def _state_lock(path: Path) -> threading.Lock:
     """Single-writer lock per state file: concurrent tool/daemon
-    threads serialise instead of clobbering each other's tmp."""
+    threads serialise instead of clobbering each other's tmp.
+    Re-entrant so a read-modify-write section can call the locked
+    atomic writer without deadlocking."""
     key = str(Path(path).resolve())
     with _STATE_LOCKS_GUARD:
-        return _STATE_LOCKS.setdefault(key, threading.Lock())
+        lock = _STATE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _STATE_LOCKS[key] = lock
+        return lock
 
 
 def _write_json_atomic(path: Path, obj) -> None:
@@ -784,6 +788,47 @@ def _write_json_atomic(path: Path, obj) -> None:
             json.dumps(obj, ensure_ascii=False, indent=1),
             encoding="utf-8")
         os.replace(tmp, path)
+
+
+def read_queue_json(path: Path, quarantine_dir: Path,
+                    grace_seconds: float = 5.0,
+                    now: Optional[float] = None) -> Optional[dict]:
+    """Read a queue JSON object, tolerating an in-progress write.
+
+    A malformed file younger than ``grace_seconds`` is retried by the
+    poller; an older one is moved to ``quarantine_dir/*.corrupt`` and
+    logged once so queue loops do not spin on it forever."""
+    path = Path(path)
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError:
+        logger.warning("queue file %s unreadable; retrying", path.name)
+        return None
+    try:
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            raise ValueError("queue payload is not a JSON object")
+    except (json.JSONDecodeError, ValueError) as exc:
+        try:
+            age = (now if now is not None else time.time()) - path.stat().st_mtime
+        except OSError:
+            return None
+        if age < grace_seconds:
+            return None
+        quarantine_dir = Path(quarantine_dir)
+        quarantine_dir.mkdir(parents=True, exist_ok=True)
+        dest = quarantine_dir / f"{path.name}.corrupt"
+        try:
+            os.replace(path, dest)
+        except OSError:
+            logger.exception("queue file %s corrupt; quarantine failed", path.name)
+            return None
+        logger.error("queue file %s corrupt (age %.1fs, %s); moved to %s",
+                     path.name, age, exc, dest)
+        return None
+    return payload
 
 
 class AsyncJsonlWriter:
@@ -3669,36 +3714,39 @@ class FeedbackStore:
         "duplicate" (entry = the existing similar one) or
         "rate_limited" (entry = None)."""
         now = time.time() if now is None else float(now)
-        existing = self.entries()
-        norm = _norm_memory(title)
-        for entry in existing:
-            other = _norm_memory(str(entry.get("title") or ""))
-            if norm and _feedback_title_similar(norm, other):
-                return "duplicate", entry
-        if max_per_hour and max_per_hour > 0:
-            recent = [e for e in existing
-                      if now - float(e.get("at_ts") or 0) < 3600]
-            if len(recent) >= int(max_per_hour):
-                return "rate_limited", None
-        entry = {
-            "id": "fb-" + uuid.uuid4().hex[:8],
-            "at": datetime.fromtimestamp(
-                now, timezone.utc).isoformat(),
-            "at_ts": now,
-            "kind": kind,
-            "title": title,
-            "detail": detail,
-            "reason": reason,
-            "priority": priority,
-            "scene": scene,
-            "group_openid_short": openid_short(group_openid),
-            "speaker_label": speaker_label,
-            "speaker_openid_short": openid_short(speaker_openid),
-            "status": "new",
-        }
-        self.state_dir.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        # Serialise the whole check+append with ack()'s read+rewrite:
+        # otherwise an ack snapshot can replace away a just-appended row.
+        with _state_lock(self.path):
+            existing = self.entries()
+            norm = _norm_memory(title)
+            for entry in existing:
+                other = _norm_memory(str(entry.get("title") or ""))
+                if norm and _feedback_title_similar(norm, other):
+                    return "duplicate", entry
+            if max_per_hour and max_per_hour > 0:
+                recent = [e for e in existing
+                          if now - float(e.get("at_ts") or 0) < 3600]
+                if len(recent) >= int(max_per_hour):
+                    return "rate_limited", None
+            entry = {
+                "id": "fb-" + uuid.uuid4().hex[:8],
+                "at": datetime.fromtimestamp(
+                    now, timezone.utc).isoformat(),
+                "at_ts": now,
+                "kind": kind,
+                "title": title,
+                "detail": detail,
+                "reason": reason,
+                "priority": priority,
+                "scene": scene,
+                "group_openid_short": openid_short(group_openid),
+                "speaker_label": speaker_label,
+                "speaker_openid_short": openid_short(speaker_openid),
+                "status": "new",
+            }
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            with self.path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
         logger.info("feedback recorded %s [%s] %s",
                     entry["id"], kind, title[:80])
         return "recorded", entry
@@ -3742,23 +3790,25 @@ class FeedbackStore:
             raise ValueError(f"bad ack status: {status}")
         now = time.time() if now is None else float(now)
         wanted = [str(i) for i in ids or []]
-        entries = self.entries()
-        updated, found = [], set()
-        for entry in entries:
-            if str(entry.get("id") or "") in wanted:
-                entry["status"] = status
-                entry["acked_at"] = datetime.fromtimestamp(
-                    now, timezone.utc).isoformat()
-                updated.append(str(entry["id"]))
-                found.add(str(entry["id"]))
-        if updated:
-            self.state_dir.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".jsonl.tmp")
-            tmp.write_text(
-                "".join(json.dumps(e, ensure_ascii=False) + "\n"
-                        for e in entries), encoding="utf-8")
-            os.replace(tmp, self.path)
-            logger.info("feedback ack %s -> %s", updated, status)
+        with _state_lock(self.path):
+            entries = self.entries()
+            updated, found = [], set()
+            for entry in entries:
+                if str(entry.get("id") or "") in wanted:
+                    entry["status"] = status
+                    entry["acked_at"] = datetime.fromtimestamp(
+                        now, timezone.utc).isoformat()
+                    updated.append(str(entry["id"]))
+                    found.add(str(entry["id"]))
+            if updated:
+                self.state_dir.mkdir(parents=True, exist_ok=True)
+                tmp = self.path.with_suffix(
+                    self.path.suffix + f".tmp{threading.get_ident()}")
+                tmp.write_text(
+                    "".join(json.dumps(e, ensure_ascii=False) + "\n"
+                            for e in entries), encoding="utf-8")
+                os.replace(tmp, self.path)
+        logger.info("feedback ack %s -> %s", updated, status)
         missing = [i for i in wanted if i not in found]
         return updated, missing
 
@@ -5593,9 +5643,10 @@ class ReminderStore:
             "created_by": str(created_by)[:40],
             "created_at": now, "status": "pending",
         }
-        items = self._load()
-        items.append(entry)
-        self._save(items)
+        with _state_lock(self.path):
+            items = self._load()
+            items.append(entry)
+            self._save(items)
         return entry
 
     def pending(self, chat_id: str = "") -> list:
@@ -5605,47 +5656,50 @@ class ReminderStore:
                      or str(e.get("chat_id")) == str(chat_id))]
 
     def cancel(self, reminder_id: str, chat_id: str = "") -> bool:
-        items = self._load()
-        hit = False
-        for e in items:
-            if e.get("id") == reminder_id and \
-                    e.get("status") == "pending" and \
-                    (not chat_id
-                     or str(e.get("chat_id")) == str(chat_id)):
-                e["status"] = "cancelled"
-                hit = True
-        if hit:
-            self._save(items)
+        with _state_lock(self.path):
+            items = self._load()
+            hit = False
+            for e in items:
+                if e.get("id") == reminder_id and \
+                        e.get("status") == "pending" and \
+                        (not chat_id
+                         or str(e.get("chat_id")) == str(chat_id)):
+                    e["status"] = "cancelled"
+                    hit = True
+            if hit:
+                self._save(items)
         return hit
 
     def claim_due(self, now: float, max_late: float) -> tuple:
         """-> (to_send, expired).  Marks expired immediately;
         to_send stays pending until mark() after the send."""
-        items = self._load()
-        send, expired, changed = [], [], False
-        for e in items:
-            if e.get("status") != "pending":
-                continue
-            due = float(e.get("due") or 0)
-            if due > now:
-                continue
-            if now - due > max_late:
-                e["status"] = "expired"
-                expired.append(e)
-                changed = True
-            else:
-                send.append(e)
-        if changed:
-            self._save(items)
+        with _state_lock(self.path):
+            items = self._load()
+            send, expired, changed = [], [], False
+            for e in items:
+                if e.get("status") != "pending":
+                    continue
+                due = float(e.get("due") or 0)
+                if due > now:
+                    continue
+                if now - due > max_late:
+                    e["status"] = "expired"
+                    expired.append(e)
+                    changed = True
+                else:
+                    send.append(e)
+            if changed:
+                self._save(items)
         return send, expired
 
     def mark(self, reminder_id: str, status: str) -> None:
-        items = self._load()
-        for e in items:
-            if e.get("id") == reminder_id:
-                e["status"] = status
-                e["finished_at"] = time.time()
-        self._save(items)
+        with _state_lock(self.path):
+            items = self._load()
+            for e in items:
+                if e.get("id") == reminder_id:
+                    e["status"] = status
+                    e["finished_at"] = time.time()
+            self._save(items)
 
 
 def run_reminder_tool(name: str, args: dict, cfg: dict,
@@ -5913,11 +5967,32 @@ def make_feedback_api_handler(state_dir: Path, token: str = "",
                 age = None
                 if isinstance(hb, dict) and hb.get("ts"):
                     age = round(time.time() - float(hb["ts"]), 1)
+                runtime = _read_json(state_path / "runtime_mode.json", {})
+                if not isinstance(runtime, dict):
+                    runtime = {}
+                backend_info = _read_json(
+                    state_path / "decision_backend.json", {})
+                if not isinstance(backend_info, dict):
+                    backend_info = {}
+                runtime_mode = str(
+                    runtime.get("runtime_mode")
+                    or runtime.get("mode")
+                    or "online")
+                decision_backend = str(
+                    runtime.get("decision_backend")
+                    or backend_info.get("decision_backend")
+                    or "unknown")
+                degraded = (runtime_mode == "offline_safe"
+                            or runtime.get("status") == "degraded")
                 counts = store.counts()
                 usage_today = (UsageLedger(state_path).today(
                     tz_spec=usage_timezone) if usage_enabled else None)
                 self._send_json(200, {
                     "ok": True,
+                    "status": "degraded" if degraded else "ok",
+                    "runtime_mode": runtime_mode,
+                    "mode": runtime_mode,
+                    "decision_backend": decision_backend,
                     "version": version
                                or detect_bridge_version(state_path),
                     "heartbeat_age_s": age,

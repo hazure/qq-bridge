@@ -1,0 +1,11 @@
+{
+  "fixture": "tests/fixtures/replay_sample.jsonl",
+  "threshold": 0.3,
+  "n": 7,
+  "tp": 3,
+  "fp": 0,
+  "fn": 0,
+  "tn": 4,
+  "fp_rate": 0.0,
+  "fn_rate": 0.0
+}

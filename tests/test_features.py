@@ -60,6 +60,7 @@ from features import (  # noqa: E402
     stream_safe_prefix,
     MediaArchive, archive_image_url,
     archive_policy, sniff_image_type, image_context_note,
+    read_queue_json,
 )
 
 PASS = 0
@@ -1183,6 +1184,18 @@ def test_feedback(tmp):
               and st["heartbeat_fresh"] and st["gateway_ready"]
               and st["feedback_new"] == 1
               and st["feedback_total"] == 2)
+        (state / "runtime_mode.json").write_text(json.dumps({
+            "runtime_mode": "offline_safe", "mode": "offline_safe",
+            "status": "degraded", "decision_backend": "rules_only"}),
+            encoding="utf-8")
+        code, body = call(port, "GET", "/api/status",
+                          token="test-token-123")
+        st_off = json.loads(body)
+        check("api degraded offline status",
+              code == 200 and st_off["status"] == "degraded"
+              and st_off["runtime_mode"] == "offline_safe"
+              and st_off["decision_backend"] == "rules_only")
+        (state / "runtime_mode.json").unlink()
         code, body = call(port, "GET",
                           "/api/feedback?status=new",
                           token="test-token-123")
@@ -3277,6 +3290,81 @@ def test_plugins_and_judges(tmp):
           json.loads((Path(tmp) / "s.json").read_text()) == {"x": 1})
 
 
+def test_queue_and_locks(tmp):
+    from features import _state_lock, _write_json_atomic
+    base = Path(tmp) / "queue_test"
+    inbox = base / "inbox"; inbox.mkdir(parents=True)
+    done = base / "done"
+    good = inbox / "good.json"
+    good.write_text(json.dumps({"msg_id": "good"}), encoding="utf-8")
+    check("queue json valid read",
+          read_queue_json(good, done) == {"msg_id": "good"})
+    fresh = inbox / "fresh.json"
+    fresh.write_text("{broken", encoding="utf-8")
+    check("queue json fresh corrupt deferred",
+          read_queue_json(fresh, done, grace_seconds=5.0, now=time.time()) is None
+          and fresh.exists())
+    stale = inbox / "stale.json"
+    stale.write_text("{broken", encoding="utf-8")
+    now = time.time()
+    os.utime(stale, (now - 60, now - 60))
+    check("queue json stale corrupt quarantined",
+          read_queue_json(stale, done, grace_seconds=5.0, now=now) is None
+          and not stale.exists()
+          and (done / "stale.json.corrupt").read_text(encoding="utf-8") == "{broken")
+    nonobj = inbox / "list.json"
+    nonobj.write_text("[1, 2]", encoding="utf-8")
+    os.utime(nonobj, (now - 60, now - 60))
+    check("queue json non-object quarantined",
+          read_queue_json(nonobj, done, grace_seconds=5.0, now=now) is None
+          and (done / "list.json.corrupt").exists())
+    locked = base / "locked.json"
+    with _state_lock(locked):
+        with _state_lock(locked):
+            _write_json_atomic(locked, {"ok": True})
+    check("state lock reentrant nested write",
+          json.loads(locked.read_text(encoding="utf-8")) == {"ok": True})
+
+
+def test_entry_and_backend(tmp):
+    import subprocess
+    root = Path(__file__).resolve().parent.parent
+    from decision_backend import (RulesBackend, select_backend)
+    rules = RulesBackend()
+    cfg = {"bot_aliases": ["诺喵莉", "AyaSanKo"],
+           "local_decision_threshold": 0.3}
+    prob, path = rules.decide_rules("群成员: 诺喵莉在吗", cfg)
+    check("rules backend alias hit",
+          prob >= 0.8 and path == "rules_alias_or_at")
+    prob2, path2 = rules.decide_rules("群成员: 今天天气不错", cfg)
+    check("rules backend default chat",
+          prob2 < 0.3 and path2 == "rules_default_chat")
+    mod = asyncio.run(rules.judge("bad", kind="moderation", cfg=cfg))
+    check("rules backend moderation safe default",
+          mod.get("reply") is False and mod.get("backend") == "rules_only")
+    aff = asyncio.run(rules.judge("bad", kind="affection", cfg=cfg))
+    check("rules backend affection safe default",
+          aff.get("prob") == 0.0 and aff.get("severity") == 0)
+    check("select backend offline safe rules_only",
+          select_backend(cfg, offline_safe=True).name == "rules_only")
+    env = dict(os.environ, QQBOT_APP_ID="", QQBOT_APP_SECRET="",
+               DEEPSEEK_API_KEY="", QQ_BRIDGE_DECISION_BACKEND="")
+    proc = subprocess.run(
+        [sys.executable, str(root / "bootstrap.py"), "--check"],
+        cwd=str(root), env=env, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True, timeout=60)
+    runtime = json.loads(
+        (root / "state" / "runtime_mode.json").read_text(encoding="utf-8"))
+    check("bootstrap empty secrets offline safe exit 0",
+          proc.returncode == 0
+          and "offline_safe" in proc.stdout
+          and runtime.get("runtime_mode") == "offline_safe"
+          and runtime.get("status") == "degraded"
+          and runtime.get("decision_backend") == "rules_only")
+    check("bootstrap never logs secret values",
+          "QQBOT_APP_SECRET=" not in proc.stdout)
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         test_memory(tmp)
@@ -3297,6 +3385,8 @@ def main():
         test_affection(tmp)
         test_bot_role(tmp)
         test_plugins_and_judges(tmp)
+        test_queue_and_locks(tmp)
+        test_entry_and_backend(tmp)
     test_markers_and_commands()
     test_dsml_leak()
     test_web()
