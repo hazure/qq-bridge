@@ -216,8 +216,10 @@ def main() -> int:
     # Warm up so the first real message is not the slow one.
     try:
         judge(agent, "群成员: 你好")
-    except Exception:
-        pass
+    except Exception as exc:
+        # Reporting ready after a failed warmup hides a broken judge
+        # until the first real message; stderr keeps stdout protocol.
+        print(f"judge warmup failed: {exc}", file=sys.stderr, flush=True)
     print(json.dumps({"ready": True}), flush=True)
     for line in sys.stdin:
         line = line.strip()

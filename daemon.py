@@ -128,7 +128,8 @@ from features import (
     format_identity_card, format_timestamp, observe_identity,
     extract_markers, parse_memory_command, parse_silence_command,
     strip_null_leak, parse_dsml_tool_calls, strip_tool_markup,
-    parse_unsilence_command, run_tool,
+    parse_unsilence_command, run_tool, tool_definitions,
+    AsyncJsonlWriter,
     SilenceStreak, annotate_context, assess_social,
     already_answered, classify_question_target, decide_prob,
     effective_threshold, scenario_threshold,
@@ -526,8 +527,12 @@ DEFAULT_CONFIG: dict = {
     # recall members or speak as admin; member skips moderation,
     # unknown keeps legacy attempt but never claims admin.  Private
     # chat never mentions admin identity at all.
+    "recall_own_enabled": True,
+    "recall_own_trigger": "owner",
     "bot_role_check_enabled": True,
     "bot_role_probe_ttl_seconds": 3600,
+    "decision_cache_ttl_seconds": 120,
+    "plugins": {},
     # Context timestamps ([YYYY-MM-DD HH:MM] per message + current
     # time at the end of the dynamic context, never in the fixed
     # system prompt, so prefix cache survives).  Explicit zone,
@@ -869,7 +874,8 @@ _INT_KEYS = (
     "api_fault_ack_window_minutes",
     "api_issue_email_max_per_hour",
     "api_issue_email_dedupe_minutes",
-    "bot_role_probe_ttl_seconds",
+    "bot_role_probe_ttl_seconds", "decision_cache_ttl_seconds",
+              "plugins",
 )
 _STR_KEYS = ("agent_name", "reply_backend", "deepseek_model",
              "deepseek_system_prompt", "owner_name", "bot_name",
@@ -2651,6 +2657,28 @@ class Bridge:
                 "用set_reminder(time, content)排好，到点你会在"
                 "这个对话里主动发；不要口头答应完就忘。查/取消"
                 "用list_reminders/cancel_reminder。")
+        # Web lookup bias: before the [记住 early return so a
+        # preserved live config gains it too; skipped only when the
+        # configured prompt already carries the strong wording.
+        if self.cfg.get("web_tools_enabled", True) \
+                and "不凭印象编" not in system:
+            parts.append(
+                "你能上网：web_fetch相当于无头浏览器，你自己决定去"
+                "哪查、自己拼地址直达（如萌娘百科zh.moegirl.org.cn/词条、"
+                "维基zh.wikipedia.org/wiki/词条、百度百科baike.baidu.com/item/词条、"
+                "官网、论坛）；不知道确切地址时先web_search找入口再fetch详情。"
+                "事实类问题（人物/作品/事件/数据/时间/价格/版本/新闻/链接内容等）"
+                "只要你知识里没有、记不准或可能过期，就主动先查证再答："
+                "不凭印象编，不拿大概也许凑数，也不要没查就说不知道或回避。"
+                "学术问题认真答、答准，可以答长一点，查证后再讲。"
+                "搜索靠关键词：首选用户说话的语言；搜不到就按语义"
+                "判断来源的母语换语言重试——日本漫画/游戏/动画/声优优先日文原名或"
+                "罗马字，欧美作品用英文原名；角色名搜不到换作品名、原名、罗马字。"
+                "别无理由乱换不相干的语言。一次查不到换关键词、换站点重试，"
+                "不要一次失败就放弃，更不要反问人家是不是打错字；"
+                "换过关键词和站点仍查不到，才如实说没查到。"
+                "纯闲聊和主观感受不用查。查到的用自己的话说，"
+                "别贴大段原文，别提工具。")
         if "[记住" in system:
             return ("\n" + "".join(parts)) if parts else ""
         if self.cfg.get("silence_enabled", True):
@@ -2658,19 +2686,6 @@ class Bridge:
                 "你能自己闭嘴：觉得刷屏了、被嫌烦了、或者想安静一"
                 "会儿，在回复末尾写[禁言:分钟数]（如[禁言:10]），"
                 "之后这段时间你完全不说话；不用每次都用。")
-        if self.cfg.get("web_tools_enabled", True):
-            parts.append(
-                "你能上网：web_fetch相当于无头浏览器，你自己决定去"
-                "哪查、自己拼地址直达（如萌娘百科zh.moegirl.org.cn/词条、"
-                "维基zh.wikipedia.org/wiki/词条、百度百科baike.baidu.com/item/词条、"
-                "官网、论坛）；不知道确切地址时先web_search找入口再fetch详情。"
-                "被问到学术问题、事实、新闻、链接内容，或你不确定时，先查证再答，"
-                "不要回避不要瞎编。搜索靠关键词：首选用户说话的语言；搜不到就按语义"
-                "判断来源的母语换语言重试——日本漫画/游戏/动画/声优优先日文原名或"
-                "罗马字，欧美作品用英文原名；角色名搜不到换作品名、原名、罗马字。"
-                "别无理由乱换不相干的语言。一次查不到换关键词、换站点重试，"
-                "不要一次失败就放弃，更不要反问人家是不是打错字。闲聊扯淡不用查。"
-                "查到的用自己的话简短说，别贴大段原文，别提工具。")
         # Moderation capability wording lives only in
         # capability_prompt above; do not restate it here.
         return ("\n" + "".join(parts)) if parts else ""
@@ -3232,9 +3247,11 @@ class Bridge:
                 f"（{log['reason']}，{log['latency_ms']}ms）"
                 if _st else f"最终{action}（{log['reason']}）")
             try:
-                with open(STATE / "decisions.jsonl", "a",
-                          encoding="utf-8") as fh:
-                    fh.write(json.dumps(log, ensure_ascii=False) + "\n")
+                writer = getattr(self, "_decisions_writer", None)
+                if writer is None:
+                    writer = self._decisions_writer = \
+                        AsyncJsonlWriter(STATE / "decisions.jsonl")
+                writer.write(log)
             except Exception:
                 pass
         if getattr(self, "_judge_ready", True) is False:
@@ -3257,9 +3274,6 @@ class Bridge:
         log["bot_aliases"] = _aliases + _weak_aliases
         log["matched_alias"] = _matched_alias
         _parsed_mentions = bool(record.get("mentions_raw")) or "@" in content
-        if self._mentions_others_blocked(record, _textual_at_bot):
-            log["rule"] = "mentions_others"
-            _finish("skip", "mentions_others_not_bot"); return
         if (record.get("mentions_owner")
                 and not record.get("mentions_bot")
                 and _parsed_mentions and not _textual_at_bot):
@@ -3305,32 +3319,40 @@ class Bridge:
         threshold = effective_threshold(
             float(self.cfg.get("local_decision_threshold", 0.6)),
             _social, self.cfg)
-        # Consecutive-silence anti-纠缠: N judged skips in a row
-        # in this chat -> bar rises; @/alias (directed) breaks it.
-        _streak_pen = self._silence_streak.penalty(
-            _chat_key, self.cfg,
-            directed=_social["social"] == "directed", now=_t0)
-        if _streak_pen:
-            threshold = min(0.95, threshold + _streak_pen)
-        log["silence_streak"] = {
-            "count": self._silence_streak.count(_chat_key),
-            "penalty": _streak_pen}
-        # "Someone already answered" — cheapest anti-马后炮 signal.
-        record["_recv_ts"] = _t0
-        _answered = already_answered(record, _recent_flat, self.cfg)
-        if _answered:
-            log["already_answered"] = _answered
-            if _answered.get("strength") == "strong":
-                log["decision_path"] = "already_answered"
-                _finish("skip", "already_answered"); return
-            threshold = min(0.95, threshold + float(self.cfg.get(
-                "decision_already_answered_penalty",
-    "decision_offset_rhetorical", "decision_social_weak_penalty",
-    "decision_social_none_penalty", "decision_followup_offset",
-    "decision_followup_window_seconds",
-    "decision_silence_streak_after",
-    "decision_silence_streak_penalty",
-    "decision_silence_streak_reset_seconds", 0.25)))
+        # Judge chain (plugins): moderation signal, @-others
+        # block, already-answered, silence streak — priority
+        # ordered PreJudges, first BLOCK wins, deltas accumulate.
+        from plugin_core import Decision as _Decision, JudgeContext
+        from plugins import judge_chain as _judge_chain
+        _verdict = _judge_chain().run("pre", JudgeContext(
+            record=record, cfg=self.cfg, recent=_recent_flat,
+            extras={
+                "mentions_others_blocked":
+                    self._mentions_others_blocked(
+                        record, _textual_at_bot),
+                "silence_streak": self._silence_streak,
+                "chat_key": _chat_key,
+                "directed": _social["social"] == "directed",
+                "recv_ts": _t0,
+                "moderation_hit": record.get("moderation_hit"),
+            }))
+        _streak_pen = float(
+            (_verdict.data.get("silence_streak") or {})
+            .get("penalty") or 0)
+        log["silence_streak"] = _verdict.data.get(
+            "silence_streak", {"count": 0, "penalty": 0})
+        if _verdict.data.get("already_answered"):
+            log["already_answered"] = \
+                _verdict.data["already_answered"]
+        if _verdict.decision is _Decision.BLOCK:
+            if _verdict.data.get("rule"):
+                log["rule"] = _verdict.data["rule"]
+            if _verdict.path:
+                log["decision_path"] = _verdict.path
+            _finish("skip", _verdict.reason); return
+        if _verdict.threshold_delta:
+            threshold = min(0.95,
+                            threshold + _verdict.threshold_delta)
         # Attention decay: after several replies to the same person,
         # raise the bar so the conversation fades naturally.
         _streak = getattr(self, "_reply_streak", {})
@@ -3439,6 +3461,19 @@ class Bridge:
 
     async def _decision_judge(self, state: str, kind: str = "reply",
                               threshold: Optional[float] = None) -> dict:
+        # Laya cache + short-circuit: identical state+kind within
+        # the TTL reuses the verdict (shared single model process
+        # below; no second copy is ever loaded).
+        import hashlib as _hl
+        _cache = getattr(self, "_judge_cache", None)
+        if _cache is None:
+            _cache = self._judge_cache = {}
+        _key = _hl.sha256(
+            f"{kind}\x00{state}".encode()).hexdigest()
+        _hit = _cache.get(_key)
+        if _hit and time.time() - _hit[0] < float(self.cfg.get(
+                "decision_cache_ttl_seconds", 120)):
+            return dict(_hit[1], cached=True)
         if self._judge_lock is None:
             self._judge_lock = asyncio.Lock()
         async with self._judge_lock:
@@ -3471,7 +3506,11 @@ class Bridge:
             if not line:
                 self._judge_proc = None
                 raise RuntimeError("decision judge exited")
-            return json.loads(line.decode("utf-8"))
+            _resp = json.loads(line.decode("utf-8"))
+            if len(_cache) > 512:
+                _cache.clear()
+            _cache[_key] = (time.time(), _resp)
+            return _resp
 
     def _polish_reply(self, reply: str, record: dict) -> str:
         """Generation-side polish: no internal labels, no AI-style
@@ -3999,32 +4038,16 @@ class Bridge:
                         "stream chunk failed (%s); downgrading "
                         "to whole-segment send", exc)
             try:
-                _tools = []
-                if self.cfg.get("web_tools_enabled", True):
-                    _tools += WEB_TOOLS
-                if self.cfg.get("memory_enabled", True) \
-                        and self.cfg.get("memory_tools_enabled", True):
-                    _tools += MEMORY_TOOLS
-                if self.cfg.get("timezone_tool_enabled", True):
-                    _tools += TIMEZONE_TOOLS
-                if self.cfg.get("feedback_tool_enabled", True):
-                    _tools += FEEDBACK_TOOLS
-                if self.cfg.get("sticker_tool_enabled", True):
-                    _tools += STICKER_TOOLS
-                if self.cfg.get("voice_tool_enabled", True):
-                    _tools += VOICE_TOOLS
-                if self.cfg.get("card_tool_enabled", True):
-                    _tools += CARD_TOOLS
-                if self.cfg.get("vision_tool_enabled", True):
-                    _tools += VISION_TOOLS
-                if self.cfg.get("media_tool_enabled", True):
-                    _tools += MEDIA_TOOLS
-                if self.cfg.get("members_tool_enabled", True) \
-                        and record.get("group_openid"):
-                    _tools += MEMBERS_TOOLS
-                if self.cfg.get("reminder_tool_enabled", True):
-                    _tools += REMINDER_TOOLS
-                _tools = _tools or None
+                _scene_tools = ("group" if record.get(
+                    "group_openid") else "private")
+                _bot_role_tools = "unknown"
+                if _scene_tools == "group" and self.cfg.get(
+                        "bot_role_check_enabled", True):
+                    _bot_role_tools = self._bot_role_cached(
+                        str(record.get("group_openid") or ""))
+                _tools = tool_definitions(
+                    self.cfg, bot_role=_bot_role_tools,
+                    scene=_scene_tools) or None
                 _memory_scopes = {}
                 if record.get("group_openid"):
                     _memory_scopes["group"] = \
@@ -4311,7 +4334,9 @@ class Bridge:
                             vision_context=_vision_context,
                             media_context=_media_context,
                             members_context=_members_context,
-                            reminder_context=_reminder_context)
+                            reminder_context=_reminder_context,
+                            bot_role=_bot_role_tools,
+                            scene=_scene_tools)
                         messages.append({
                             "role": "tool",
                             "tool_call_id": _call.get("id") or "",
@@ -5395,7 +5420,7 @@ class Bridge:
         "modify_schedule", "delete_schedule",
         "put_reaction", "delete_reaction", "list_reaction_users",
         "list_threads", "get_thread", "put_thread", "delete_thread",
-        "start_audio", "end_audio", "set_mic_on", "set_mic_off",
+        "audio_control", "put_mic", "delete_mic",
         "get_guild_message_setting",
         # v3.2 additions from the api-v2 catalog reconciliation (2026-11-17):
         "get_guild_api_permission", "demand_guild_api_permission",
@@ -5578,12 +5603,12 @@ class Bridge:
             "is_wakeup": True,
         }
         try:
-            res = await self.api.request(route, body)
+            result = await self.api.request(route, body)
         except Exception as exc:
             self._record_qq_error(
                 "post_c2c_wakeup", exc, part["text"])
             raise
-        if not res:
+        if not result:
             raise RuntimeError("wakeup send returned no result")
 
     def _archive_proactive(self, path: Path, marker: str, note: str = "") -> None:

@@ -1,0 +1,8 @@
+{
+  "name": "feedback",
+  "priority": 40,
+  "bridge_version": ">=1.0",
+  "config": {
+    "enabled": true
+  }
+}

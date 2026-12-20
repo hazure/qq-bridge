@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Plugin core: unified Tool contract, registry, judge chain.
+
+No bridge imports here — plugins depend on this module, never the
+other way round, so a new capability is a new plugins/<name>/
+directory instead of another edit to features.py/daemon.py.
+"""
+from __future__ import annotations
+
+import inspect
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Callable, Optional
+
+ROLE_RANK = {"member": 0, "admin": 1, "owner": 2}
+
+
+class ToolResult(str):
+    """Tool output.  Str subclass so legacy callers that treat the
+    result as reply text keep working; ``ok``/``tool`` let dispatch
+    tell a refusal apart from content without parsing Chinese."""
+
+    ok: bool
+    tool: str
+
+    def __new__(cls, text: str, ok: bool = True, tool: str = ""):
+        obj = super().__new__(cls, text)
+        obj.ok, obj.tool = ok, tool
+        return obj
+
+
+@dataclass
+class ToolContext:
+    """Everything a tool run may need, injected by dispatch.
+
+    The model only supplies ``args``; identity, scene, stores and
+    the bot's group role come from here and cannot be forged.
+    """
+    cfg: dict = field(default_factory=dict)
+    scene: str = "private"          # group | private
+    chat_id: str = ""
+    bot_role: str = "unknown"       # member|admin|owner|unknown
+    trace_id: str = ""              # QQ msg_id, joins DS/QQ ids
+    extras: dict = field(default_factory=dict)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.extras.get(key, default)
+
+
+@dataclass
+class Tool:
+    name: str
+    description: str
+    parameters: dict                # JSON Schema
+    run: Callable                   # (args, ctx) -> str | awaitable
+    requires_role: Optional[str] = None   # None | admin | owner
+    plugin: str = ""
+    config_keys: tuple = ()         # legacy cfg switches, all must pass
+    group_only: bool = False
+
+    def definition(self) -> dict:
+        return {"type": "function", "function": {
+            "name": self.name, "description": self.description,
+            "parameters": self.parameters}}
+
+    def role_allowed(self, bot_role: str) -> bool:
+        if not self.requires_role:
+            return True
+        # Unknown role keeps legacy behaviour (try, API decides);
+        # a confirmed plain member never sees group-admin tools.
+        if bot_role not in ROLE_RANK:
+            return True
+        return ROLE_RANK[bot_role] >= ROLE_RANK[self.requires_role]
+
+
+def plugin_config(cfg: dict, plugin: str) -> dict:
+    plugins = (cfg or {}).get("plugins")
+    if isinstance(plugins, dict):
+        sub = plugins.get(plugin)
+        if isinstance(sub, dict):
+            return sub
+    return {}
+
+
+class ToolRegistry:
+    """dict[str, Tool] + dynamic definitions + pre-call role gate."""
+
+    def __init__(self):
+        self.tools: dict[str, Tool] = {}
+
+    def register(self, tool: Tool) -> Tool:
+        if tool.name in self.tools:
+            raise ValueError(f"duplicate tool: {tool.name}")
+        self.tools[tool.name] = tool
+        return tool
+
+    def register_definition(self, definition: dict, run: Callable,
+                            **kw) -> Tool:
+        fn = definition["function"]
+        return self.register(Tool(
+            name=fn["name"], description=fn.get("description", ""),
+            parameters=fn.get("parameters") or {}, run=run, **kw))
+
+    def get(self, name: str) -> Optional[Tool]:
+        return self.tools.get(name)
+
+    def _enabled(self, tool: Tool, cfg: dict) -> bool:
+        if plugin_config(cfg, tool.plugin).get("enabled") is False:
+            return False
+        return all(cfg.get(k, True) for k in tool.config_keys)
+
+    def available(self, cfg: dict, bot_role: str = "unknown",
+                  scene: str = "private") -> list:
+        return [t for t in self.tools.values()
+                if self._enabled(t, cfg or {})
+                and t.role_allowed(bot_role)
+                and not (t.group_only and scene != "group")]
+
+    def definitions(self, cfg: dict, bot_role: str = "unknown",
+                    scene: str = "private") -> list:
+        return [t.definition()
+                for t in self.available(cfg, bot_role, scene)]
+
+    def _gate(self, name: str, ctx: ToolContext) -> Optional[ToolResult]:
+        # Permission lives in dispatch, not the prompt: the model can
+        # hallucinate a call, so role/enabled are re-checked here.
+        tool = self.tools.get(name)
+        if tool is None:
+            return ToolResult(f"未知工具：{name}", ok=False, tool=name)
+        if not tool.role_allowed(ctx.bot_role):
+            return ToolResult(
+                f"没调：{name} 需要{tool.requires_role}权限，"
+                "我在这个群只是普通成员，做不了。",
+                ok=False, tool=name)
+        if not self._enabled(tool, ctx.cfg or {}):
+            return ToolResult(f"工具调用失败：{name} 未启用。",
+                              ok=False, tool=name)
+        return None
+
+    def run(self, name: str, args: dict, ctx: ToolContext) -> ToolResult:
+        blocked = self._gate(name, ctx)
+        if blocked is not None:
+            return blocked
+        result = self.tools[name].run(args or {}, ctx)
+        if inspect.isawaitable(result):
+            raise TypeError(f"tool {name} is async; use run_async")
+        return ToolResult(str(result), tool=name)
+
+    async def run_async(self, name: str, args: dict,
+                        ctx: ToolContext) -> ToolResult:
+        blocked = self._gate(name, ctx)
+        if blocked is not None:
+            return blocked
+        result = self.tools[name].run(args or {}, ctx)
+        if inspect.isawaitable(result):
+            result = await result
+        return ToolResult(str(result), tool=name)
+
+
+# ── judge chain ───────────────────────────────────────────────────
+
+class Decision(Enum):
+    PASS = "pass"       # no opinion / let it through
+    BLOCK = "block"     # stop: do not reply (reason attached)
+    DEFER = "defer"     # hand to the next stage (e.g. Laya judge)
+
+
+@dataclass
+class JudgeVerdict:
+    decision: Decision = Decision.PASS
+    reason: str = ""
+    path: str = ""              # decision_path for the log
+    threshold_delta: float = 0.0
+    data: dict = field(default_factory=dict)
+
+
+@dataclass
+class JudgeContext:
+    # ``event`` is the parsed QQ message record; the field keeps its
+    # historical name because daemon/judges already pass record=.
+    record: dict = field(default_factory=dict)
+
+    @property
+    def event(self) -> dict:
+        return self.record
+    cfg: dict = field(default_factory=dict)
+    recent: list = field(default_factory=list)
+    extras: dict = field(default_factory=dict)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.extras.get(key, default)
+
+
+class Judge:
+    """One link in the chain. Subclasses set name/priority/stage."""
+    name = "judge"
+    priority = 100
+    stage = "pre"               # pre | post
+
+    def judge(self, ctx: JudgeContext) -> JudgeVerdict:
+        return JudgeVerdict()
+
+
+class JudgeChain:
+    """Priority-ordered PreJudge/PostJudge chain.
+
+    First BLOCK wins; DEFER stops the chain and hands over to the
+    probabilistic judge; threshold deltas accumulate for decide_prob.
+    """
+
+    def __init__(self):
+        self.judges: list = []
+
+    def register(self, judge: Judge) -> Judge:
+        self.judges.append(judge)
+        self.judges.sort(key=lambda j: j.priority)
+        return judge
+
+    def run(self, stage: str, ctx: JudgeContext) -> JudgeVerdict:
+        total = JudgeVerdict()
+        for judge in self.judges:
+            if judge.stage != stage:
+                continue
+            verdict = judge.judge(ctx)
+            total.threshold_delta += verdict.threshold_delta
+            total.data.update(verdict.data)
+            if verdict.decision in (Decision.BLOCK, Decision.DEFER):
+                verdict.threshold_delta = total.threshold_delta
+                verdict.data = {**total.data, **verdict.data}
+                return verdict
+        return total

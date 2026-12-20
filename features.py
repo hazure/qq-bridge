@@ -91,6 +91,7 @@ import urllib.parse as _urlparse
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler
+from plugin_core import Tool, ToolContext, ToolRegistry
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -293,7 +294,13 @@ def capability_prompt(cfg: dict, bot_role: str = "unknown",
             "按openid认人不会串人")
     if cfg.get("web_tools_enabled", True):
         items.append(
-            "你能上网搜索和抓网页查资料（web_search/web_fetch）")
+            "你能上网搜索和抓网页查资料（web_search/web_fetch）："
+            "事实类问题（人物/作品/事件/数据/时间/价格/版本/新闻/"
+            "链接内容等）只要你知识里没有、记不准或可能过期，"
+            "就先查证再答，不凭印象编，也不要没查就说不知道；"
+            "一次查不到换关键词或换站点重试，仍查不到才如实说"
+            "没查到。学术问题认真答、答准，可以答长一点；"
+            "纯闲聊和主观感受不用查")
     if cfg.get("feedback_tool_enabled", True):
         items.append(
             "你能用feature_feedback工具向维护你的Claude反馈"
@@ -756,12 +763,60 @@ def _read_json(path: Path, default):
         return default
 
 
+_STATE_LOCKS: dict = {}
+_STATE_LOCKS_GUARD = threading.Lock()
+
+
+def _state_lock(path: Path) -> threading.Lock:
+    """Single-writer lock per state file: concurrent tool/daemon
+    threads serialise instead of clobbering each other's tmp."""
+    key = str(Path(path).resolve())
+    with _STATE_LOCKS_GUARD:
+        return _STATE_LOCKS.setdefault(key, threading.Lock())
+
+
 def _write_json_atomic(path: Path, obj) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=1),
-                   encoding="utf-8")
-    os.replace(tmp, path)
+    with _state_lock(path):
+        tmp = path.with_suffix(
+            path.suffix + f".tmp{threading.get_ident()}")
+        tmp.write_text(
+            json.dumps(obj, ensure_ascii=False, indent=1),
+            encoding="utf-8")
+        os.replace(tmp, path)
+
+
+class AsyncJsonlWriter:
+    """Batched append-only log writer: decision/feedback logs never
+    block the reply path on disk; flushes every N lines or on
+    flush().  Single background thread = single writer."""
+
+    def __init__(self, path: Path, batch: int = 20):
+        self.path = Path(path)
+        self.batch = max(1, batch)
+        self._buf: list = []
+        self._lock = threading.Lock()
+
+    def write(self, obj: dict) -> None:
+        with self._lock:
+            self._buf.append(json.dumps(obj, ensure_ascii=False))
+            if len(self._buf) >= self.batch:
+                self._flush_locked()
+
+    def _flush_locked(self) -> None:
+        if not self._buf:
+            return
+        lines, self._buf = self._buf, []
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.path, "a", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+        except Exception:
+            logger.exception("jsonl flush failed %s", self.path)
+
+    def flush(self) -> None:
+        with self._lock:
+            self._flush_locked()
 
 
 # ── memory ────────────────────────────────────────────────────────────
@@ -3193,11 +3248,14 @@ WEB_TOOLS = [
         "function": {
             "name": "web_search",
             "description": "搜索互联网找入口，返回标题/链接/摘要。"
-                           "不知道确切网址时先用它找到页面，再用"
-                           "web_fetch打开详情。关键词首选用户说话的语言；"
-                           "搜不到按来源母语换语言重试：日本漫画/游戏/"
-                           "动画/声优用日文原名或罗马字，欧美作品用英文"
-                           "原名；角色名搜不到换作品名。别乱换不相干语言。",
+                           "事实类问题只要知识里没有、记不准或可能"
+                           "过期，先用它查证再答，不凭印象编、不要没查"
+                           "就说不知道。不知道确切网址时先用它找到页面，"
+                           "再用web_fetch打开详情。关键词首选用户说话的"
+                           "语言；搜不到换关键词重试，并按来源母语换语言："
+                           "日本漫画/游戏/动画/声优用日文原名或罗马字，"
+                           "欧美作品用英文原名；角色名搜不到换作品名。"
+                           "别乱换不相干语言。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -3213,12 +3271,15 @@ WEB_TOOLS = [
         "function": {
             "name": "web_fetch",
             "description": "相当于无头浏览器：打开你自己决定的任意"
-                           "公开网页并返回正文。查资料时自己拼地址直达，"
+                           "公开网页并返回正文。事实类问题知识里没有、"
+                           "记不准或可能过期时，用它打开来源页查证再答，"
+                           "不凭印象编。查资料时自己拼地址直达，"
                            "如萌娘百科 https://zh.moegirl.org.cn/词条、"
                            "维基 https://zh.wikipedia.org/wiki/词条、"
                            "百度百科 https://baike.baidu.com/item/词条，"
-                           "或官网/论坛/搜索引擎结果页。失败就换地址、"
-                           "换站点重试，不要一次失败就放弃。",
+                           "或官网/论坛/搜索引擎结果页。失败或没查到就"
+                           "换地址、换站点、换关键词重试，不要一次失败"
+                           "就放弃或改口瞎编。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -5952,64 +6013,138 @@ def make_feedback_api_handler(state_dir: Path, token: str = "",
     return FeedbackAPIHandler
 
 
-def _run_tool_inner(name: str, arguments: dict, cfg: dict,
-             memory_store: Optional[MemoryStore] = None,
-             memory_scopes: Optional[dict] = None,
-             timezone_store: Optional[TimezoneStore] = None,
-             chat_id: str = "",
-             feedback_store: Optional[FeedbackStore] = None,
-             feedback_context: Optional[dict] = None,
-             sticker_library: Optional[StickerLibrary] = None,
-             sticker_context: Optional[dict] = None,
-             voice_context: Optional[dict] = None,
-             card_context: Optional[dict] = None,
-             vision_context: Optional[dict] = None,
-             media_context: Optional[dict] = None,
-             members_context: Optional[dict] = None,
-             reminder_context: Optional[dict] = None) -> str:
-    """Unified tool dispatch: web + memory + timezone + feedback
-    + stickers.  Every result is capped (tool_result_max_chars)
-    before it re-enters the prompt: one fat tool output would
-    otherwise ride along in every later round of this reply."""
-    if name == "set_timezone":
-        if timezone_store is None:
-            return "工具调用失败：时区工具未启用。"
-        return run_timezone_tool(name, arguments, cfg,
-                                 timezone_store, chat_id)
-    if name == "feature_feedback":
-        if feedback_store is None:
-            return "工具调用失败：反馈工具未启用。"
-        return run_feedback_tool(name, arguments, cfg,
-                                 feedback_store, feedback_context)
-    if name == "send_sticker":
-        return run_sticker_tool(name, arguments, cfg,
-                                sticker_library, sticker_context)
-    if name == "send_voice":
-        return run_voice_tool(name, arguments, cfg, voice_context)
-    if name == "send_card":
-        return run_card_tool(name, arguments, cfg, card_context)
-    if name == "see_image":
-        return run_vision_tool(name, arguments, cfg, vision_context)
-    if name == "send_media":
-        return run_media_tool(name, arguments, cfg, media_context)
-    if name in ("set_reminder", "list_reminders",
-                "cancel_reminder"):
-        return run_reminder_tool(name, arguments, cfg,
-                                 reminder_context)
-    if name == "list_members":
-        return run_members_tool(name, arguments, cfg,
-                                members_context)
-    if name in ("memory_save", "memory_recall",
-                "memory_update", "memory_forget"):
-        if memory_store is None:
-            return "工具调用失败：记忆工具未启用。"
-        return run_memory_tool(name, arguments, cfg, memory_store,
-                               memory_scopes or {})
-    return run_web_tool(name, arguments, cfg)
+# ── unified tool registry ───────────────────────────────────────
+# Every model tool registers once with name/description/parameters/
+# requires_role/run; definitions are generated dynamically and the
+# role gate runs before dispatch.  plugins/ (step 2) registers the
+# same tools through register(registry); this builder is the
+# built-in fallback so features.py alone stays fully functional.
 
-def run_tool(name: str, arguments: dict, cfg: dict, *args,
-             **kwargs) -> str:
-    result = _run_tool_inner(name, arguments, cfg, *args, **kwargs)
+def _tool_handlers():
+    """name -> (definitions, handler(args, ctx), plugin, cfg_keys,
+    requires_role, group_only).  Handlers adapt the legacy run_*
+    signatures onto ToolContext.extras."""
+    def web(args, ctx):
+        return run_web_tool(ctx.get("_tool_name", ""), args, ctx.cfg)
+    def memory(args, ctx):
+        if ctx.get("memory_store") is None:
+            return "工具调用失败：记忆工具未启用。"
+        return run_memory_tool(ctx.get("_tool_name", ""), args,
+                               ctx.cfg, ctx.get("memory_store"),
+                               ctx.get("memory_scopes") or {})
+    def timezone_(args, ctx):
+        if ctx.get("timezone_store") is None:
+            return "工具调用失败：时区工具未启用。"
+        return run_timezone_tool("set_timezone", args, ctx.cfg,
+                                 ctx.get("timezone_store"),
+                                 ctx.chat_id)
+    def feedback(args, ctx):
+        if ctx.get("feedback_store") is None:
+            return "工具调用失败：反馈工具未启用。"
+        return run_feedback_tool("feature_feedback", args, ctx.cfg,
+                                 ctx.get("feedback_store"),
+                                 ctx.get("feedback_context"))
+    return [
+        (WEB_TOOLS, web, "web", ("web_tools_enabled",), None, False),
+        (MEMORY_TOOLS, memory, "memory",
+         ("memory_enabled", "memory_tools_enabled"), None, False),
+        (TIMEZONE_TOOLS, timezone_, "timezone",
+         ("timezone_tool_enabled",), None, False),
+        (FEEDBACK_TOOLS, feedback, "feedback",
+         ("feedback_tool_enabled",), None, False),
+        (STICKER_TOOLS,
+         lambda a, c: run_sticker_tool("send_sticker", a, c.cfg,
+                                       c.get("sticker_library"),
+                                       c.get("sticker_context")),
+         "sticker", ("sticker_tool_enabled",), None, False),
+        (VOICE_TOOLS,
+         lambda a, c: run_voice_tool("send_voice", a, c.cfg,
+                                     c.get("voice_context")),
+         "voice", ("voice_tool_enabled",), None, False),
+        (CARD_TOOLS,
+         lambda a, c: run_card_tool("send_card", a, c.cfg,
+                                    c.get("card_context")),
+         "card", ("card_tool_enabled",), None, False),
+        (VISION_TOOLS,
+         lambda a, c: run_vision_tool("see_image", a, c.cfg,
+                                      c.get("vision_context")),
+         "vision", ("vision_tool_enabled",), None, False),
+        (MEDIA_TOOLS,
+         lambda a, c: run_media_tool("send_media", a, c.cfg,
+                                     c.get("media_context")),
+         "media", ("media_tool_enabled",), None, False),
+        (MEMBERS_TOOLS,
+         lambda a, c: run_members_tool("list_members", a, c.cfg,
+                                       c.get("members_context")),
+         "members", ("members_tool_enabled",), "admin", True),
+        (REMINDER_TOOLS,
+         lambda a, c: run_reminder_tool(c.get("_tool_name", ""), a,
+                                        c.cfg,
+                                        c.get("reminder_context")),
+         "reminder", ("reminder_tool_enabled",), None, False),
+    ]
+
+
+def build_tool_registry() -> ToolRegistry:
+    registry = ToolRegistry()
+    for defs, handler, plugin, keys, role, group_only in \
+            _tool_handlers():
+        for definition in defs:
+            registry.register_definition(
+                definition, handler, plugin=plugin,
+                config_keys=keys, requires_role=role,
+                group_only=group_only)
+    return registry
+
+
+_TOOL_REGISTRY = None
+
+
+def tool_registry() -> ToolRegistry:
+    global _TOOL_REGISTRY
+    if _TOOL_REGISTRY is None:
+        try:
+            from plugins import load_plugins
+            _TOOL_REGISTRY = load_plugins()
+        except Exception:
+            logger.exception("plugin load failed; built-ins only")
+            _TOOL_REGISTRY = build_tool_registry()
+    return _TOOL_REGISTRY
+
+
+def tool_definitions(cfg: dict, bot_role: str = "unknown",
+                     scene: str = "private") -> list:
+    return tool_registry().definitions(cfg or {}, bot_role, scene)
+
+
+def run_tool(name: str, arguments: dict, cfg: dict,
+             memory_store=None, memory_scopes=None,
+             timezone_store=None, chat_id: str = "",
+             feedback_store=None, feedback_context=None,
+             sticker_library=None, sticker_context=None,
+             voice_context=None, card_context=None,
+             vision_context=None, media_context=None,
+             members_context=None, reminder_context=None,
+             bot_role: str = "unknown",
+             scene: str = "private") -> str:
+    ctx = ToolContext(
+        cfg=cfg or {}, scene=scene, chat_id=chat_id,
+        bot_role=bot_role,
+        extras={"_tool_name": name,
+                "memory_store": memory_store,
+                "memory_scopes": memory_scopes,
+                "timezone_store": timezone_store,
+                "feedback_store": feedback_store,
+                "feedback_context": feedback_context,
+                "sticker_library": sticker_library,
+                "sticker_context": sticker_context,
+                "voice_context": voice_context,
+                "card_context": card_context,
+                "vision_context": vision_context,
+                "media_context": media_context,
+                "members_context": members_context,
+                "reminder_context": reminder_context})
+    result = tool_registry().run(name, arguments or {}, ctx)
     return trim_tool_result(
         result, int((cfg or {}).get("tool_result_max_chars", 4500)))
 

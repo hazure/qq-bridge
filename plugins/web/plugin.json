@@ -1,0 +1,8 @@
+{
+  "name": "web",
+  "priority": 10,
+  "bridge_version": ">=1.0",
+  "config": {
+    "enabled": true
+  }
+}

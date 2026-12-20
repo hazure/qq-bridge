@@ -12,6 +12,7 @@ cheeks, per-mood eyes/mouth/extras and a text label.  If no CJK
 font is available on the host the label is skipped rather than
 rendered as tofu boxes; the face still carries the mood.
 """
+import sys
 from pathlib import Path
 
 # id -> (background, label, eyes, mouth, extra)
@@ -194,13 +195,150 @@ def ensure_seed_stickers(directory: Path) -> dict:
     """
     directory = Path(directory)
     out = {}
+    pil_missing = False
     for sid in SEED_STICKERS:
         path = directory / f"{sid}.png"
         if not path.is_file():
             try:
                 draw_sticker(sid, path)
-            except Exception:
-                continue
+            except ImportError:
+                # Host system python often lacks Pillow (only the
+                # bridge venv has it); degrade to stdlib PNG so
+                # seeds exist regardless of which python runs us.
+                pil_missing = True
+                try:
+                    draw_sticker_fallback(sid, path)
+                except Exception as exc:
+                    print(f"sticker seed {sid} fallback failed: {exc}",
+                          file=sys.stderr)
+            except Exception as exc:
+                print(f"sticker seed {sid} draw failed: {exc}",
+                      file=sys.stderr)
         if path.is_file():
             out[sid] = path
+    if pil_missing:
+        print("Pillow not available; seed stickers drawn with "
+              "stdlib fallback (install requirements for full "
+              "quality)", file=sys.stderr)
+    if len(out) < len(SEED_STICKERS):
+        print(f"sticker seeds incomplete: {len(out)}/"
+              f"{len(SEED_STICKERS)} in {directory}",
+              file=sys.stderr)
     return out
+
+
+def _hex_rgb(value):
+    value = value.lstrip("#")
+    return tuple(int(value[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def draw_sticker_fallback(sticker_id: str, out_path: Path) -> Path:
+    """Pure-stdlib PNG when Pillow is absent (system python on the
+    host has no PIL; only the bridge venv does).  Simple geometry
+    at pixel level: background, ears, face, cheeks, eyes, mouth.
+    Mood still reads; label text is skipped without a font engine.
+    """
+    import struct
+    import zlib
+
+    bg, _label, eyes, mouth, _extra = SEED_STICKERS[sticker_id]
+    size = 360
+    bg_rgb, ink, pink, cheek = (_hex_rgb(bg), _hex_rgb(INK),
+                                _hex_rgb(PINK), _hex_rgb(CHEEK))
+    white = (255, 255, 255)
+    red = (201, 79, 94)
+
+    def inside_ellipse(x, y, cx, cy, rx, ry):
+        return ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2 <= 1
+
+    def near_arc(x, y, cx, cy, r, upper):
+        d = ((x - cx) ** 2 + (y - cy) ** 2) ** 0.5
+        return abs(d - r) <= 4 and ((y <= cy) if upper else (y >= cy))
+
+    rows = []
+    for y in range(size):
+        row = bytearray()
+        for x in range(size):
+            px = bg_rgb
+            # ears: two triangles above the face
+            if 70 <= x <= 152 and 34 <= y <= 108 and x - 70 >= (108 - y) * 0.6:
+                px = white
+            if 208 <= x <= 290 and 34 <= y <= 108 and 290 - x >= (108 - y) * 0.6:
+                px = white
+            if inside_ellipse(x, y, 180, 167, 122, 105):
+                px = white
+            if inside_ellipse(x, y, 108, 188, 26, 16) or \
+                    inside_ellipse(x, y, 252, 188, 26, 16):
+                px = cheek
+            # eyes
+            if eyes in ("happy", "laugh", "sleepy"):
+                upper = eyes != "sleepy"
+                if near_arc(x, y, 130, 143, 25, upper) or \
+                        near_arc(x, y, 230, 143, 25, upper):
+                    px = ink
+            elif eyes == "line":
+                if (108 <= x <= 152 or 208 <= x <= 252) and 142 <= y <= 148:
+                    px = ink
+            elif eyes == "wide":
+                if inside_ellipse(x, y, 130, 140, 20, 22) or \
+                        inside_ellipse(x, y, 230, 140, 20, 22):
+                    px = white
+                if inside_ellipse(x, y, 130, 140, 7, 8) or \
+                        inside_ellipse(x, y, 230, 140, 7, 8):
+                    px = ink
+            elif eyes == "angry":
+                if inside_ellipse(x, y, 130, 158, 8, 8) or \
+                        inside_ellipse(x, y, 230, 158, 8, 8):
+                    px = ink
+                if (105 <= x <= 155 and abs(y - (122 + (x - 105) * 0.48)) <= 4) or \
+                        (205 <= x <= 255 and abs(y - (146 - (x - 205) * 0.48)) <= 4):
+                    px = ink
+            elif eyes == "confused":
+                if inside_ellipse(x, y, 130, 140, 8, 8):
+                    px = ink
+                if near_arc(x, y, 230, 143, 25, True):
+                    px = ink
+            else:  # dot
+                if inside_ellipse(x, y, 130, 140, 10, 10) or \
+                        inside_ellipse(x, y, 230, 140, 10, 10):
+                    px = ink
+            # nose
+            if 170 <= x <= 190 and 172 <= y <= 184 and \
+                    abs(x - 180) <= (184 - y):
+                px = (242, 139, 160)
+            # mouth
+            if mouth in ("open", "eat"):
+                if inside_ellipse(x, y, 180, 198, 32, 30) and y >= 198:
+                    px = red
+            elif mouth == "flat":
+                if 158 <= x <= 202 and 195 <= y <= 201:
+                    px = ink
+            elif mouth == "o":
+                if inside_ellipse(x, y, 180, 200, 16, 18):
+                    px = red
+            elif mouth == "sad":
+                if near_arc(x, y, 180, 215, 28, True):
+                    px = ink
+            elif mouth == "grin":
+                if near_arc(x, y, 180, 194, 34, False):
+                    px = ink
+            else:  # small
+                if near_arc(x, y, 180, 193, 18, False):
+                    px = ink
+            row.extend(px)
+        rows.append(b"\x00" + bytes(row))
+    raw = zlib.compress(b"".join(rows), 6)
+
+    def chunk(tag, data):
+        body = tag + data
+        return (struct.pack(">I", len(data)) + body
+                + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF))
+
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", raw)
+           + chunk(b"IEND", b""))
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(png)
+    return out_path

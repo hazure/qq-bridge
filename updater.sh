@@ -147,7 +147,10 @@ if ! cmp -s "releases/$CUR/requirements.txt" "releases/$NEW/requirements.txt" 2>
   .venv/bin/pip install -q -r "releases/$NEW/requirements.txt" || log "pip failed (continuing, health check decides)"
 fi
 state_set pending "$NEW" "$NEW" "$CUR"
-swap_current "$NEW"
+mkdir -p state-backups
+  tar -czf "state-backups/state-$(date +%s).tgz" state 2>/dev/null || true
+  ls -t state-backups/state-*.tgz 2>/dev/null | tail -n +4 | xargs -r rm -f
+  swap_current "$NEW"
 log "swapped current -> $NEW, restarting bridge"
 if restart_and_check; then
   state_set idle "$NEW" "" "$CUR"

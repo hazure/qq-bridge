@@ -201,5 +201,7 @@
   "api_issue_email_max_per_hour": 3,
   "api_issue_email_dedupe_minutes": 60,
   "bot_role_check_enabled": true,
-  "bot_role_probe_ttl_seconds": 3600
+  "bot_role_probe_ttl_seconds": 3600,
+  "decision_cache_ttl_seconds": 120,
+  "plugins": {}
 }

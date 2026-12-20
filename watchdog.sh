@@ -53,9 +53,12 @@ restart_bridge(){
   local reason="$1" n; n=$(restarts_last_hour)
   if [ "$n" -ge "$MAXR" ]; then
     log "RESTART LIMIT: $n restarts in last hour (reason: $reason); holding off until window clears / daily check"
+    echo "$(date -Is) restart limit $n/h: $reason" > state/WATCHDOG_ALERT
     return 1
   fi
-  log "restarting bridge: $reason (restart #$((n+1)) this hour)"
+  backoff=$(( (1 << n) * 5 )); [ "$backoff" -gt 120 ] && backoff=120
+  log "restarting bridge: $reason (restart #$((n+1)) this hour, backoff ${backoff}s)"
+  sleep "$backoff"
   date +%s >> state/watchdog_restarts.log
   local p; p=$(bridge_pid)
   if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then

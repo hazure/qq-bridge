@@ -10,8 +10,8 @@ for _f in (".env","credentials.env"):
 import os, threading
 try:
     os.nice(0)  # Altare: no CPU-second quota, judge needs CPU
-except Exception:
-    pass
+except OSError:
+    pass  # priority is an optimisation, never a startup blocker
 for _v in ("OMP_NUM_THREADS","OPENBLAS_NUM_THREADS","MKL_NUM_THREADS"):
     os.environ.setdefault(_v,"2")
 
@@ -36,8 +36,9 @@ try:
                         f"suspect OOM/kill/platform restart\n")
     if os.path.exists("state/clean_exit"):
         os.remove("state/clean_exit")
-except Exception:
-    pass
+except (OSError, ValueError):
+    pass  # crash evidence is best-effort; a bad heartbeat file
+    # must not stop the bridge from starting
 # Health root (GET /) + feedback connector API for Muse on the same
 # port: GET /api/status, GET /api/feedback, POST /api/feedback/ack.
 # Bearer token from env FEEDBACK_API_TOKEN (.env); unset token or
@@ -56,14 +57,17 @@ try:
         _usage_enabled = bool(_cfg.get("usage_ledger_enabled", True))
         _usage_tz = str(_cfg.get("timezone_default")
                         or "Asia/Shanghai")
-    except Exception:
-        pass
+    except (OSError, ValueError):
+        pass  # config unreadable -> API defaults; daemon reports
+        # the real config error on its own load path
     H = _make_api(_Path("state"),
                   token=os.environ.get("FEEDBACK_API_TOKEN", ""),
                   enabled=_api_enabled,
                   usage_enabled=_usage_enabled,
                   usage_timezone=_usage_tz)
 except Exception:
+    # Health root must survive a broken features import, otherwise
+    # the watchdog cannot tell "API down" from "bridge dead".
     from http.server import BaseHTTPRequestHandler
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -79,7 +83,7 @@ except OSError as _e:
 # authoritative pid file (watchdog/updater kill by this)
 try:
     open("state/bridge.pid","w").write(str(os.getpid()))
-except Exception:
-    pass
+except OSError:
+    pass  # watchdog falls back to process scan; see watchdog.sh
 import daemon, asyncio, sys
 sys.exit(asyncio.run(daemon.main()))

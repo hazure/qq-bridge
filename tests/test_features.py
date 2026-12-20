@@ -689,7 +689,7 @@ def test_daemon_wiring():
     check("timezone_tool_enabled default on",
           cfg.get("timezone_tool_enabled") is True
           and '"timezone_tool_enabled": True' in daemon_src
-          and daemon_src.count("timezone_tool_enabled") >= 3)
+          and daemon_src.count("timezone_tool_enabled") >= 2)
     check("daemon offers TIMEZONE_TOOLS",
           "TIMEZONE_TOOLS" in daemon_src
           and "TimezoneStore" in daemon_src
@@ -1276,6 +1276,23 @@ def test_stickers(tmp):
     lib = StickerLibrary(root / "stickers", state)
     entries = lib.entries()
     check("sticker seeds loaded", len(entries) >= 10)
+    # No-Pillow host (system python) must still get seeds via the
+    # stdlib fallback, not silently zero stickers.
+    import builtins as _bi
+    from stickers_gen import ensure_seed_stickers as _ensure
+    _real_import = _bi.__import__
+    def _no_pil(name, *a, **k):
+        if name.startswith("PIL"):
+            raise ImportError("No module named PIL")
+        return _real_import(name, *a, **k)
+    _bi.__import__ = _no_pil
+    try:
+        _fb = _ensure(Path(tmp) / "sticker-fallback")
+    finally:
+        _bi.__import__ = _real_import
+    check("sticker seeds without Pillow", len(_fb) >= 10
+          and all(p.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+                  for p in _fb.values()))
     check("sticker seed files exist",
           all(Path(e["path"]).is_file() for e in entries))
     check("sticker moods listed", "开心" in lib.moods()
@@ -1403,6 +1420,9 @@ def test_capability():
                    "不是见词就撤的硬规则", "任何人@你说撤回",
                    "不能踢人", "不能禁言别人", "给自己禁言",
                    "长期记忆", "web_search/web_fetch",
+                   "事实类问题", "知识里没有", "先查证再答",
+                   "不凭印象编", "换关键词或换站点重试",
+                   "学术问题认真答",
                    "feature_feedback", "send_sticker", "只发不看",
                    "set_timezone", "全部作废", "不要编造"):
         check(f"capability contains {needle}", needle in text)
@@ -1432,13 +1452,24 @@ def test_capability():
     check("capability no stale daemon claim",
           "系统自动判" not in daemon_src
           and "能撤回违规成员的消息" not in daemon_src)
+    # Lookup bias must reach a preserved live config: the web
+    # teaching sits before the [记住 early return, not after it.
+    check("web lookup bias before early return",
+          daemon_src.index("不凭印象编")
+          < daemon_src.index('if "[记住" in system:')
+          and "换关键词、换站点重试" in daemon_src
+          and "学术问题认真答" in daemon_src)
+    features_src = (root / "features.py").read_text(encoding="utf-8")
+    check("web tool descriptions teach lookup first",
+          features_src.count("不凭印象编") >= 3
+          and "不要没查" in features_src)
     cfg_file = json.loads((root / "config.json").read_text(
         encoding="utf-8"))
     persona = cfg_file.get("deepseek_system_prompt", "")
     check("capability persona points to list",
           "现行能力清单" in persona
           and "系统自动判定执行" not in persona)
-    readme = (root / "README.md").read_text(encoding="utf-8")
+    readme = (root / "docs" / "features.md").read_text(encoding="utf-8")
     check("capability readme current",
           "capability_prompt" in readme
           and "命中直接撤回" not in readme)
@@ -3176,6 +3207,75 @@ def test_bot_role(tmp):
               "deepseek_system_prompt", ""))
 
 
+def test_tool_registry():
+    from features import build_tool_registry, tool_definitions
+    from plugin_core import Tool, ToolContext, ToolRegistry
+    reg = build_tool_registry()
+    names = set(reg.tools)
+    check("registry all tools", len(names) == 17
+          and {"web_search", "memory_save", "feature_feedback",
+               "send_sticker", "see_image", "list_members",
+               "set_reminder"} <= names)
+    member = [d["function"]["name"] for d in
+              tool_definitions({}, "member", "group")]
+    admin = [d["function"]["name"] for d in
+             tool_definitions({}, "admin", "group")]
+    check("member excludes admin tools",
+          "list_members" not in member
+          and "list_members" in admin)
+    private = [d["function"]["name"] for d in
+               tool_definitions({}, "admin", "private")]
+    check("private excludes group-only",
+          "list_members" not in private)
+    check("role gate before run",
+          "普通成员" in reg.run(
+              "list_members", {},
+              ToolContext(cfg={}, bot_role="member",
+                          scene="group")))
+    check("plugin config disables",
+          "web_search" not in [d["function"]["name"] for d in
+              tool_definitions(
+                  {"plugins": {"web": {"enabled": False}}},
+                  "admin", "group")])
+    custom = ToolRegistry()
+    custom.register(Tool(
+        name="ping_tool", description="d",
+        parameters={"type": "object", "properties": {}},
+        run=lambda a, c: "pong"))
+    check("custom tool registers",
+          custom.run("ping_tool", {}, ToolContext()) == "pong")
+
+def test_plugins_and_judges(tmp):
+    from plugins import discover, judge_chain, load_plugins, \
+        load_report
+    from plugin_core import Decision, JudgeContext
+    metas = discover()
+    check("plugins discovered", len(metas) == 13
+          and metas[0]["priority"] <= metas[-1]["priority"])
+    reg = load_plugins(force=True)
+    check("plugins load ok", len(reg.tools) == 17
+          and all(s == "ok" for _n, s in load_report()))
+    chain = judge_chain()
+    check("judge chain order",
+          [j.name for j in chain.judges] ==
+          ["moderation", "mentions_others", "already_answered",
+           "silence_streak"])
+    verdict = chain.run("pre", JudgeContext(
+        record={}, cfg={}, recent=[],
+        extras={"mentions_others_blocked": True}))
+    check("judge block mentions others",
+          verdict.decision is Decision.BLOCK
+          and verdict.reason == "mentions_others_not_bot")
+    from features import AsyncJsonlWriter, _write_json_atomic
+    writer = AsyncJsonlWriter(Path(tmp) / "log.jsonl", batch=2)
+    writer.write({"a": 1}); writer.write({"b": 2})
+    check("async jsonl batched",
+          len((Path(tmp) / "log.jsonl").read_text()
+              .strip().splitlines()) == 2)
+    _write_json_atomic(Path(tmp) / "s.json", {"x": 1})
+    check("state atomic write",
+          json.loads((Path(tmp) / "s.json").read_text()) == {"x": 1})
+
 
 def main():
     with tempfile.TemporaryDirectory() as tmp:
@@ -3196,6 +3296,7 @@ def main():
         test_media_archive(tmp)
         test_affection(tmp)
         test_bot_role(tmp)
+        test_plugins_and_judges(tmp)
     test_markers_and_commands()
     test_dsml_leak()
     test_web()
@@ -3205,6 +3306,7 @@ def main():
     test_decision()
     test_capability()
     test_markdown_and_cache()
+    test_tool_registry()
     print(f"\nALL {PASS} CHECKS PASSED")
 
 

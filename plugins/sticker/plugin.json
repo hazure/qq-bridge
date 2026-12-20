@@ -1,0 +1,8 @@
+{
+  "name": "sticker",
+  "priority": 50,
+  "bridge_version": ">=1.0",
+  "config": {
+    "enabled": true
+  }
+}
