@@ -99,6 +99,142 @@ from typing import Any, Optional
 logger = logging.getLogger("qq-bridge")
 
 
+# ── group member roles (member_role) ────────────────────────────────
+# Official group events carry author.member_role and the member-info
+# endpoint returns it too: member / admin / owner.  Only admin or
+# owner may recall other members' messages.  The bot must never
+# claim admin (or warn in an admin voice) unless the role is known
+# to be admin/owner: member = ordinary member, unknown = uncertain.
+
+MEMBER_ROLES = ("member", "admin", "owner")
+
+
+def normalize_member_role(value) -> str:
+    role = str(value or "").strip().lower()
+    if role in ("administrator",):
+        role = "admin"
+    return role if role in MEMBER_ROLES else "unknown"
+
+
+def extract_member_role(data) -> str:
+    """member_role from a member-info / bot_state API response,
+    tolerating {data:{...}} nesting and role/member_role keys."""
+    node = data
+    for _ in range(3):
+        if not isinstance(node, dict):
+            return "unknown"
+        for key in ("member_role", "role"):
+            role = normalize_member_role(node.get(key))
+            if role != "unknown":
+                return role
+        node = node.get("data")
+    return "unknown"
+
+
+class BotRoleStore:
+    """Per-group bot role cache, state/bot_roles.json.
+
+    {group_openid: {role, source, at, checked_at, error_code}}.
+    A failed probe (e.g. 11253 whitelist) records checked_at so
+    probing backs off instead of spamming the API/log; the role
+    stays unknown, never guessed."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self._data = None
+
+    def _load(self) -> dict:
+        if self._data is None:
+            try:
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+                self._data = data if isinstance(data, dict) else {}
+            except Exception:
+                self._data = {}
+        return self._data
+
+    def _save(self) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._load(), ensure_ascii=False),
+                           encoding="utf-8")
+            tmp.replace(self.path)
+        except Exception:
+            pass
+
+    def entry(self, group: str) -> dict:
+        entry = self._load().get(str(group or ""))
+        return entry if isinstance(entry, dict) else {}
+
+    def get(self, group: str) -> str:
+        return normalize_member_role(self.entry(group).get("role"))
+
+    def set(self, group: str, role: str, source: str = "",
+            now: Optional[float] = None) -> str:
+        role = normalize_member_role(role)
+        if not group or role == "unknown":
+            return role
+        now = time.time() if now is None else now
+        self._load()[str(group)] = {
+            "role": role, "source": source, "at": now,
+            "checked_at": now, "error_code": None}
+        self._save()
+        return role
+
+    def record_failure(self, group: str, error_code=None,
+                       now: Optional[float] = None) -> None:
+        if not group:
+            return
+        now = time.time() if now is None else now
+        entry = dict(self.entry(group))
+        entry.setdefault("role", "unknown")
+        entry["checked_at"] = now
+        entry["error_code"] = error_code
+        self._load()[str(group)] = entry
+        self._save()
+
+    def should_probe(self, group: str, ttl_seconds: float = 3600,
+                     now: Optional[float] = None) -> bool:
+        if not group:
+            return False
+        now = time.time() if now is None else now
+        entry = self.entry(group)
+        checked = float(entry.get("checked_at") or 0)
+        if self.get(group) != "unknown" and now - checked < ttl_seconds:
+            return False
+        return now - checked >= ttl_seconds
+
+
+def moderation_reminder_prompt(label: str, recalled: bool,
+                               bot_role: str) -> str:
+    """Reminder generation prompt, role-aware: only a known
+    admin/owner speaks as admin; member/unknown never warn in an
+    admin voice and never claim the role."""
+    role = normalize_member_role(bot_role)
+    if role in ("admin", "owner"):
+        return (
+            f"群成员{label}刚发了一条不当言论，你作为管理员已经"
+            f"{'撤回了' if recalled else '想撤回但没撤成功'}。"
+            "用一句话提醒他注意言论，语气像真人群友管理员，"
+            "不说教、不提规则条文、不提AI，带上他的昵称。")
+    return (
+        f"群成员{label}刚发了一条不当言论，系统"
+        f"{'已经撤回了' if recalled else '没撤成功'}。你不是"
+        "管理员（或还不确定），绝不要自称管理员、不要以管理员"
+        "身份警告他。用一句话像普通群友一样随口提醒他注意"
+        "言论，语气平常、不说教、不提规则条文、不提AI，带上"
+        "他的昵称。")
+
+
+def moderation_reminder_fallback(label: str, recalled: bool,
+                                 bot_role: str) -> str:
+    role = normalize_member_role(bot_role)
+    if role in ("admin", "owner"):
+        return f"{label}注意一下言论哈，刚那条我撤了" \
+            if recalled else f"{label}注意一下言论哈"
+    return f"{label}这话有点过了哈" if recalled else f"{label}注意一下哈"
+
+
 # ── capability list: single source of truth ──────────────────────────
 # Feedback fb-d9ffdb3d: the bot's self-description of her admin powers
 # drifted from the actual rules because capabilities were hand-written
@@ -110,7 +246,8 @@ logger = logging.getLogger("qq-bridge")
 # implemented abilities belong here; gate each on its config switch
 # so a disabled feature is never claimed.
 
-def capability_prompt(cfg: dict) -> str:
+def capability_prompt(cfg: dict, bot_role: str = "unknown",
+                      scene: str = "group") -> str:
     """Generate the authoritative capability section from config.
 
     Wording states current rules and explicitly voids older
@@ -118,12 +255,30 @@ def capability_prompt(cfg: dict) -> str:
     is preserved across updates and may carry stale text)."""
     cfg = cfg or {}
     items = []
-    if cfg.get("moderation_enabled", True):
-        items.append(
-            "你是这个群的管理员，能管理全群成员的发言：成员消息"
-            "经敏感词表与本地模型联合判定为不当言论时，你能撤回"
-            "该成员的消息并提醒他注意言论（不是见词就撤的硬"
-            "规则，普通脏话玩笑不触发；主人和白名单不撤）")
+    # Admin identity exists only inside its group and only when
+    # confirmed admin/owner; private chat never mentions it.
+    if scene == "group" and cfg.get("moderation_enabled", True):
+        role = normalize_member_role(bot_role)
+        if role in ("admin", "owner"):
+            items.append(
+                "你在这个群是管理员，能管理全群成员的发言：成员"
+                "消息经敏感词表与本地模型联合判定为不当言论时，"
+                "你能撤回该成员的消息并提醒他注意言论（不是见词"
+                "就撤的硬规则，普通脏话玩笑不触发；主人和白名单"
+                "不撤）")
+        elif role == "member":
+            items.append(
+                "你在这个群只是普通成员，不是管理员：不能撤回"
+                "别人的消息，也不要以管理员身份警告任何人、不要"
+                "自称管理员；看到不当言论最多像普通群友一样随口"
+                "提醒一句，或者不说话")
+        else:
+            items.append(
+                "你在这个群是不是管理员还不确定（以群主在群设置"
+                "里给你的角色为准）：不要断言自己是管理员、不要"
+                "以管理员身份警告任何人；被问起就说不确定、以群"
+                "设置为准。系统仍会按既有规则尝试撤回明显不当的"
+                "成员消息并普通提醒")
     if cfg.get("recall_own_enabled", True):
         items.append(
             "你能撤回自己发的消息，群里任何人@你说撤回都能触发")
@@ -174,7 +329,7 @@ def capability_prompt(cfg: dict) -> str:
             "发视频/文件：能用send_media把链接或本地文件发到"
             "群里（视频或文件），只在对方要、或确实值得分享时"
             "用，别乱发大文件刷屏")
-    if cfg.get("members_tool_enabled", True):
+    if scene == "group" and cfg.get("members_tool_enabled", True):
         items.append(
             "查群成员：能用list_members看这个群都有谁"
             "（昵称和角色），被问到群里有谁、谁是管理员时用")
@@ -1400,6 +1555,7 @@ def observe_identity(registry: dict, *, openid: str,
                      union_openid: str = "", scene: str = "",
                      count_message: bool = True,
                      max_history: int = 8,
+                     member_role: str = "",
                      now: Optional[float] = None) -> tuple:
     """Record one sighting of a person; returns (profile,
     previous_nickname_or_None).  previous_nickname is set only
@@ -1464,6 +1620,11 @@ def observe_identity(registry: dict, *, openid: str,
         profile["union_openid"] = str(union_openid)
     if group_openid and group_openid not in profile["groups"]:
         profile["groups"].append(str(group_openid))
+    role = normalize_member_role(member_role)
+    if role != "unknown" and group_openid:
+        roles = profile.setdefault("member_roles", {})
+        roles[str(group_openid)] = {"role": role, "at": now}
+        profile["member_role"] = role
     profile["last_seen"] = now
     if count_message:
         profile["messages"] = int(profile.get("messages") or 0) + 1
@@ -2649,7 +2810,7 @@ def relationship_note(snapshot: Optional[dict], cfg: dict, *,
             "他刚骂了你/阴阳你，必须回嘴，不许装没听见、不许"
             "道歉服软。记仇人格（只这一轮）：短、快、有梗，"
             "阴阳怪气逻辑反杀，怼他的话和逻辑不怼人；禁止脏话、"
-            "禁止人身攻击、禁止升级骂战；不许用撤回/管理员身份"
+            "禁止人身攻击、禁止升级骂战；不许用撤回权限"
             "报复；不单独@他。格式：第一句短句先怼回去，"
             "需要补刀就另起一行【补充】再补一句短的，最多两段"
             "收尾，不连发刷屏；系统会自动引用他原消息。"

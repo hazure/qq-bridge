@@ -134,6 +134,8 @@ from features import (
     effective_threshold, scenario_threshold,
     alias_summon, bot_alias_context_line, merge_bot_aliases,
     capability_prompt, looks_like_markdown, markdown_to_plain,
+    BotRoleStore, normalize_member_role, extract_member_role,
+    moderation_reminder_prompt, moderation_reminder_fallback,
     parse_message_scene_ext, resolve_quoted_message,
     quote_annotation, extract_quote_marker,
     anchored_window, cache_usage_summary, UsageLedger,
@@ -520,6 +522,12 @@ DEFAULT_CONFIG: dict = {
     "moderation_cooldown_minutes": 10,
     "moderation_max_per_hour": 3,
     "moderation_whitelist_openids": [],
+    # Bot group role (member_role): only confirmed admin/owner may
+    # recall members or speak as admin; member skips moderation,
+    # unknown keeps legacy attempt but never claims admin.  Private
+    # chat never mentions admin identity at all.
+    "bot_role_check_enabled": True,
+    "bot_role_probe_ttl_seconds": 3600,
     # Context timestamps ([YYYY-MM-DD HH:MM] per message + current
     # time at the end of the dynamic context, never in the fixed
     # system prompt, so prefix cache survives).  Explicit zone,
@@ -782,6 +790,7 @@ _BOOL_KEYS = ("typing", "group_full_messages", "actions_enabled",
               "affection_use_laya",
               "affection_self_image_enabled",
               "api_error_log_enabled", "api_fault_ack_enabled",
+              "bot_role_check_enabled",
               "api_issue_email_enabled")
 _INT_KEYS = (
     "reply_window_seconds", "group_reply_window_seconds",
@@ -860,6 +869,7 @@ _INT_KEYS = (
     "api_fault_ack_window_minutes",
     "api_issue_email_max_per_hour",
     "api_issue_email_dedupe_minutes",
+    "bot_role_probe_ttl_seconds",
 )
 _STR_KEYS = ("agent_name", "reply_backend", "deepseek_model",
              "deepseek_system_prompt", "owner_name", "bot_name",
@@ -1590,7 +1600,8 @@ class Bridge:
             "sender_username": str(author.get("username") or ""),
             "sender_union_openid": str(author.get("union_openid") or ""),
             "sender_bot": bool(author.get("bot")),
-            "sender_member_role": str(author.get("member_role") or ""),
+            "sender_member_role": normalize_member_role(
+                author.get("member_role")),
             "mentions_raw": raw.get("mentions") or [],
         }
         if quick_text is not None:
@@ -1713,12 +1724,23 @@ class Bridge:
                 # by simply keeping the tail-number label).
                 asyncio.create_task(
                     self._learn_member_name(_group, sender))
+        if _group and record.get("sender_member_role") not in (
+                "", "unknown") and any(
+                i in _bot_ids for i in _sender_ids if i):
+            self._bot_role_store().set(
+                _group, record["sender_member_role"], source="event")
         _register(_sender_ids, _sender_label, event.chat_scope)
         for m in record["mentions_raw"]:
             if not isinstance(m, dict):
                 continue
             m_ids = [str(m.get(k) or "") for k in
                      ("member_openid", "user_openid", "union_openid", "id")]
+            _m_role = normalize_member_role(m.get("member_role"))
+            if _m_role != "unknown" and _group and (
+                    m.get("bot")
+                    or any(i in _bot_ids for i in m_ids if i)):
+                self._bot_role_store().set(_group, _m_role,
+                                           source="event")
             if m.get("bot") or any(i in _bot_ids for i in m_ids if i):
                 _register(m_ids, _bot_label, "group")
                 _bot_ids.update(i for i in m_ids if i)
@@ -1739,6 +1761,7 @@ class Bridge:
                     group_openid=_group,
                     union_openid=record["sender_union_openid"],
                     scene=event.chat_scope,
+                    member_role=record.get("sender_member_role", ""),
                     max_history=int(self.cfg.get(
                         "identity_nickname_history_max", 8)))
                 for m in record["mentions_raw"]:
@@ -2317,6 +2340,15 @@ class Bridge:
             return None
         if record.get("scene") != "group":
             return None
+        group = str(record.get("group_openid") or "")
+        if self.cfg.get("bot_role_check_enabled", True):
+            role = self._bot_role_cached(group)
+            if role == "member":
+                logger.info(
+                    "moderation skipped in %s: bot is plain member, "
+                    "no admin recall/warning", group[:8])
+                return None
+            self._maybe_probe_bot_role(group)
         sender = str(record.get("user_openid") or "")
         whitelist = {str(x) for x in self.cfg.get(
             "moderation_whitelist_openids", [])}
@@ -2357,6 +2389,13 @@ class Bridge:
         original message is being deleted, quoting it would fail."""
         sender = str(record.get("user_openid") or "")
         group = str(record.get("group_openid") or "")
+        bot_role = self._bot_role_cached(group) if self.cfg.get(
+            "bot_role_check_enabled", True) else "unknown"
+        if bot_role == "member":
+            logger.info(
+                "moderation skipped in %s: bot is plain member, "
+                "no admin recall/warning", group[:8])
+            return
         msg_id = str(record.get("msg_id") or "")
         label = _clean_label(record.get("sender_label")) or "群成员"
         self._moderation_hits.setdefault(sender, []).append(time.time())
@@ -2389,12 +2428,9 @@ class Bridge:
         reminder = ""
         try:
             system = str(self.cfg.get("deepseek_system_prompt") or "") \
-                + self._feature_prompt_suffix()
-            prompt = (
-                f"群成员{label}刚发了一条不当言论，你作为管理员已经"
-                f"{'撤回了' if recalled else '想撤回但没撤成功'}。"
-                "用一句话提醒他注意言论，语气像真人群友管理员，"
-                "不说教、不提规则条文、不提AI，带上他的昵称。")
+                + self._feature_prompt_suffix(record)
+            prompt = moderation_reminder_prompt(
+                label, recalled, bot_role)
             message = await self._deepseek_chat([
                 {"role": "system", "content": system},
                 {"role": "user", "content": prompt},
@@ -2406,8 +2442,8 @@ class Bridge:
             logger.debug("moderation reminder generation failed",
                          exc_info=True)
         if not reminder:
-            reminder = f"{label}注意一下言论哈，刚那条我撤了" \
-                if recalled else f"{label}注意一下言论哈"
+            reminder = moderation_reminder_fallback(
+                label, recalled, bot_role)
         try:
             await self._send_text_part(
                 "group", group, reminder,
@@ -2416,7 +2452,7 @@ class Bridge:
             logger.warning("moderation reminder send failed",
                            exc_info=True)
 
-    def _feature_prompt_suffix(self) -> str:
+    def _feature_prompt_suffix(self, record: Optional[dict] = None) -> str:
         """Tool/marker instructions appended to the system prompt.
         Appended in code (not only config) so an existing live
         config.json gains the new abilities on update; skipped when
@@ -2427,7 +2463,15 @@ class Bridge:
         # features.capability_prompt), never gated on prompt
         # wording, so a preserved live config with outdated
         # permission text is overridden every round (fb-d9ffdb3d).
-        parts.append(capability_prompt(self.cfg))
+        _scene = str((record or {}).get("scene") or "group")
+        _group = str((record or {}).get("group_openid") or "")
+        _role = "unknown"
+        if _scene == "group" and _group and self.cfg.get(
+                "bot_role_check_enabled", True):
+            _role = self._bot_role_cached(_group)
+            self._maybe_probe_bot_role(_group)
+        parts.append(capability_prompt(
+            self.cfg, bot_role=_role, scene=_scene))
         # Autonomous memory: appended unless the configured prompt
         # already teaches it (marker word 主动记), so a live config
         # with the older passive wording still gains it on update.
@@ -2593,7 +2637,8 @@ class Bridge:
                 "source=链接或本地路径)把视频或文件发到对话里，"
                 "只在对方要或确实值得分享时用，别乱发大文件；"
                 "失败系统会自动改发链接，你不用重复。")
-        if self.cfg.get("members_tool_enabled", True) \
+        if _scene == "group" and self.cfg.get(
+                "members_tool_enabled", True) \
                 and "list_members" not in system:
             parts.append(
                 "查群成员：被问群里有谁、谁是管理员、某人在不"
@@ -2933,6 +2978,88 @@ class Bridge:
             f"时区{tz_spec}；上面每条消息前的时间戳也是这个时区，"
             "24小时制）")
         return "\n\n".join(parts), roster
+
+    def _bot_role_store(self) -> BotRoleStore:
+        store = getattr(self, "_bot_roles", None)
+        if store is None:
+            store = self._bot_roles = BotRoleStore(
+                STATE / "bot_roles.json")
+        return store
+
+    def _bot_role_cached(self, group: str) -> str:
+        if not group or not self.cfg.get(
+                "bot_role_check_enabled", True):
+            return "unknown"
+        return self._bot_role_store().get(group)
+
+    def _maybe_probe_bot_role(self, group: str) -> None:
+        if not group or not self.cfg.get(
+                "bot_role_check_enabled", True):
+            return
+        ttl = float(self.cfg.get("bot_role_probe_ttl_seconds", 3600))
+        if not self._bot_role_store().should_probe(group, ttl):
+            return
+        probing = getattr(self, "_bot_role_probing", None)
+        if probing is None:
+            probing = self._bot_role_probing = set()
+        if group in probing:
+            return
+        probing.add(group)
+        asyncio.create_task(self._probe_bot_role(group))
+
+    async def get_bot_role(self, group: str,
+                           probe: bool = True) -> str:
+        """Bot's member_role in a group: event/cache first, then
+        GET /v2/groups/{gid}/members/{bot_member_openid}.
+        11253 (whitelist-only) degrades to unknown, recorded so
+        probing backs off instead of spamming."""
+        if not group or not self.cfg.get(
+                "bot_role_check_enabled", True):
+            return "unknown"
+        store = self._bot_role_store()
+        cached = store.get(group)
+        ttl = float(self.cfg.get("bot_role_probe_ttl_seconds", 3600))
+        if not probe or not store.should_probe(group, ttl):
+            return cached
+        bot_ids = [str(x) for x in self.cfg.get(
+            "bot_member_openids", []) if x] or sorted(self.bot_openids)
+        if not bot_ids:
+            store.record_failure(group, "no_bot_openid")
+            return cached
+        try:
+            # Direct client request: bypass qqapi error reporting,
+            # a 11253 here is expected, not an api_issue.
+            client = getattr(self.qq, "c", None)
+            if client is not None:
+                data = await client.request(
+                    "GET",
+                    f"/v2/groups/{group}/members/{bot_ids[0]}", None)
+            else:
+                data = await self.qq.get_group_member(group, bot_ids[0])
+            role = extract_member_role(data)
+            if role != "unknown":
+                store.set(group, role, source="api")
+                logger.info("bot role in %s: %s (api)",
+                            group[:8], role)
+                return role
+            store.record_failure(group, "no_member_role")
+        except Exception as exc:
+            text = str(exc)
+            code = 11253 if "11253" in text else text[:80]
+            store.record_failure(group, code)
+            logger.debug("bot role probe failed for %s: %s",
+                         group[:8], exc)
+        return cached
+
+    async def _probe_bot_role(self, group: str) -> None:
+        try:
+            await self.get_bot_role(group, probe=True)
+        except Exception:
+            logger.debug("bot role probe failed", exc_info=True)
+        finally:
+            probing = getattr(self, "_bot_role_probing", None)
+            if probing is not None:
+                probing.discard(group)
 
     def _identity_registry(self) -> dict:
         if getattr(self, "_identities", None) is None:
@@ -3811,7 +3938,7 @@ class Bridge:
                     keep=int(self.cfg.get("context_window_keep", 8)),
                     block=int(self.cfg.get("context_anchor_block", 8)))
             system = str(self.cfg.get("deepseek_system_prompt") or "") \
-                + self._feature_prompt_suffix()
+                + self._feature_prompt_suffix(record)
             user_text, roster = self._build_generation_context(record)
             messages = [
                 {"role": "system", "content": system},

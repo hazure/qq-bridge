@@ -36,6 +36,8 @@ from features import (  # noqa: E402
     effective_threshold, scenario_threshold,
     alias_summon, bot_alias_context_line, extract_bot_nicknames,
     merge_bot_aliases, split_aliases, capability_prompt,
+    BotRoleStore, normalize_member_role, extract_member_role,
+    moderation_reminder_prompt, moderation_reminder_fallback,
     looks_like_markdown, markdown_to_plain, anchored_window,
     cache_usage_summary, UsageLedger, trim_tool_result,
     AffectionStore, classify_affection_event, affection_query,
@@ -1395,7 +1397,7 @@ def test_stickers(tmp):
 
 def test_capability():
     # fb-d9ffdb3d: one generated capability list, current rules only.
-    text = capability_prompt({})
+    text = capability_prompt({}, bot_role="admin")
     for needle in ("现行能力清单", "管理员", "管理全群成员的发言",
                    "敏感词表与本地模型联合判定", "撤回该成员的消息",
                    "不是见词就撤的硬规则", "任何人@你说撤回",
@@ -1424,7 +1426,9 @@ def test_capability():
     root = Path(__file__).resolve().parent.parent
     daemon_src = (root / "daemon.py").read_text(encoding="utf-8")
     check("capability wired daemon",
-          "capability_prompt(self.cfg)" in daemon_src)
+          "capability_prompt(" in daemon_src
+          and "bot_role=_role" in daemon_src
+          and "scene=_scene" in daemon_src)
     check("capability no stale daemon claim",
           "系统自动判" not in daemon_src
           and "能撤回违规成员的消息" not in daemon_src)
@@ -3068,6 +3072,111 @@ def test_affection(tmp):
           and not _r5[0])
 
 
+def test_bot_role(tmp):
+    check("role normalize", normalize_member_role("admin") == "admin"
+          and normalize_member_role("administrator") == "admin"
+          and normalize_member_role("owner") == "owner"
+          and normalize_member_role("member") == "member"
+          and normalize_member_role("") == "unknown"
+          and normalize_member_role("root") == "unknown")
+    check("role extract api",
+          extract_member_role({"data": {"member_role": "admin"}})
+          == "admin"
+          and extract_member_role({"member_role": "member"})
+          == "member"
+          and extract_member_role({"code": 11253}) == "unknown"
+          and extract_member_role(None) == "unknown")
+    # Identity registry stores per-group member role from events.
+    registry = {}
+    profile, _ = observe_identity(
+        registry, openid="AAA111", nickname="小昭",
+        group_openid="G1", scene="group", member_role="admin")
+    check("identity member_role stored",
+          profile["member_roles"]["G1"]["role"] == "admin"
+          and profile["member_role"] == "admin")
+    profile, _ = observe_identity(
+        registry, openid="AAA111", nickname="小昭",
+        group_openid="G2", scene="group", member_role="member")
+    check("identity member_role per group",
+          profile["member_roles"]["G1"]["role"] == "admin"
+          and profile["member_roles"]["G2"]["role"] == "member")
+    # Cache store: set/get, failure backoff, probe ttl.
+    store = BotRoleStore(Path(tmp) / "bot_roles.json")
+    check("bot role unknown default", store.get("G1") == "unknown"
+          and store.should_probe("G1", 3600, now=10000))
+    store.set("G1", "admin", source="event", now=10000)
+    check("bot role cached", store.get("G1") == "admin"
+          and not store.should_probe("G1", 3600, now=10100)
+          and store.should_probe("G1", 3600, now=20000))
+    store.record_failure("G2", 11253, now=10000)
+    check("bot role 11253 unknown+backoff",
+          store.get("G2") == "unknown"
+          and store.entry("G2")["error_code"] == 11253
+          and not store.should_probe("G2", 3600, now=10100))
+    store2 = BotRoleStore(Path(tmp) / "bot_roles.json")
+    check("bot role persisted", store2.get("G1") == "admin")
+    # Capability wording per role; private chat never mentions admin.
+    admin = capability_prompt({}, bot_role="admin", scene="group")
+    owner = capability_prompt({}, bot_role="owner", scene="group")
+    member = capability_prompt({}, bot_role="member", scene="group")
+    unknown = capability_prompt({}, bot_role="unknown", scene="group")
+    check("cap admin claims recall",
+          "你在这个群是管理员" in admin
+          and "撤回该成员的消息" in admin
+          and "你在这个群是管理员" in owner)
+    check("cap member never admin",
+          "只是普通成员，不是管理员" in member
+          and "不能撤回别人的消息" in member
+          and "不要以管理员身份警告" in member
+          and "你在这个群是管理员" not in member
+          and "管理全群成员的发言" not in member)
+    check("cap unknown never asserts admin",
+          "是不是管理员还不确定" in unknown
+          and "不要断言自己是管理员" in unknown
+          and "以群设置为准" in unknown
+          and "你在这个群是管理员" not in unknown)
+    for role in ("admin", "owner", "member", "unknown"):
+        private = capability_prompt({}, bot_role=role, scene="c2c")
+        check(f"cap private no admin {role}",
+              "管理员" not in private
+              and "撤回该成员" not in private
+              and "管理全群" not in private)
+    # Reminder wording per role.
+    check("reminder admin voice",
+          "你作为管理员" in moderation_reminder_prompt(
+              "小昭", True, "admin"))
+    for role in ("member", "unknown"):
+        prompt = moderation_reminder_prompt("小昭", True, role)
+        check(f"reminder no admin voice {role}",
+              "你作为管理员" not in prompt
+              and "绝不要自称管理员" in prompt
+              and "普通群友" in prompt)
+        check(f"reminder fallback plain {role}",
+              "我撤了" not in moderation_reminder_fallback(
+                  "小昭", True, role))
+    # Daemon wiring: member skips moderation, probe endpoint, config.
+    root = Path(__file__).resolve().parent.parent
+    daemon_src = (root / "daemon.py").read_text(encoding="utf-8")
+    check("daemon bot role wiring",
+          "bot_roles.json" in daemon_src
+          and "get_bot_role" in daemon_src
+          and "/members/{bot_ids[0]}" in daemon_src
+          and "11253" in daemon_src
+          and "bot is plain member" in daemon_src
+          and "sender_member_role" in daemon_src
+          and "bot_role_check_enabled" in daemon_src)
+    cfg_file = json.loads((root / "config.json").read_text(
+        encoding="utf-8"))
+    check("bot role config wired",
+          cfg_file.get("bot_role_check_enabled") is True
+          and cfg_file.get("bot_role_probe_ttl_seconds") == 3600
+          and "你是这个群的管理员" not in cfg_file.get(
+              "deepseek_system_prompt", "")
+          and "私聊里不提管理员身份" in cfg_file.get(
+              "deepseek_system_prompt", ""))
+
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         test_memory(tmp)
@@ -3086,6 +3195,7 @@ def main():
         test_streaming(tmp)
         test_media_archive(tmp)
         test_affection(tmp)
+        test_bot_role(tmp)
     test_markers_and_commands()
     test_dsml_leak()
     test_web()
