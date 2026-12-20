@@ -40,20 +40,23 @@ def nvd(since, until):
 
 
 def github(since):
-    page = 1
-    while True:
-        query = urlencode(dict(modified='>='+since, per_page=100, page=page))
-        # gh owns authentication; do not forward its credentials to other feeds.
-        rows = json.loads(subprocess.check_output(
-            ['gh', 'api', '--hostname', 'github.com', 'advisories?' + query],
-            timeout=60, stderr=subprocess.DEVNULL))
+    # This endpoint ignores page=N. gh follows the Link: rel=next cursor;
+    # the timeout bounds the entire scan rather than each individual request.
+    query = urlencode(dict(modified='>='+since, per_page=100))
+    pages = json.loads(subprocess.check_output(
+        ['gh', 'api', '--hostname', 'github.com', '--paginate', '--slurp',
+         'advisories?' + query], timeout=180, stderr=subprocess.DEVNULL))
+    seen = set()
+    for rows in pages:
+        if rows:
+            first = rows[0]['ghsa_id']
+            if first in seen:
+                raise ValueError('GHSA repeated page')
+            seen.add(first)
         for row in rows:
             text = f"{row['summary']} {row.get('description','')}"
             if row.get('cve_id') and not row.get('withdrawn_at') and any(w.lower() in text.lower() for w in WORDS):
                 yield row['cve_id'], text
-        if len(rows) < 100:
-            break
-        page += 1
 
 
 def owasp():
