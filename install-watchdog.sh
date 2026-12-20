@@ -3,6 +3,7 @@
 # register watchdog in .sandbox/start.sh, start watchdog (which starts bridge).
 # Run from /root/qq-bridge after unzipping altare-watchdog.zip there.
 set -euo pipefail
+umask 077
 cd "$(dirname "$0")"
 export DEBIAN_FRONTEND=noninteractive
 echo "[1/5] packages (git, procps)"
@@ -46,7 +47,7 @@ SHORT=$(git -C /root/qq-bridge-repo rev-parse --short=12 HEAD)
 if [ ! -d "releases/$SHORT" ]; then
   mkdir -p "releases/$SHORT.tmp"
   git -C /root/qq-bridge-repo archive HEAD | tar -x -C "releases/$SHORT.tmp"
-  for d in state logs inbox outbox events actions proactive done .venv .venv-decision .env; do
+  for d in state logs inbox outbox events actions proactive done .venv .venv-decision .env .env.gpg; do
     ln -sfn "../../$d" "releases/$SHORT.tmp/$d"; done
   touch "releases/$SHORT.tmp/.prepared"
   mv "releases/$SHORT.tmp" "releases/$SHORT"

@@ -13,6 +13,7 @@ Flags:
 from __future__ import annotations
 
 import json
+import fcntl
 import os
 import shutil
 import subprocess
@@ -72,11 +73,10 @@ def _load_env_values() -> tuple[dict, Optional[str]]:
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120,
                 check=False)
         except (OSError, subprocess.SubprocessError) as exc:
-            _log(f"GPG 解密失败：{exc}")
+            _log(f"GPG 解密失败：{type(exc).__name__}")
             return {}, "gpg-error"
         if proc.returncode != 0:
-            err = proc.stderr.decode("utf-8", "replace").strip().splitlines()
-            _log("GPG 解密失败" + (f"：{err[-1]}" if err else ""))
+            _log(f"GPG 解密失败，退出码 {proc.returncode}")
             return {}, "gpg-error"
         if ENV_FILE.is_file():
             _log("警告：检测到明文 .env 与 .env.gpg 并存，已使用 .env.gpg；"
@@ -115,6 +115,14 @@ def load_environment() -> dict:
             loaded += 1
             if any(marker in key.upper() for marker in SENSITIVE_MARKERS):
                 sensitive += 1
+    from features import register_secret_values
+    register_secret_values(
+        value for key, value in os.environ.items()
+        if any(m in key.upper() for m in SENSITIVE_MARKERS))
+    token = os.environ.get("FEEDBACK_API_TOKEN", "")
+    if token and len(token.strip()) < 16:
+        _log("FEEDBACK_API_TOKEN 长度不足 16 字符，/api/* 接口已禁用，请重新生成")
+        os.environ["FEEDBACK_API_TOKEN"] = ""
     _log(f"已加载 {loaded} 个变量，其中 {sensitive} 个为敏感项")
     return {"source": source, "loaded": loaded, "sensitive": sensitive}
 
@@ -169,7 +177,7 @@ def select_runtime_mode() -> dict:
 def _run_app() -> None:
     import runpy
     os.chdir(ROOT)
-    runpy.run_path(str(ROOT / "app.py"), run_name="__main__")
+    runpy.run_path(str(ROOT / "app.py"), run_name="qq_bridge_app")
 
 
 def main(argv: Optional[list] = None) -> int:
@@ -177,7 +185,15 @@ def main(argv: Optional[list] = None) -> int:
     check_only = "--check" in argv
     os.chdir(ROOT)
     _log(f"入口启动（root={ROOT}）")
+    os.umask(0o077)
+    STATE.mkdir(mode=0o700, exist_ok=True)
+    guard = (STATE / '.maintenance.lock').open('a')
     try:
+        try:
+            fcntl.flock(guard, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            _log('维护锁已占用，拒绝启动。请在清理完成后重试（退出码 75）')
+            return 75
         load_environment()
         validate_config()
         runtime = select_runtime_mode()
@@ -193,9 +209,7 @@ def main(argv: Optional[list] = None) -> int:
         code = exc.code
         return code if isinstance(code, int) else (0 if code is None else 1)
     finally:
-        # Placeholder cleanup hook: decryption is memory-only today; if a
-        # temp decrypted file is ever added it must be removed here.
-        pass
+        guard.close()
 
 
 if __name__ == "__main__":

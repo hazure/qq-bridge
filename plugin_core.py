@@ -8,11 +8,62 @@ directory instead of another edit to features.py/daemon.py.
 from __future__ import annotations
 
 import inspect
+import json
+import math
+import os
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Optional
 
 ROLE_RANK = {"member": 0, "admin": 1, "owner": 2}
+
+
+def approved_call(text):
+    """Parse only the original sender's complete, explicit request."""
+    parts = str(text or '').split(maxsplit=2)
+    if len(parts) != 3 or parts[0] != '/tool':
+        return None
+    try:
+        args = json.loads(parts[2])
+    except (ValueError, RecursionError):
+        return None
+    return (parts[1], args) if isinstance(args, dict) else None
+
+
+def valid_arguments(value, schema):
+    kind = schema.get('type', 'object')
+    if kind == 'object':
+        props = schema.get('properties', {})
+        return (isinstance(value, dict) and value.keys() <= props.keys()
+                and set(schema.get('required', ())) <= value.keys()
+                and all(valid_arguments(v, props[k]) for k, v in value.items()))
+    if kind == 'array':
+        return isinstance(value, list) and all(valid_arguments(v, schema['items']) for v in value)
+    if kind in ('number', 'integer'):
+        if type(value) is not int and not (kind == 'number' and type(value) is float and math.isfinite(value)):
+            return False
+        if not schema.get('minimum', value) <= value <= schema.get('maximum', value):
+            return False
+    elif kind == 'string':
+        if not isinstance(value, str) or not schema.get('minLength', 0) <= len(value) <= schema.get('maxLength', len(value)):
+            return False
+    elif kind != 'boolean' or type(value) is not bool:
+        return False
+    return 'enum' not in schema or value in schema['enum']
+
+# Tools in these plugins perform network/QQ outbound I/O and must not
+# even appear in the model tool list while offline_safe is active.
+OFFLINE_BLOCKED_PLUGINS = frozenset({
+    "web", "vision", "voice", "media", "members",
+})
+
+
+def offline_safe_mode(cfg: dict = None) -> bool:
+    if os.environ.get("QQ_BRIDGE_OFFLINE_SAFE") == "1":
+        return True
+    cfg = cfg or {}
+    return (str(cfg.get("runtime_mode") or cfg.get("mode") or "")
+            == "offline_safe") or cfg.get("offline_safe") is True
 
 
 class ToolResult(str):
@@ -41,6 +92,9 @@ class ToolContext:
     chat_id: str = ""
     bot_role: str = "unknown"       # member|admin|owner|unknown
     trace_id: str = ""              # QQ msg_id, joins DS/QQ ids
+    sender: str = ''
+    member_role: str = 'unknown'
+    approval: Optional[tuple] = None
     extras: dict = field(default_factory=dict)
 
     def get(self, key: str, default: Any = None) -> Any:
@@ -66,10 +120,8 @@ class Tool:
     def role_allowed(self, bot_role: str) -> bool:
         if not self.requires_role:
             return True
-        # Unknown role keeps legacy behaviour (try, API decides);
-        # a confirmed plain member never sees group-admin tools.
-        if bot_role not in ROLE_RANK:
-            return True
+        if bot_role not in ROLE_RANK or self.requires_role not in ROLE_RANK:
+            return False
         return ROLE_RANK[bot_role] >= ROLE_RANK[self.requires_role]
 
 
@@ -105,9 +157,12 @@ class ToolRegistry:
         return self.tools.get(name)
 
     def _enabled(self, tool: Tool, cfg: dict) -> bool:
-        if plugin_config(cfg, tool.plugin).get("enabled") is False:
+        if offline_safe_mode(cfg) and tool.plugin in OFFLINE_BLOCKED_PLUGINS:
             return False
-        return all(cfg.get(k, True) for k in tool.config_keys)
+        policy = plugin_config(cfg, tool.plugin)
+        if policy.get('enabled') is not True or not isinstance(policy.get('allowFrom'), list) or not policy['allowFrom']:
+            return False
+        return all(cfg.get(k) is True for k in tool.config_keys)
 
     def available(self, cfg: dict, bot_role: str = "unknown",
                   scene: str = "private") -> list:
@@ -121,24 +176,30 @@ class ToolRegistry:
         return [t.definition()
                 for t in self.available(cfg, bot_role, scene)]
 
-    def _gate(self, name: str, ctx: ToolContext) -> Optional[ToolResult]:
+    def _gate(self, name: str, args: dict, ctx: ToolContext) -> Optional[ToolResult]:
         # Permission lives in dispatch, not the prompt: the model can
         # hallucinate a call, so role/enabled are re-checked here.
         tool = self.tools.get(name)
         if tool is None:
             return ToolResult(f"未知工具：{name}", ok=False, tool=name)
-        if not tool.role_allowed(ctx.bot_role):
+        if not tool.role_allowed(ctx.bot_role) or not tool.role_allowed(ctx.member_role):
             return ToolResult(
                 f"没调：{name} 需要{tool.requires_role}权限，"
                 "我在这个群只是普通成员，做不了。",
                 ok=False, tool=name)
-        if not self._enabled(tool, ctx.cfg or {}):
+        if (not self._enabled(tool, ctx.cfg or {}) or not ctx.sender
+                or ctx.sender not in plugin_config(ctx.cfg, tool.plugin)['allowFrom']
+                or (tool.group_only and ctx.scene != 'group')):
             return ToolResult(f"工具调用失败：{name} 未启用。",
                               ok=False, tool=name)
+        if (not valid_arguments(args, tool.parameters) or ctx.approval != (name, args)
+                or not valid_arguments(ctx.approval[1], tool.parameters)):
+            return ToolResult('工具参数或本轮授权不匹配。', ok=False, tool=name)
+        ctx.approval = None
         return None
 
     def run(self, name: str, args: dict, ctx: ToolContext) -> ToolResult:
-        blocked = self._gate(name, ctx)
+        blocked = self._gate(name, args, ctx)
         if blocked is not None:
             return blocked
         result = self.tools[name].run(args or {}, ctx)
@@ -148,7 +209,7 @@ class ToolRegistry:
 
     async def run_async(self, name: str, args: dict,
                         ctx: ToolContext) -> ToolResult:
-        blocked = self._gate(name, ctx)
+        blocked = self._gate(name, args, ctx)
         if blocked is not None:
             return blocked
         result = self.tools[name].run(args or {}, ctx)

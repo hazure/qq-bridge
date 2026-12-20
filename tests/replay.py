@@ -12,7 +12,11 @@ overrides the path).  The metrics are compared against
 tests/fixtures/replay_baseline.json: false-positive / false-negative
 regressions exit non-zero so the replay is a merge gate.
 
-Usage: python3 tests/replay.py [fixture.jsonl] [--sweep] [--no-gate]
+Backend: default rules_only (CI-safe gate).  The baseline file is
+partitioned by backend; torch replay must be run manually on a host
+with weights via `--backend torch` (no torch baseline is committed).
+
+Usage: python3 tests/replay.py [fixture.jsonl] [--backend NAME] [--sweep] [--no-gate]
 Never edits config: parameter changes still go through real-test +
 owner confirmation.
 """
@@ -106,11 +110,22 @@ def report(rows, cfg):
               f"max={max(lengths)}")
 
 
-def check_baseline(rows, cfg):
+def check_baseline(rows, cfg, backend="rules_only"):
     try:
-        baseline = json.loads(BASELINE.read_text(encoding="utf-8"))
+        all_baseline = json.loads(BASELINE.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         print(f"replay gate FAIL: cannot read baseline {BASELINE}: {exc}",
+              file=sys.stderr)
+        return False
+    if isinstance(all_baseline.get("backends"), dict):
+        baseline = all_baseline["backends"].get(backend)
+    elif all_baseline.get("backend") == backend:
+        baseline = all_baseline
+    else:
+        baseline = None
+    if not isinstance(baseline, dict):
+        print(f"replay gate FAIL: no baseline for backend={backend} in "
+              f"{BASELINE} (run manually with --backend {backend} and add one)",
               file=sys.stderr)
         return False
     current = metrics(rows, cfg)
@@ -134,6 +149,7 @@ def check_baseline(rows, cfg):
         for item in failures:
             print(f"  - {item}", file=sys.stderr)
         return False
+    print(f"replay backend={backend}")
     print("replay gate PASS (baseline: "
           f"FP={baseline.get('fp')} FN={baseline.get('fn')} "
           f"threshold={baseline.get('threshold')})")
@@ -141,11 +157,25 @@ def check_baseline(rows, cfg):
 
 
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    path = Path(args[0]) if args else FIXTURES / "replay_sample.jsonl"
+    argv = sys.argv[1:]
+    backend = "rules_only"
+    positional = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--backend" and i + 1 < len(argv):
+            backend = argv[i + 1]
+            i += 2
+            continue
+        if not arg.startswith("--"):
+            positional.append(arg)
+        i += 1
+    backend = os.environ.get("QQ_BRIDGE_REPLAY_BACKEND", "").strip() or backend
+    path = Path(positional[0]) if positional else FIXTURES / "replay_sample.jsonl"
     rows = [json.loads(line) for line in
             path.read_text(encoding="utf-8").splitlines() if line.strip()]
     cfg = load_config()
+    print(f"replay backend={backend}")
     report(rows, cfg)
     if "--sweep" in sys.argv:
         print("\nthreshold sweep (误触发/漏回):")
@@ -153,7 +183,7 @@ def main():
             swept = dict(cfg, local_decision_threshold=t)
             _tp, fp, fn, _tn, _b, _l = run(rows, swept)
             print(f"  {t:.2f}: FP={fp} FN={fn}")
-    if "--no-gate" not in sys.argv and not check_baseline(rows, cfg):
+    if "--no-gate" not in sys.argv and not check_baseline(rows, cfg, backend):
         return 1
     return 0
 

@@ -12,6 +12,7 @@
 #   and rolled back on next updater/watchdog start.
 # Env overrides (tests): BRIDGE_DIR REPO_DIR HEALTH_TIMEOUT_S START_CMD KILL_GRACE_S
 set -u
+umask 077
 BRIDGE_DIR="${BRIDGE_DIR:-/root/qq-bridge}"
 REPO_DIR="${REPO_DIR:-/root/qq-bridge-repo}"
 HEALTH_TIMEOUT="${HEALTH_TIMEOUT_S:-180}"
@@ -20,7 +21,7 @@ cd "$BRIDGE_DIR" || exit 1
 mkdir -p logs state releases
 renice -n -5 -p $$ >/dev/null 2>&1 || true
 log(){ echo "[$(date '+%F %T')] $*"; }
-SHARED="state logs inbox outbox events actions proactive done .venv .venv-decision .env config.json"
+SHARED="state logs inbox outbox events actions proactive done .venv .venv-decision .env .env.gpg config.json"
 START_CMD="${START_CMD:-cd $BRIDGE_DIR/current && setsid $BRIDGE_DIR/.venv/bin/python bootstrap.py >> $BRIDGE_DIR/logs/bridge.log 2>&1 & echo \$! > $BRIDGE_DIR/state/bridge.pid}"
 
 state_set(){ # phase current pending previous
@@ -93,7 +94,7 @@ prepare_release(){ # commit -> releases/<short>
     git -C "$REPO_DIR" archive "$commit" | tar -x -C "$dir.tmp" || return 1
     for s in $SHARED; do ln -sfn "../../$s" "$dir.tmp/$s"; done
     # compile + smoke: import daemon module pieces without starting bridge
-    (cd "$dir.tmp" && "$BRIDGE_DIR/.venv/bin/python" -m py_compile daemon.py app.py bootstrap.py decision_backend.py qqapi.py admin.py decision_judge.py features.py stickers_gen.py) || { log "compile failed $short"; rm -rf "$dir.tmp"; return 1; }
+    (cd "$dir.tmp" && "$BRIDGE_DIR/.venv/bin/python" -m py_compile daemon.py outbound_sender.py app.py bootstrap.py decision_backend.py qqapi.py admin.py decision_judge.py features.py stickers_gen.py) || { log "compile failed $short"; rm -rf "$dir.tmp"; return 1; }
     (cd "$dir.tmp" && timeout 30 "$BRIDGE_DIR/.venv/bin/python" -c "
 import ast,sys
 tree=ast.parse(open('daemon.py').read())
@@ -148,6 +149,22 @@ if [ "${REMOTE:0:12}" = "$CUR" ]; then log "up to date $REMOTE"; exit 0; fi
 SUBJECT=$(git -C "$REPO_DIR" log -1 --format='%h %s (%ci)' "$REMOTE" 2>/dev/null)
 log "update available: local=$CUR remote=$REMOTE"
 log "remote commit: $SUBJECT"
+# Signature gate: scripts/verify_commit.sh runs git verify-commit on REMOTE.
+VERIFY_SIGNATURES="${VERIFY_SIGNATURES:-1}"
+if [ "$VERIFY_SIGNATURES" = "1" ]; then
+  VERIFY_SCRIPT="${VERIFY_SCRIPT:-$(cd "$(dirname "$0")" && pwd)/scripts/verify_commit.sh}"
+  VOUT=$(bash "$VERIFY_SCRIPT" "$REPO_DIR" "$REMOTE" 2>&1) || {
+    if [ "$VOUT" = "missing_public_key" ]; then
+      VREASON="missing public key: import the maintainer signing key (gpg --import <pubkey>)"
+    else
+      VREASON="invalid or untrusted signature (verify keyring and commit)"
+    fi
+    log "signature verify FAILED for $REMOTE: $VREASON"
+    echo "[$(date '+%F %T')] commit signature verification failed for $REMOTE, update refused: $VREASON" > state/UPDATE_ALERT
+    exit 1
+  }
+  log "commit signature verified: $REMOTE"
+fi
 diff_summary "$CUR" "$REMOTE"
 NEW=$(prepare_release "$REMOTE") || { log "prepare FAILED for $REMOTE, staying on $CUR"; echo "[$(date '+%F %T')] prepare failed $REMOTE, stayed on $CUR" > state/UPDATE_ALERT; exit 1; }
 verify_release "$REMOTE" "releases/$NEW" || { log "hash verify FAILED $REMOTE, aborting update, staying on $CUR"; echo "[$(date '+%F %T')] hash mismatch $REMOTE, update aborted, stayed on $CUR" > state/UPDATE_ALERT; exit 1; }

@@ -22,3 +22,14 @@
 ## 文件与指标
 
 `state/memories.json` 即导出格式（按群/用户 scope）；`state/memory_stats.json` 记 recall 命中率与 save/update/forget 次数。开关与上限见 config.md 的 `memory_*`。
+
+## 旧条目清理（缺少 source_chat_id）
+
+撤回自动联动只对带 `(source_chat_id, source_msg_id)` 的新条目生效；缺少 `source_chat_id` 的旧条目不会被自动删除（避免跨群撞 ID 误删），但注入时仍带 `[UNTRUSTED:memory]`。手动清理：
+
+1. 先停止看门狗和桥。`list` 可在线运行，`clean` 检查 PID 并申请独占维护锁。运行中或无法确认停服时拒绝清理，`--yes` 只跳过人工确认。桥和看门狗运行期间持有共享锁。清理期间启动会立即返回 75，维护结束后再启动。清理脚本替换前逐字节比较原文件，发现变更则中止。
+2. 列出候选：
+   `python3 scripts/clean_legacy_memory.py list --group <group_openid> --since-days 30`
+3. 备份并删除确认的条目：
+   `python3 scripts/clean_legacy_memory.py clean --group <group_openid> --id <id>`
+4. 重启即可；备份位于 `state/memories.backup.<时间>.json`（0600），确认无误后可自行轮转删除。
