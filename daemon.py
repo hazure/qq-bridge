@@ -612,13 +612,15 @@ DEFAULT_CONFIG: dict = {
     "quote_reply_auto_on_quoted": True,
     # see_image: on-demand vision via an OpenAI-compatible VL
     # endpoint.  Key comes from the VISION_API_KEY env var only;
-    # empty base/model = tool returns "not enabled" honestly.
+    # Env VISION_API_BASE/VISION_MODEL override these defaults
+    # (ModelScope); no VISION_API_KEY = "not enabled" honestly.
     "vision_tool_enabled": True,
     # Vision-chain guardrail: only directed messages (or judge-
     # selected replies where the image is relevant) may look.
     "vision_require_directed": True,
-    "vision_api_base": "",
-    "vision_model": "",
+    "vision_api_base":
+        "https://api-inference.modelscope.cn/v1",
+    "vision_model": "Qwen/Qwen2.5-VL-72B-Instruct",
     "vision_max_images": 4,
     "vision_max_per_hour": 10,
     "vision_min_interval_s": 60,

@@ -50,7 +50,7 @@ from features import (  # noqa: E402
     quote_annotation, extract_quote_marker,
     build_vision_payload, run_vision_tool, vision_gate,
     vision_prior, parse_vision_result, vision_decision,
-    vision_relevance,
+    vision_relevance, vision_settings, vision_configured,
     VISION_UNTRUSTED_NOTE, run_media_tool,
     format_members, run_members_tool,
     ReminderStore, parse_reminder_time, run_reminder_tool,
@@ -1809,6 +1809,8 @@ def test_quote(tmp):
 def test_vision_media_members(tmp):
     import os as _os
     _os.environ.pop("VISION_API_KEY", None)
+    _os.environ.pop("VISION_API_BASE", None)
+    _os.environ.pop("VISION_MODEL", None)
     cfg = {"vision_api_base": "", "vision_model": ""}
     out = run_vision_tool("see_image", {"question": "写的什么"}, cfg,
         {"chat_id": "g1", "state_dir": Path(tmp), "scene": "group",
@@ -1816,6 +1818,28 @@ def test_vision_media_members(tmp):
          "images": [{"url": "https://x/y.png", "label": "图"}]})
     check("vision unconfigured honest", "还没启用" in out
           and "别编" in out)
+    # env overrides config for base/model; key still env-only
+    _os.environ["VISION_API_BASE"] = "https://env.example/v1"
+    _os.environ["VISION_MODEL"] = "env-vl"
+    check("vision env override settings",
+          vision_settings({"vision_api_base": "https://cfg.example/v1",
+                           "vision_model": "cfg-vl"})
+          == ("https://env.example/v1", "env-vl")
+          and build_vision_payload(
+              {"vision_model": "cfg-vl"}, ["https://x/a.png"],
+              "q")["model"] == "env-vl"
+          and not vision_configured(cfg))
+    _os.environ["VISION_API_KEY"] = "test-key"
+    check("vision env configured without config",
+          vision_configured(cfg)
+          and "see_image" in capability_prompt(cfg))
+    _os.environ.pop("VISION_API_BASE", None)
+    _os.environ.pop("VISION_MODEL", None)
+    _os.environ.pop("VISION_API_KEY", None)
+    check("vision config fallback after env cleared",
+          vision_settings({"vision_api_base": "https://cfg.example/v1",
+                           "vision_model": "cfg-vl"})
+          == ("https://cfg.example/v1", "cfg-vl"))
     payload = build_vision_payload(
         {"vision_model": "vl-x"},
         ["https://x/a.png", "https://x/b.png"], "笑点在哪")

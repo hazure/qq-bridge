@@ -149,8 +149,7 @@ def capability_prompt(cfg: dict) -> str:
             "你能用send_sticker工具发表情包图片（只发不看，"
             "你看不到群友发的图片内容）")
     if cfg.get("vision_tool_enabled", True):
-        if str(cfg.get("vision_api_base") or "").strip() and \
-                str(cfg.get("vision_model") or "").strip():
+        if all(vision_settings(cfg)):
             items.append(
                 "看图：只有消息指向你（@你/喊你名字/私聊/明确"
                 "让你看图），或你已被选中回复且图片与当前对话"
@@ -4606,10 +4605,22 @@ VISION_TOOLS = [{
 }]
 
 
+def vision_settings(cfg: dict) -> tuple:
+    """(api_base, model) for see_image.  Env VISION_API_BASE /
+    VISION_MODEL override config vision_api_base / vision_model
+    (env wins, empty env falls back to config); the key is read
+    from VISION_API_KEY only, never config."""
+    cfg = cfg or {}
+    base = (os.environ.get("VISION_API_BASE") or "").strip() or \
+        str(cfg.get("vision_api_base") or "").strip()
+    model = (os.environ.get("VISION_MODEL") or "").strip() or \
+        str(cfg.get("vision_model") or "").strip()
+    return base, model
+
+
 def vision_configured(cfg: dict) -> bool:
-    return bool(str((cfg or {}).get("vision_api_base") or "").strip()
-                and str((cfg or {}).get("vision_model") or "").strip()
-                and os.environ.get("VISION_API_KEY"))
+    base, model = vision_settings(cfg)
+    return bool(base and model and os.environ.get("VISION_API_KEY"))
 
 
 VISION_TYPES = ("screenshot", "meme", "photo", "chart",
@@ -4796,13 +4807,13 @@ def build_vision_payload(cfg: dict, image_urls, question: str,
     for url in image_urls:
         content.append({"type": "image_url",
                         "image_url": {"url": str(url)}})
-    return {"model": str(cfg.get("vision_model") or ""),
+    return {"model": vision_settings(cfg)[1],
             "messages": [{"role": "user", "content": content}],
             "max_tokens": 800}
 
 
 def _vision_http_call(cfg: dict, payload: dict) -> str:
-    base = str(cfg.get("vision_api_base") or "").rstrip("/")
+    base = vision_settings(cfg)[0].rstrip("/")
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         base + "/chat/completions", data=body, method="POST",
