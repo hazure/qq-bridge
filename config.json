@@ -171,6 +171,7 @@
   "vision_min_confidence": 0.6,
   "vision_high_confidence": 0.85,
   "media_archive_enabled": true,
+  "media_image_allow_fake_ip": true,
   "media_archive_max_bytes": 10485760,
   "media_archive_download_timeout_seconds": 15,
   "media_archive_shared_ttl_hours": 2,

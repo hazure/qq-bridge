@@ -171,6 +171,7 @@
 - `media_archive_cleanup_interval_seconds` = `3600`
 - `media_archive_download_timeout_seconds` = `15`
 - `media_archive_enabled` = `true`
+- `media_image_allow_fake_ip` 缺省关闭，仓库示例为可信代理环境开启。已有配置需自行按网络环境设置。仅图片归档允许名单精确匹配的 `qpic.cn`、`multimedia.nt.qq.com`、`multimedia.nt.qq.com.cn` 通过 HTTPS 443 使用纯 `198.18.0.0/15` 解析，连接时复查，语音和文件不适用。
 - `media_archive_max_bytes` = `10485760`
 - `media_archive_max_items` = `500`
 - `media_archive_referenced_ttl_days` = `7`
@@ -334,11 +335,17 @@
 
 ### web_*
 
-- 临时开放：仓库配置 `plugins.web.enabled=true`、`plugins.vision.enabled=true`、`allowFrom=["*"]` 只在群聊对有平台身份的用户开放 `web_fetch` / `web_search`、`see_image`，仍需明确发送 `/tool web_fetch {"url":"https://example.com"}` 或 `/tool see_image {"question":"图里是什么"}`；普通聊天不授权。恢复限定账号时把 `*` 替换为具体发送者 OpenID；紧急停用设 `enabled=false`。已有部署使用共享 `config.json`，升级代码不会覆盖这份文件。
+- 仓库配置 `plugins.web.enabled=true`、`plugins.vision.enabled=true`、`allowFrom=["*"]` 只在群聊对有平台身份的用户开放 `web_fetch` / `web_search`、`see_image`。限定账号时把 `*` 替换为具体发送者 OpenID，紧急停用设 `enabled=false`。已有部署使用共享 `config.json`，升级代码不会覆盖这份文件。
 - Web 的 `allowed_senders` 与 `allowFrom` 同义，同时设置时优先使用 `allowed_senders`。`/tool web_search {"query":"DeepSeek"}` 优先请求 DuckDuckGo Lite，空页、挑战或异常时最多回退一次 HTML 端点，无需 API Key。打开结果须另发命令。
 - `web_search_allowed_hosts` 默认含 `lite.duckduckgo.com`、`html.duckduckgo.com`。`web_fetch_allowed_hosts` 是已知站点名单，兼容 `web_allowed_hosts`。新键优先。
 - `web_fetch_initial_allow_any_public=true` 允许直接指定公网域名和公网 IP。关闭时首个请求查抓取名单。`web_search_follow_result_redirects=true` 允许用户选择 DuckDuckGo 包装链接。`web_follow_unknown_after_trusted` 默认为 `verify`，未知站外跳转先检查仿冒域名。`block` 禁止未知跳转，`allow` 允许并保留告警。任何模式都校验协议与地址。
 - `web_allow_fake_ip_for_whitelist=true`（旧键 `web_allow_proxy_fake_ip`）。仅在可信代理环境使用，要求每跳域名精确命中对应名单且所有地址均在 `198.18.0.0/15`。媒体不适用。
+
+群内 @机器人、喊名字、已被选中回复的对话和已授权私聊可按需使用工具。遇到未知或时效性强的事实，模型可以自行选择搜索。明确说「搜索 Python 文档」「帮我看看 https://example.com」会直接查询或读取指定的单个网址。搜索关键词会发送给搜索服务，模型不能自行构造抓取地址。说「不要联网」可跳过本轮自动查询。
+
+@机器人只发图片也能识别。先发图片再单独 @机器人时，关联窗口为 15 秒。附带问题或追问时，优先使用当前附件、引用图，再关联同一会话同一发送者前 120 秒内最近的图片消息。自然对话默认发送第一张给视觉服务，限流期间同一发送者追问同一图片消息会复用之前的有效观察。模型只根据已有观察作答，细节不足时可稍后重发图片提问。
+
+也可发送 `/tool web_search {"query":"Python 文档"}` 或 `/tool see_image {"question":"图里写了什么？","image_indexes":[1]}`。此时序号从 1 开始，按当前附件、引用、同会话最近图片排序，省略时取第一张。总结服务不可用时返回搜索标题或识图摘要。
 - `web_similar_domain_guard=true`（兼容 `web_hook_similar_domain_guard=true`），可疑最终域名在正文前告警。`web_untrusted_marker="[UNTRUSTED:web]"` 标明外部文本。
 - 群主可 @机器人发送 `诊断 web_fetch https://example.com`。仍走插件授权，执行 GET 到响应头，返回拒绝分类、跳转次数和 HTTP 状态，不转发正文或原始 URL。不要在群里发送带凭据的地址。
 - 搜索结果 URL 不会自动抓取。另发抓取命令时按用户输入处理。搜索状态为 `ok`、`empty`、`blocked`、`rate_limited`、`parse_error` 或 `network_error`。
@@ -354,7 +361,7 @@
 
 ## 安全相关开关（新增）
 
-工具默认关闭。启用示例：`"plugins":{"web":{"enabled":true,"allowFrom":["具体发送者 OpenID"]},"vision":{"enabled":true,"allowFrom":["具体发送者 OpenID"]}}`，并开启对应功能开关。`allowFrom=["*"]` 仅对群聊的 `web_fetch`/`web_search`/`see_image` 生效，私聊仍须列具体发送者 OpenID。仅当前 QQ 消息为 `/tool web_search {"query":"示例"}`（可带平台生成的 `<@机器人>` 前缀）时允许这一轮执行一次同名、同参数的调用。网页、OCR、记忆、模型和工具返回都不能追加授权。缺失或空名单、未知群管身份均拒绝。普通聊天不再自动调用工具。旧配置升级须显式授权；紧急关闭用 `plugins: {}`。
+工具需要启用对应功能开关和插件，例如 `"plugins":{"web":{"enabled":true,"allowFrom":["具体发送者 OpenID"]},"vision":{"enabled":true,"allowFrom":["具体发送者 OpenID"]}}`。`allowFrom=["*"]` 仅对群聊的 `web_fetch`/`web_search`/`see_image` 生效，私聊仍须列具体发送者 OpenID。每轮至多查询一次，工具返回不能触发其他调用。其他工具仍要求明确授权。缺失或空名单时拒绝，紧急关闭用 `plugins: {}`。
 
 `media_allowed_hosts` 独立限制图片、语音及文件下载（默认含 `qpic.cn`、`multimedia.nt.qq.com`、`multimedia.nt.qq.com.cn`），空名单时禁用下载；语音和图片共用归档大小、超时上限且拒绝跳转。语音下载失败仍可使用 QQ 事件自带的识别文字。`action_allowlist` 只授权可信本机动作队列中的明确动作名，缺失或空数组时拒绝。不要对群成员开放队列写权限。模型不能通过 `send_media` 读取 state 中的业务数据。
 
