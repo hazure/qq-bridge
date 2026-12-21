@@ -15,6 +15,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -509,14 +510,7 @@ def test_web():
             check(f"ssrf blocked {bad}", False)
         except FetchError:
             check(f"ssrf blocked {bad}", True)
-    # mock fetch: example.com is public DNS; opener is fake anyway,
-    # but validate_public_url still resolves it — skip if offline.
-    try:
-        validate_public_url("https://example.com/")
-        online = True
-    except FetchError:
-        online = False
-    if online:
+    with patch('socket.getaddrinfo', return_value=[(2, 1, 6, '', ('1.1.1.1', 443))]):
         html_body = ("<html><head><title>t</title><script>x()</script>"
                      "</head><body><h1>标题</h1><p>正文 &amp; 内容</p>"
                      "</body></html>").encode()
@@ -532,10 +526,8 @@ def test_web():
         try:
             web_fetch("https://example.com/", opener=redir)
             check("web_fetch redirect ssrf blocked", False)
-        except FetchError:
-            check("web_fetch redirect ssrf blocked", True)
-    else:
-        print("skip: no DNS for example.com (offline)")
+        except FetchError as exc:
+            check("web_fetch redirect ssrf blocked", 'blocked_ip' in str(exc))
     check("html_to_text", html_to_text("<p>a</p><p>b</p>") == "a\nb")
     # search parsing (mock HTML, both engines)
     ddg = ('<a class="result__a" href="//duckduckgo.com/l/?uddg='
@@ -548,7 +540,7 @@ def test_web():
             "<p>摘要B</p>")
     res = parse_search_results(bing, "bing")
     check("bing parse", res and res[0]["title"] == "标题B")
-    # multi-source merge: moegirl/wiki APIs + cnbing/baidu/sogou/ddg
+    # Legacy parser fixtures remain independent of the Lite search contract.
     import json as _json
     moegirl = _json.dumps({"query": {"pages": {"1": {
         "index": 1, "title": "三咲泉",
@@ -559,25 +551,16 @@ def test_web():
              '<span class="c-abstract">三咲泉介绍摘要</span>')
     sogou = ('<h3 class="vr-title"><a href="/link?url=y">无关垃圾</a></h3>'
              '<p class="str_info">完全不相关的内容</p>')
-    def fake_fetch(url):
-        if "moegirl" in url:
-            return moegirl
-        if "wikipedia" in url:
-            return "{}"
-        if "baidu" in url:
-            return baidu
-        if "sogou" in url:
-            return sogou
-        if "cn.bing" in url:
-            return bing.replace("标题B", "三咲泉 角色图鉴")
-        return ddg
-    out = web_search("三咲泉 是什么", fetcher=fake_fetch)
-    check("web_search multisource format",
-          "三咲泉" in out and "moegirl" in out)
-    check("web_search relevance junk dropped",
-          "无关垃圾" not in out)
-    check("web_search moegirl ranked first",
-          out.index("[moegirl]") < out.index("[baidu]"))
+    lite = ('<table><tr><td><a class="result-link" href="https://example.com/a">'
+            '三咲泉</a></td></tr><tr><td class="result-snippet">角色介绍</td></tr></table>')
+    fake_fetch = Mock(return_value=lite)
+    data = json.loads(web_search("三咲泉 是什么", fetcher=fake_fetch))
+    check("web_search Lite JSON", data['ok'] is True and data['status'] == 'ok'
+          and len(data['results']) == 1 and data['results'][0]['title'] == '三咲泉'
+          and data['results'][0]['url'] == 'https://example.com/a'
+          and data['results'][0]['snippet'] == '角色介绍')
+    check("web_search Lite only", fake_fetch.call_count == 1 and
+          fake_fetch.call_args.args[0].startswith('https://lite.duckduckgo.com/lite/?q='))
     res = parse_mediawiki_results(moegirl, "moegirl",
                                   "https://zh.moegirl.org.cn")
     check("mediawiki parse", res and res[0]["title"] == "三咲泉"
@@ -600,7 +583,9 @@ def test_web():
     check("extract_markers strips null", clean == "没搜到诶喵")
     # tool dispatch errors degrade to text
     out = run_web_tool("web_fetch", {"url": "http://127.0.0.1/"}, {})
-    check("tool error as text", "失败" in out)
+    check("tool error as text", "失败" in out and 'blocked_ip' in out)
+    check("web_fetch rejects file scheme", 'blocked_scheme' in run_web_tool(
+        'web_fetch', {'url': 'file:///etc/passwd'}, {}))
     if os.environ.get("QQ_BRIDGE_LIVE_TEST") == "1":
         text = web_fetch("https://example.com/")
         check("live web_fetch example.com", "Example Domain" in text)
@@ -827,13 +812,9 @@ def test_decode():
         def read(self,n=-1): return ("<html><body>"+"长"*2000+"</body></html>").encode("gb18030")
         def __enter__(self): return self
         def __exit__(self,*a): pass
-    import features as F
-    orig=F._host_is_public; F._host_is_public=lambda h: True
-    try:
+    with patch('socket.getaddrinfo', return_value=[(2, 1, 6, '', ('1.1.1.1', 443))]):
         out=web_fetch("https://example.com/", opener=lambda req,timeout=15: R(), max_chars=600)
         check("web_fetch gbk + truncation marker", "长" in out and "已截断" in out)
-    finally:
-        F._host_is_public=orig
 
 def test_aliases(tmp):
     # Learned nickname extraction: only bot-addressed phrasings.
@@ -2249,6 +2230,11 @@ def test_vision_media_members(tmp):
                 "members_tool_enabled", "members_list_max"):
         check(f"batch2 config {key}",
               key in cfg_file and f'"{key}"' in daemon_src)
+    check("batch2 media host allowlist includes qq cn",
+          "multimedia.nt.qq.com.cn" in cfg_file["media_allowed_hosts"])
+    check("batch2 vision wildcard config",
+          cfg_file["plugins"]["vision"] == {"enabled": True, "allowFrom": ["*"]}
+          and cfg_file["vision_model"] == "Qwen/Qwen3.8-Flash-Next")
     check("batch2 tools wired",
           "VISION_TOOLS" in daemon_src
           and "MEDIA_TOOLS" in daemon_src

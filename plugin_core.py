@@ -11,16 +11,23 @@ import inspect
 import json
 import math
 import os
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Optional
 
 ROLE_RANK = {"member": 0, "admin": 1, "owner": 2}
+GROUP_WILDCARD_TOOLS = {"web": frozenset({"web_fetch", "web_search"}),
+                        "vision": frozenset({"see_image"})}
+
+
+_LEADING_QQ_MENTION = re.compile(r"^\s*(?:<@!?[0-9A-Za-z]+>\s*)+")
 
 
 def approved_call(text):
     """Parse only the original sender's complete, explicit request."""
-    parts = str(text or '').split(maxsplit=2)
+    text = _LEADING_QQ_MENTION.sub("", str(text or ""), count=1)
+    parts = text.split(maxsplit=2)
     if len(parts) != 3 or parts[0] != '/tool':
         return None
     try:
@@ -130,6 +137,8 @@ def plugin_config(cfg: dict, plugin: str) -> dict:
     if isinstance(plugins, dict):
         sub = plugins.get(plugin)
         if isinstance(sub, dict):
+            if plugin == 'web' and 'allowed_senders' in sub:
+                return dict(sub, allowFrom=sub['allowed_senders'])
             return sub
     return {}
 
@@ -192,9 +201,9 @@ class ToolRegistry:
             return ToolResult(f"工具调用失败：{name} 未启用。",
                               ok=False, tool=name)
         allowed = plugin_config(ctx.cfg, tool.plugin)['allowFrom']
-        group_web = (ctx.scene == 'group' and tool.plugin == 'web'
-                     and name in ('web_fetch', 'web_search') and '*' in allowed)
-        if not group_web and ctx.sender not in allowed:
+        group_wildcard = (ctx.scene == 'group' and '*' in allowed
+                          and name in GROUP_WILDCARD_TOOLS.get(tool.plugin, ()))
+        if not group_wildcard and ctx.sender not in allowed:
             return ToolResult(f"工具调用失败：{name} 无权限。", ok=False, tool=name)
         if (not valid_arguments(args, tool.parameters) or ctx.approval != (name, args)
                 or not valid_arguments(ctx.approval[1], tool.parameters)):

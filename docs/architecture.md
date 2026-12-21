@@ -12,6 +12,23 @@ QQ 事件 → 解析成 event(record) → 判定链 pre_judge → 决策 → 生
 4. **生成**：DeepSeek function calling，工具列表由注册表按场景/角色/开关动态生成；固定前缀保缓存，动态后缀放身份卡/记忆/当前消息/时间。
 5. **发送/后处理**。`daemon.Bridge` 管理队列、配额、重试与归档。`outbound_sender.OutboundSender` 统一处理文本、引用、Markdown 降级、流式、媒体、卡片、提醒和主动消息的 QQ 请求。动作队列也经该模块调度。上传文件名用文件内容 SHA-256 加安全扩展名，本地文件保留原名。当前没有发送后钩子。
 
+## Web 出站策略
+
+| 策略 | 使用方 | 首次请求 | 重定向 | DNS |
+|---|---|---|---|---|
+| strict | 媒体等其他下载 | 各自白名单 | 禁止或逐跳查原白名单 | 仅公网 |
+| relaxed | web_fetch、web_search | 用户指定公网目标或授权搜索端点 | 分三级，默认 10 跳 | 公网或精确授权的 Fake-IP |
+
+1. Tier 1 `user_input` 来自当条消息授权的 web_fetch，可访问公网域名和字面公网 IP。
+2. Tier 2 `search_engine` 只从授权的 DuckDuckGo Lite 或 HTML 端点发起。用户选择的 `/l/` 包装链接解码一次 uddg，或跟随搜索端点返回的重定向。搜索本身不访问结果站点。
+3. Tier 3 `trusted_redirect` 从目标站继续跳转。同主机和已知站点继续，未知站外域名默认先验地址，再检测仿冒。通过后记录 `policy=relaxed_follow_unknown`。来源由调用路径决定，不能由模型指定，也不随跳转永久继承。
+
+各级仅接受无凭据的 HTTP(S)。每跳只解析一次，检查全部结果。系统解析失败返回 `dns_resolve_failed`，出现非公网地址返回 `blocked_ip`。只有开关开启、当前域名精确命中对应名单且全部地址落在 `198.18.0.0/15` 才允许代理接管。连接直接使用本次校验的 IP，Host、SNI 和证书校验使用域名。内存中比对 resolved_ip 和 connected_ip，不一致时告警并中止。
+
+域名含 xn-- 标签、混合 ASCII 与非 ASCII 字符或与已知域名编辑距离为 1 时，未知站外跳转默认在连接前拒绝，直接指定的目标提示 `suspicious_domain`。仅提取文本，忽略脚本和表单操作。逐跳日志记录 host、scheme、redirect_count、policy、redacted_fields 和固定事件分类。
+
+搜索先调用 Lite，空页、挑战或异常时最多回退一次 HTML。工具消息 content 是完整 JSON 字符串，含 ok、status、query、encoded_query、source、results、warnings、untrusted_marker、fallback_used。结果保留标题、摘要、URL 和域名供模型读取。日志只保存查询摘要、编码长度、来源、状态、结果数、耗时、是否回退、HTTP 状态和可用的重试时间，按进程汇总最近 17 次。
+
 ## M2 撤回边界
 
 原来的先 pop 再请求会在平台失败时丢失目标，重放时还可能误撤上一条。现在自撤、群管和动作队列经过同一处理器，先绑定目标，再确认平台结果，最后使用 `features.py` 的存储原语清理记录。

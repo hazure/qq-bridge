@@ -4,7 +4,7 @@
 
 ## 视觉
 
-`vision_api_base`+`vision_model` 默认 ModelScope Qwen2.5-VL，env `VISION_API_BASE`/`VISION_MODEL` 可覆盖，密钥只读 env `VISION_API_KEY`；没填 key 看图工具明确返回未启用。
+`vision_api_base`+`vision_model` 默认 ModelScope Qwen3.8-Flash-Next（视觉），env `VISION_API_BASE`/`VISION_MODEL` 可覆盖，密钥只读 env `VISION_API_KEY`；没填 key 看图工具明确返回未启用。
 
 ## 参数表（默认值）
 
@@ -171,6 +171,7 @@
 - `media_archive_cleanup_interval_seconds` = `3600`
 - `media_archive_download_timeout_seconds` = `15`
 - `media_archive_enabled` = `true`
+- `media_image_allow_fake_ip` 缺省关闭，仓库示例为可信代理环境开启。已有配置需自行按网络环境设置。仅图片归档允许名单精确匹配的 `qpic.cn`、`multimedia.nt.qq.com`、`multimedia.nt.qq.com.cn` 通过 HTTPS 443 使用纯 `198.18.0.0/15` 解析，连接时复查，语音和文件不适用。
 - `media_archive_max_bytes` = `10485760`
 - `media_archive_max_items` = `500`
 - `media_archive_referenced_ttl_days` = `7`
@@ -315,7 +316,7 @@
 - `vision_max_per_hour` = `10`
 - `vision_min_confidence` = `0.6`
 - `vision_min_interval_s` = `60`
-- `vision_model` = `"Qwen/Qwen2.5-VL-72B-Instruct"`
+- `vision_model` = `"Qwen/Qwen3.8-Flash-Next"`
 - `vision_require_directed` = `true`
 - `vision_timeout_seconds` = `60`
 - `vision_tool_enabled` = `true`
@@ -334,9 +335,20 @@
 
 ### web_*
 
-- 临时开放：仓库配置 `plugins.web.enabled=true`、`allowFrom=["*"]` 只在群聊对有平台身份的用户开放 `web_fetch` / `web_search`，仍需明确发送 `/tool web_fetch {"url":"https://example.com"}`；普通聊天不授权。恢复限定账号时把 `*` 替换为具体发送者 OpenID；紧急停用设 `enabled=false`。已有部署使用共享 `config.json`，升级代码不会覆盖这份文件。
-- `web_allow_proxy_fake_ip`：缺省 `false`，当前代理环境配置显式开启。只对 `web_fetch` 严格匹配 `web_allowed_hosts` 具体域名（不继承父域名）且全部解析为 `198.18.0.0/15` 的目标生效。仅在可信 Fake-IP 代理接管连接时开启。每次跳转和连接前复验；混合解析、字面 Fake-IP 不放行。搜索及媒体下载仍只接受公网解析。切回真实 DNS 后关闭此项。
+- 仓库配置 `plugins.web.enabled=true`、`plugins.vision.enabled=true`、`allowFrom=["*"]` 只在群聊对有平台身份的用户开放 `web_fetch` / `web_search`、`see_image`。限定账号时把 `*` 替换为具体发送者 OpenID，紧急停用设 `enabled=false`。已有部署使用共享 `config.json`，升级代码不会覆盖这份文件。
+- Web 的 `allowed_senders` 与 `allowFrom` 同义，同时设置时优先使用 `allowed_senders`。`/tool web_search {"query":"DeepSeek"}` 优先请求 DuckDuckGo Lite，空页、挑战或异常时最多回退一次 HTML 端点，无需 API Key。打开结果须另发命令。
+- `web_search_allowed_hosts` 默认含 `lite.duckduckgo.com`、`html.duckduckgo.com`。`web_fetch_allowed_hosts` 是已知站点名单，兼容 `web_allowed_hosts`。新键优先。
+- `web_fetch_initial_allow_any_public=true` 允许直接指定公网域名和公网 IP。关闭时首个请求查抓取名单。`web_search_follow_result_redirects=true` 允许用户选择 DuckDuckGo 包装链接。`web_follow_unknown_after_trusted` 默认为 `verify`，未知站外跳转先检查仿冒域名。`block` 禁止未知跳转，`allow` 允许并保留告警。任何模式都校验协议与地址。
+- `web_allow_fake_ip_for_whitelist=true`（旧键 `web_allow_proxy_fake_ip`）。仅在可信代理环境使用，要求每跳域名精确命中对应名单且所有地址均在 `198.18.0.0/15`。媒体不适用。
+
+群内 @机器人、喊名字、已被选中回复的对话和已授权私聊可按需使用工具。遇到未知或时效性强的事实，模型可以自行选择搜索。明确说「搜索 Python 文档」「帮我看看 https://example.com」会直接查询或读取指定的单个网址。搜索关键词会发送给搜索服务，模型不能自行构造抓取地址。说「不要联网」可跳过本轮自动查询。
+
+@机器人只发图片也能识别。先发图片再单独 @机器人时，关联窗口为 15 秒。附带问题或追问时，优先使用当前附件、引用图，再关联同一会话同一发送者前 120 秒内最近的图片消息。自然对话默认发送第一张给视觉服务，限流期间同一发送者追问同一图片消息会复用之前的有效观察。模型只根据已有观察作答，细节不足时可稍后重发图片提问。
+
+也可发送 `/tool web_search {"query":"Python 文档"}` 或 `/tool see_image {"question":"图里写了什么？","image_indexes":[1]}`。此时序号从 1 开始，按当前附件、引用、同会话最近图片排序，省略时取第一张。总结服务不可用时返回搜索标题或识图摘要。
+- `web_similar_domain_guard=true`（兼容 `web_hook_similar_domain_guard=true`），可疑最终域名在正文前告警。`web_untrusted_marker="[UNTRUSTED:web]"` 标明外部文本。
 - 群主可 @机器人发送 `诊断 web_fetch https://example.com`。仍走插件授权，执行 GET 到响应头，返回拒绝分类、跳转次数和 HTTP 状态，不转发正文或原始 URL。不要在群里发送带凭据的地址。
+- 搜索结果 URL 不会自动抓取。另发抓取命令时按用户输入处理。搜索状态为 `ok`、`empty`、`blocked`、`rate_limited`、`parse_error` 或 `network_error`。
 - `web_fetch_max_bytes` = `512000`
 - `web_fetch_max_chars` = `4000`
 - `web_search_max_chars` = `3000`
@@ -349,12 +361,11 @@
 
 ## 安全相关开关（新增）
 
-工具默认关闭。启用示例：`"plugins":{"web":{"enabled":true,"allowFrom":["具体发送者 OpenID"]}}`，并开启对应功能开关。仅当前 QQ 消息整条为 `/tool web_search {"query":"示例"}` 时允许这一轮执行一次同名、同参数的调用。网页、OCR、记忆、模型和工具返回都不能追加授权。缺失或空名单、未知群管身份均拒绝。普通聊天不再自动调用工具。旧配置升级须显式授权；紧急关闭用 `plugins: {}`。
+工具需要启用对应功能开关和插件，例如 `"plugins":{"web":{"enabled":true,"allowFrom":["具体发送者 OpenID"]},"vision":{"enabled":true,"allowFrom":["具体发送者 OpenID"]}}`。`allowFrom=["*"]` 仅对群聊的 `web_fetch`/`web_search`/`see_image` 生效，私聊仍须列具体发送者 OpenID。每轮至多查询一次，工具返回不能触发其他调用。其他工具仍要求明确授权。缺失或空名单时拒绝，紧急关闭用 `plugins: {}`。
 
-`media_allowed_hosts` 独立限制图片、语音及文件下载，空或未配置时禁用下载；语音和图片共用归档大小、超时上限且拒绝跳转。语音下载失败仍可使用 QQ 事件自带的识别文字。`action_allowlist` 只授权可信本机动作队列中的明确动作名，缺失或空数组时拒绝。不要对群成员开放队列写权限。模型不能通过 `send_media` 读取 state 中的业务数据。
+`media_allowed_hosts` 独立限制图片、语音及文件下载（默认含 `qpic.cn`、`multimedia.nt.qq.com`、`multimedia.nt.qq.com.cn`），空名单时禁用下载；语音和图片共用归档大小、超时上限且拒绝跳转。语音下载失败仍可使用 QQ 事件自带的识别文字。`action_allowlist` 只授权可信本机动作队列中的明确动作名，缺失或空数组时拒绝。不要对群成员开放队列写权限。模型不能通过 `send_media` 读取 state 中的业务数据。
 
 - `memory_model_write_enabled`（默认 `false`）：模型自主 `memory_save` 关闭；只有用户明确“记住…”会写入。开启后写入条目记为 `origin=model_self`、`trust_level=low`，注入/召回带 `[UNTRUSTED:memory]`。
-- `web_allowed_hosts`：`web_fetch` 的目标域名白名单；`web_search_allowed_hosts`：`web_search` 搜索引擎域名白名单（两者独立，空列表表示全部拒绝）。
 - `QQ_BRIDGE_BIND_HOST`（环境变量，默认 `127.0.0.1`）：健康/反馈 API 监听地址；仅在可信反向代理后设为 `0.0.0.0`。
 - 撤回联动需要会话和来源消息 ID。旧记忆缺少信任元数据时按 `legacy_unknown`/`low` 处理；信任等级不能代替来源标识。
 - 更新器默认要求提交通过 `git verify-commit`；启用前请配置签名提交与 GitHub 分支保护（Require signed commits），失败告警写入 `state/UPDATE_ALERT` 需监控；临时例外 `VERIFY_SIGNATURES=0`。
@@ -363,11 +374,10 @@
 
 - 记忆注入：高信任记忆优先，低信任记忆受 `memory_inject_low_trust_max` 限制；默认 `memory_inject_low_trust_when_trusted=false`，即高信任命中时低信任记忆不注入。高信任命中定义：当轮相关记忆召回集合中只要存在 `trust_level=trusted` 的条目即算命中（没有额外分数阈值）；决策日志的 `memory_injection` 事件记录 `high_trust_hit`、`low_trust_injected_count`、`low_trust_skipped_due_to_trusted` 便于调参。
 - 每条回复独立计时。收到新片段时，若未闭合的平台标签超过 `stream_tag_hold_max_chars=64` 或已等待 `stream_tag_hold_timeout_seconds=2` 秒，删除起始括号。全角等兼容字符也参与检查。
-- `web_fetch_max_redirects=3` 允许跟随三次跳转，每跳重新校验白名单。超限拒绝并只记录限制值。短链接可能需要调高上限，先核对整条跳转链的域名。
+- `web_fetch_max_redirects=10` 允许跟随十次跳转。后续公网域名可跨名单，每跳仍校验 HTTP(S)、域名和全部解析结果。超限告警并返回 `too_many_redirects`。设为 0 禁止跟随。
 - 默认 `decisions_log_max_bytes=5000000`、`decisions_log_backups=2`。写入整批会超限时先轮转，再将整批写入新文件。如果单条本身就超过上限，该批直接追加并记录大小告警，下一批正常写入时再判断轮转。`.1` 和 `.2` 权限为 0600，按代数覆盖，无固定天数。
 - 在线心跳的 `decision_write_latency.p50_ms`、`p99_ms` 统计当前进程最近 256 次决策日志写盘耗时，含等待文件锁和轮转。单次达到 50 ms 时记录警告，不含 JSON 序列化和强制磁盘同步。
 - `FEEDBACK_API_TOKEN` 去掉首尾空白后至少 16 字符。升级前可在可信终端用 `openssl rand -hex 16` 生成并同步更新服务端和调用方。过短会禁用全部 `/api/*` 并提示重新生成，根路径和 `/health` 仍可访问。机器人在线模式由另外三项必需凭据决定。
-- `web_search_allowed_hosts` 限制的是发送搜索查询的目标搜索引擎域名（出站请求），不是搜索结果 URL 的域名；抓取结果 URL 仍需通过 `web_allowed_hosts`。两者配合：只配搜索白名单而不配抓取白名单时，搜索结果链接调用 `web_fetch` 仍会被拒绝；需要抓取结果站点时请把目标域名加入 `web_allowed_hosts`。
 - 记忆注入统计事件只在有记忆召回/注入时写入 `decisions.jsonl`；`decisions.jsonl` 按 `decisions_log_max_bytes` 自动轮转。
 - `/api/status` 在 offline_safe 下保持本地只读可访问并返回 `status=degraded`，`/api/feedback` 读写均 403。
 

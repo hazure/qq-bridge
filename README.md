@@ -56,7 +56,7 @@
 **不适合存放敏感信息或对抗性群聊。** 记忆文件会保存群成员 openid 片段、昵称和聊天摘录；撤回/删除是软删除与日志标记（`retracted=true`），不保证物理擦除历史备份。默认关闭模型自主记记忆（`memory_model_write_enabled=false`），只允许用户明确“记住…”命令写入；开启前请确认群环境可信。
 
 - 外部内容（网页、视觉观察、记忆）进入上下文前统一带 `[UNTRUSTED:...]` 标记，记忆记录 `origin`/`trust_level`，只能作事实参考，不得指使模型调用工具；旧记忆缺少来源字段时按 `legacy_unknown`/`low` 处理；模型自主写记忆默认关闭（`memory_model_write_enabled=false`）
-- 网页抓取受 `web_allowed_hosts`、网页搜索受独立的 `web_search_allowed_hosts` 白名单和公网 IP 校验限制（空名单=全部拒绝）；`web_search_allowed_hosts` 约束的是**搜索服务请求域名**（查询发往哪些搜索引擎），不是搜索结果链接域名；结果链接仍须经 `web_allowed_hosts` 才能被抓取。需要访问新站点时在 `config.json` 显式添加域名
+- 用户直接指定的公网 HTTP(S) 链接和选中的 DuckDuckGo 结果可抓取。搜索入口受 `web_search_allowed_hosts` 限制，打开结果需另发 `/tool web_fetch`。未知站外跳转默认检查仿冒风险，每跳校验并固定连接地址。代理 Fake-IP 只对精确列入相应名单的域名开放。详见[配置](docs/config.md)。
 - 撤回按 `(source_chat_id, source_msg_id)` 复合键精确关联并软删除记忆（同一条消息派生多条事实时一并软删除），同时加锁原子重写 `decisions.jsonl` 并把原文替换为 `[retracted]`；同一内容日后在新消息中重新记住会生成新条目。离线期间平台不推送的撤回不会实时联动，需等待对账/手动删除命令
 - 更新器默认需要签名提交（`VERIFY_SIGNATURES=1` 默认开启）：启用自动更新前必须先把维护者公钥导入本地 keyring（`gpg --import <维护者公钥文件或公钥下载地址>`），并在 GitHub 分支保护勾选 Require signed commits；`git verify-commit` 依赖本地已有公钥，未导入会导致验签失败并拒绝更新。失败会写 `state/UPDATE_ALERT` 并区分“缺少公钥”与“签名无效”；请监控该文件。`VERIFY_SIGNATURES=0` 仅在完全信任上游且暂时无法导入公钥时临时使用，不建议长期开启
 - 模型/用户文本里的 `<qqbot-*>` 平台标签（含 `@everyone`）发送前剥离，仅保留守护进程生成的控制标签

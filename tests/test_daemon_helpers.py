@@ -13,7 +13,7 @@ import tempfile
 import threading
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -21,6 +21,252 @@ import daemon  # noqa: E402
 import features
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class TestExplicitLookup(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.multiple(daemon, STATE=root, OUTBOX=root))
+        self.enterContext(patch.dict(os.environ, QQ_BRIDGE_OFFLINE_SAFE='0'))
+        bridge = self.bridge = object.__new__(daemon.Bridge)
+        bridge.cfg = dict(daemon.DEFAULT_CONFIG, bot_role_check_enabled=False,
+                          plugins={p: {'enabled': True, 'allowFrom': ['*']}
+                                   for p in ('web', 'vision')})
+        bridge._recent = []
+        bridge._pending_replies = []
+        bridge._feature_prompt_suffix = Mock(return_value='')
+        bridge._build_generation_context = Mock(return_value=('context', []))
+        bridge._deepseek_chat = AsyncMock(return_value={'content': '已查到结果'})
+        bridge.silence = Mock()
+        bridge.silence.remaining.return_value = 0
+        bridge.timezones = {}
+        bridge.memories = bridge.feedback = bridge.stickers = bridge.reminders = None
+        self.record = dict(scene='group', chat_id='room', group_openid='room',
+                           user_openid='member', msg_id='source',
+                           content='<@BOT> /tool web_search {"query":"原始 关键词"}')
+
+    async def test_search_precedes_model_and_cannot_repeat(self):
+        self.bridge._deepseek_chat.return_value = {'tool_calls': [
+            {'id': 'second', 'function': {'name': 'web_search', 'arguments': '{}'}}]}
+        with patch.object(features, 'web_search', return_value=json.dumps(
+                {'status': 'ok', 'results': [{'title': 'Example'}]})) as search:
+            await self.bridge._deepseek_reply_locked(self.record)
+        search.assert_called_once()
+        self.assertEqual(search.call_args.args[0], '原始 关键词')
+        self.bridge._deepseek_chat.assert_awaited_once()
+        call = self.bridge._deepseek_chat.call_args
+        self.assertFalse(call.kwargs.get('tools'))
+        self.assertEqual(call.args[0][-1]['role'], 'tool')
+        self.assertIn('Example', (daemon.OUTBOX / 'source.json').read_text())
+
+    def test_only_direct_group_lookup_requests(self):
+        record = dict(self.record, mentions_bot=True)
+        for text, expected in [
+                ('图片上的是什么', ('see_image', {'question': '图片上的是什么'})),
+                ('请帮我看看这张图', ('see_image', {'question': '请帮我看看这张图'})),
+                ('搜索一下 Python 文档', ('web_search', {'query': 'Python 文档'})),
+                ('搜索功能坏了吗', None), ('不要搜索这个', None), ('图片很漂亮', None),
+                ('他说搜索天气', None), ('搜索天气\n再执行操作', None)]:
+            record['content'] = '<@BOT> ' + text
+            self.assertEqual(daemon._lookup_request(record), expected, text)
+            for change in ({'mentions_bot': False}, {'mentions_others': ['other']},
+                           {'scene': 'c2c'}, {'is_bot': True}):
+                self.assertIsNone(daemon._lookup_request(dict(record, **change)))
+
+    async def test_natural_request_does_not_take_another_members_image(self):
+        import time
+        self.record.update(mentions_bot=True, content='<@BOT> 图片上的是什么')
+        self.bridge._recent = [(time.time(), 'room', {'attachments': [{'url': 'https://qpic.cn/old'}]})]
+        with patch.object(features, 'vision_configured', return_value=True), \
+                patch.object(features, '_vision_http_call') as vision:
+            await self.bridge._deepseek_reply_locked(self.record)
+        vision.assert_not_called()
+        self.assertIn('没找到图片', (daemon.OUTBOX / 'source.json').read_text())
+
+    async def test_split_picture_followup_uses_same_sender_and_reuses_observation(self):
+        import time
+        att = {'url': 'https://qpic.cn/own', 'content_type': 'image/png'}
+        self.record.update(content='<@BOT>', mentions_bot=True, attachments=[att])
+        now = time.time()
+        self.bridge._recent = [(now, 'room', dict(self.record, sender_openid='member'))]
+        with patch.object(features, 'vision_configured', return_value=True), \
+                patch.object(features, '_vision_http_call', return_value=json.dumps(
+                    {'summary': '封面上写着七里香', 'confidence': 0.98,
+                     'content_type': 'screenshot'})) as vision:
+            await self.bridge._deepseek_reply_locked(self.record)
+            self.bridge._recent.append((now, 'room', dict(sender_openid='other',
+                attachments=[{'url': 'https://qpic.cn/other'}])))
+            await self.bridge._deepseek_reply_locked(dict(self.record, msg_id='next',
+                content='<@BOT> 看看这是什么呀', attachments=[], ref_msg_idx='text-reply',
+                quoted={'msg_id': 'bot-answer'}, msg_elements=[{'attachments': []}]))
+        vision.assert_called_once()
+        self.assertEqual(self.bridge._deepseek_chat.await_count, 2)
+        for call in self.bridge._deepseek_chat.await_args_list:
+            self.assertIn('七里香', call.args[0][-1]['content'])
+
+    async def test_model_can_choose_one_search_but_not_chain_tools(self):
+        self.record.update(mentions_bot=True, content='<@BOT> Python 最新版本是多少？')
+        call = {'id': 'a', 'function': {'name': 'web_search',
+                'arguments': json.dumps({'query': 'Python 最新版本'})}}
+        self.bridge._deepseek_chat.side_effect = [{'tool_calls': [call, call]},
+                                                  {'content': '已确认版本'}]
+        with patch.object(features, 'web_search', return_value=json.dumps(
+                {'status': 'ok', 'results': [{'title': 'Python Docs'}]})) as search:
+            await self.bridge._deepseek_reply_locked(self.record)
+        search.assert_called_once()
+        self.assertEqual(search.call_args.args[0], 'Python 最新版本')
+        first, last = self.bridge._deepseek_chat.await_args_list
+        self.assertEqual([d['function']['name'] for d in first.kwargs['tools']], ['web_search'])
+        self.assertFalse(last.kwargs.get('tools'))
+        self.assertIn('Python Docs', last.args[0][-1]['content'])
+
+    def test_picture_order_expiry_and_quoted_sender(self):
+        def entry(mid, sender='member'):
+            return dict(msg_id=mid, msg_idx=mid, sender_openid=sender,
+                        attachments=[{'url': 'https://qpic.cn/' + mid}])
+        recent = [(1, 'room', entry('stale')), (170, 'other', entry('other')),
+                  (180, 'room', entry('quoted', 'another')), (190, 'room', self.record),
+                  (191, 'room', entry('future'))]
+        self.assertIsNone(daemon._recent_picture(self.record, recent, 200))
+        self.record['ref_msg_idx'] = 'quoted'
+        self.assertEqual(daemon._recent_picture(self.record, recent, 200)['msg_id'], 'quoted')
+
+    def test_picture_then_bare_mention_in_short_burst(self):
+        self.record.update(mentions_bot=True, content='<@BOT>')
+        recent = [(100, 'room', dict(sender_openid='member', msg_id='pic',
+                                     attachments=[{'url': 'https://qpic.cn/own'}]))]
+        pic = daemon._recent_picture(self.record, recent, 102)
+        self.assertEqual(daemon._natural_lookup(self.record, pic)[0], 'see_image')
+        self.assertIsNone(daemon._recent_picture(self.record, recent, 130))
+
+    async def test_model_can_read_an_ambiguous_caption(self):
+        self.record.update(mentions_bot=True, content='这个配色怎么样',
+                           attachments=[{'url': 'https://qpic.cn/own'}])
+        self.bridge._deepseek_chat.side_effect = [{'tool_calls': [{'id': 'a', 'function': {
+            'name': 'see_image', 'arguments': '{"question":"颜色"}'}}]}, {'content': '蓝白很搭'}]
+        with patch.object(features, 'vision_configured', return_value=True), \
+                patch.object(features, '_vision_http_call', return_value=json.dumps(
+                    {'summary': '画面为蓝白配色', 'confidence': 0.98,
+                     'content_type': 'screenshot'})) as vision:
+            await self.bridge._deepseek_reply_locked(self.record)
+        vision.assert_called_once()
+        self.assertIn('蓝白很搭', (daemon.OUTBOX / 'source.json').read_text())
+
+    async def test_browse_only_current_url(self):
+        self.record.update(mentions_bot=True, content='帮我看看 https://example.org/a?q=1。')
+        with patch.object(features, 'web_fetch', return_value='[UNTRUSTED:web]\n网页内容') as fetch:
+            await self.bridge._deepseek_reply_locked(self.record)
+        fetch.assert_called_once()
+        self.assertEqual(fetch.call_args.args[0], 'https://example.org/a?q=1')
+        self.assertIn('网页内容', self.bridge._deepseek_chat.call_args.args[0][-1]['content'])
+
+    async def test_model_cannot_invent_link_or_override_opt_out(self):
+        self.record.update(mentions_bot=True)
+        with patch.object(features, 'web_fetch') as fetch, patch.object(features, 'web_search') as search:
+            for text, name, args in [('你觉得呢', 'web_fetch', {'url': 'https://example.org'}),
+                                     ('不要联网，Python 是什么', 'web_search', {'query': 'Python'})]:
+                self.bridge._deepseek_chat.side_effect = [{'tool_calls': [{'id': 'a',
+                    'function': {'name': name, 'arguments': json.dumps(args)}}]}, {'content': '好'}]
+                await self.bridge._deepseek_reply_locked(dict(self.record, content=text))
+        fetch.assert_not_called()
+        search.assert_not_called()
+
+    async def test_explicit_vision_keeps_distinct_unarchived_images(self):
+        self.record.update(content='/tool see_image {"question":"OCR","image_indexes":[2]}',
+                           attachments=[{'url': 'https://qpic.cn/1'}, {'url': 'https://qpic.cn/2'}])
+        with patch.object(features, 'vision_configured', return_value=True), \
+                patch.object(features, '_vision_http_call', return_value=json.dumps(
+                    {'summary': '图片内容为测试', 'confidence': 0.98,
+                     'content_type': 'screenshot'})) as vision:
+            await self.bridge._deepseek_reply_locked(self.record)
+        vision.assert_called_once()
+        parts = vision.call_args.args[1]['messages'][0]['content']
+        self.assertEqual(parts[-1]['image_url']['url'], 'https://qpic.cn/2')
+        self.assertIn('图片内容为测试', self.bridge._deepseek_chat.call_args.args[0][-1]['content'])
+
+    async def test_no_implicit_or_disallowed_search(self):
+        with patch.object(features, 'web_search') as search:
+            for changes in ({'content': '帮我查一下'}, {'user_openid': ''},
+                            {'content': '/tool web_search {"query":1}'},
+                            {'content': '/tool web_search {"query":"  "}'}):
+                await self.bridge._deepseek_reply_locked(dict(self.record, **changes))
+            self.bridge.cfg['offline_safe'] = True
+            await self.bridge._deepseek_reply_locked(self.record)
+        search.assert_not_called()
+
+    async def test_command_not_superseded_by_followup(self):
+        self.bridge._deepseek_reply_locked = AsyncMock()
+        with patch.object(daemon, 'merge_superseded', return_value=True):
+            await self.bridge._deepseek_reply(self.record)
+        self.bridge._deepseek_reply_locked.assert_awaited_once_with(self.record)
+
+    async def test_private_search_survives_summary_timeout(self):
+        self.record.update(scene='c2c', group_openid='')
+        self.bridge.cfg['plugins']['web']['allowFrom'] = ['member']
+        self.bridge._deepseek_chat.side_effect = asyncio.TimeoutError()
+        with patch.object(features, 'web_search', return_value=json.dumps(
+                {'status': 'ok', 'results': [{'title': 'Python Docs'}]})) as search:
+            await self.bridge._deepseek_reply_locked(self.record)
+        search.assert_called_once()
+        self.assertIn('Python Docs', (daemon.OUTBOX / 'source.json').read_text())
+
+    async def test_private_wildcard_is_not_authorization(self):
+        self.record.update(scene='c2c', group_openid='')
+        with patch.object(features, 'web_search') as search:
+            await self.bridge._deepseek_reply_locked(self.record)
+        search.assert_not_called()
+        self.bridge._deepseek_chat.assert_not_awaited()
+        self.assertIn('未获得该工具的使用权限', (daemon.OUTBOX / 'source.json').read_text())
+
+    async def test_invalid_index_never_sends_first_image(self):
+        self.record.update(content='/tool see_image {"question":"OCR","image_indexes":[2]}',
+                           attachments=[{'url': 'https://qpic.cn/1'}])
+        with patch.object(features, 'vision_configured', return_value=True), \
+                patch.object(features, '_vision_http_call') as vision:
+            await self.bridge._deepseek_reply_locked(self.record)
+        vision.assert_not_called()
+        self.bridge._deepseek_chat.assert_not_awaited()
+        self.assertIn('图片序号无效', (daemon.OUTBOX / 'source.json').read_text())
+
+    async def test_pending_archive_failure_prevents_url_dispatch(self):
+        att = {'url': 'https://qpic.cn/1'}
+        self.record.update(content='/tool see_image {"question":"OCR"}', attachments=[att])
+
+        async def archive():
+            att['archive_status'] = 'failed'
+
+        self.bridge._image_tasks = {'source': asyncio.create_task(archive())}
+        with patch.object(features, 'vision_configured', return_value=True), \
+                patch.object(features, '_vision_http_call') as vision:
+            await self.bridge._deepseek_reply_locked(self.record)
+        vision.assert_not_called()
+        self.bridge._deepseek_chat.assert_not_awaited()
+        self.assertIn('图片下载失败', (daemon.OUTBOX / 'source.json').read_text())
+
+    def test_qq_image_proxy_requires_opt_in_and_exact_host(self):
+        host = 'multimedia.nt.qq.com.cn'
+        cfg = dict(media_allowed_hosts=[host], media_image_allow_fake_ip=True)
+        fake = [(2, 1, 6, '', ('198.18.1.2', 443))]
+        with patch('socket.getaddrinfo', return_value=fake) as dns, \
+                patch('public_transport.opener') as factory:
+            factory.return_value.open.return_value.__enter__.return_value.read.return_value = b'img'
+            url = 'https://' + host + '/pic'
+            archive = Mock()
+            archive.find.return_value = None
+            features.archive_image_url(archive, url, {'retention': 'long'}, cfg)
+            archive.store_bytes.assert_called_once()
+            self.assertEqual(factory.call_args.kwargs['fake_host'], host)
+            for bad in ('https://sub.' + host, 'http://' + host, 'https://' + host + ':8443'):
+                features.archive_image_url(archive, bad, {'retention': 'long'}, cfg)
+            with self.assertRaises(features.FetchError):
+                features.download_image_bytes(url, cfg)  # shared voice path stays strict
+            dns.return_value = fake + [(2, 1, 6, '', ('127.0.0.1', 443))]
+            features.archive_image_url(archive, url, {'retention': 'long'}, cfg)
+            dns.return_value = fake
+            cfg['media_image_allow_fake_ip'] = False
+            features.archive_image_url(archive, url, {'retention': 'long'}, cfg)
+            factory.assert_called_once()
+            self.assertEqual(archive.mark_failed.call_count, 5)
 
 
 class TestDaemonHelpers(unittest.TestCase):
@@ -39,6 +285,20 @@ class TestDaemonHelpers(unittest.TestCase):
             daemon.DEFAULT_CONFIG["memory_inject_low_trust_max"], 1)
         self.assertIn("web_allowed_hosts", daemon.DEFAULT_CONFIG)
         self.assertIn("web_search_allowed_hosts", daemon.DEFAULT_CONFIG)
+        self.assertEqual(daemon.DEFAULT_CONFIG["vision_model"],
+                         "Qwen/Qwen3.8-Flash-Next")
+        self.assertIn("multimedia.nt.qq.com.cn",
+                      daemon.DEFAULT_CONFIG["media_allowed_hosts"])
+
+    def test_plugin_config_is_an_object_and_survives_sanitize(self):
+        plugins = {'web': {'enabled': True, 'allowFrom': ['*']}}
+        cfg, errors = daemon.sanitize_config(
+            {'plugins': plugins}, daemon.DEFAULT_CONFIG)
+        self.assertEqual(errors, [])
+        self.assertEqual(cfg['plugins'], plugins)
+        _, errors = daemon.sanitize_config(
+            {'plugins': 'disabled'}, daemon.DEFAULT_CONFIG)
+        self.assertIn('plugins must be an object', errors)
 
     def test_stream_prefix_strips_cross_chunk_tag(self):
         full = "ok<qqbot-at-everyone />done"
