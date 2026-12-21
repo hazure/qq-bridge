@@ -17,6 +17,27 @@ class Policy(unittest.TestCase):
         policy['allowed_senders'] = []
         self.assertEqual(plugin_config(cfg, 'web')['allowFrom'], [])
 
+    def test_group_wildcard_vision_only(self):
+        reg = ToolRegistry()
+        cfg = {'plugins': {p: {'enabled': True, 'allowFrom': ['*']}
+                           for p in ('vision', 'web', 'memory')}}
+        for name, plugin in (('see_image', 'vision'),
+                             ('web_fetch', 'web'),
+                             ('memory_save', 'memory')):
+            reg.register(Tool(name, '', {'type': 'object'},
+                              AsyncMock(return_value='ok'), plugin=plugin))
+        ctx = ToolContext(cfg=cfg, sender='u', scene='group')
+        for name in ('see_image', 'web_fetch'):
+            ctx.approval = (name, {})
+            self.assertTrue(asyncio.run(reg.run_async(name, {}, ctx)).ok)
+        ctx.approval = ('memory_save', {})
+        self.assertFalse(asyncio.run(reg.run_async('memory_save', {}, ctx)).ok)
+        private = ToolContext(cfg=cfg, sender='u', scene='private')
+        private.approval = ('see_image', {})
+        self.assertFalse(asyncio.run(reg.run_async('see_image', {}, private)).ok)
+        cfg['plugins']['vision']['allowFrom'] = ['u']
+        self.assertTrue(asyncio.run(reg.run_async('see_image', {}, private)).ok)
+
     def test_dispatch(self):
         test_security.test_cve_dispatch()
         test_security.test_cve_injection()

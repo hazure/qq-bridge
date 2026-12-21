@@ -39,6 +39,10 @@ class TestDaemonHelpers(unittest.TestCase):
             daemon.DEFAULT_CONFIG["memory_inject_low_trust_max"], 1)
         self.assertIn("web_allowed_hosts", daemon.DEFAULT_CONFIG)
         self.assertIn("web_search_allowed_hosts", daemon.DEFAULT_CONFIG)
+        self.assertEqual(daemon.DEFAULT_CONFIG["vision_model"],
+                         "Qwen/Qwen3.8-Flash-Next")
+        self.assertIn("multimedia.nt.qq.com.cn",
+                      daemon.DEFAULT_CONFIG["media_allowed_hosts"])
 
     def test_plugin_config_is_an_object_and_survives_sanitize(self):
         plugins = {'web': {'enabled': True, 'allowFrom': ['*']}}
