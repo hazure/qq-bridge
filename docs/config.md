@@ -4,7 +4,7 @@
 
 ## 视觉
 
-`vision_api_base`+`vision_model` 默认 ModelScope Qwen2.5-VL，env `VISION_API_BASE`/`VISION_MODEL` 可覆盖，密钥只读 env `VISION_API_KEY`；没填 key 看图工具明确返回未启用。
+`vision_api_base`+`vision_model` 默认 ModelScope Qwen3.8-Flash-Next（视觉），env `VISION_API_BASE`/`VISION_MODEL` 可覆盖，密钥只读 env `VISION_API_KEY`；没填 key 看图工具明确返回未启用。
 
 ## 参数表（默认值）
 
@@ -315,7 +315,7 @@
 - `vision_max_per_hour` = `10`
 - `vision_min_confidence` = `0.6`
 - `vision_min_interval_s` = `60`
-- `vision_model` = `"Qwen/Qwen2.5-VL-72B-Instruct"`
+- `vision_model` = `"Qwen/Qwen3.8-Flash-Next"`
 - `vision_require_directed` = `true`
 - `vision_timeout_seconds` = `60`
 - `vision_tool_enabled` = `true`
@@ -334,7 +334,7 @@
 
 ### web_*
 
-- 临时开放：仓库配置 `plugins.web.enabled=true`、`allowFrom=["*"]` 只在群聊对有平台身份的用户开放 `web_fetch` / `web_search`，仍需明确发送 `/tool web_fetch {"url":"https://example.com"}`；普通聊天不授权。恢复限定账号时把 `*` 替换为具体发送者 OpenID；紧急停用设 `enabled=false`。已有部署使用共享 `config.json`，升级代码不会覆盖这份文件。
+- 临时开放：仓库配置 `plugins.web.enabled=true`、`plugins.vision.enabled=true`、`allowFrom=["*"]` 只在群聊对有平台身份的用户开放 `web_fetch` / `web_search`、`see_image`，仍需明确发送 `/tool web_fetch {"url":"https://example.com"}` 或 `/tool see_image {"question":"图里是什么"}`；普通聊天不授权。恢复限定账号时把 `*` 替换为具体发送者 OpenID；紧急停用设 `enabled=false`。已有部署使用共享 `config.json`，升级代码不会覆盖这份文件。
 - Web 的 `allowed_senders` 与 `allowFrom` 同义，同时设置时优先使用 `allowed_senders`。`/tool web_search {"query":"DeepSeek"}` 优先请求 DuckDuckGo Lite，空页、挑战或异常时最多回退一次 HTML 端点，无需 API Key。打开结果须另发命令。
 - `web_search_allowed_hosts` 默认含 `lite.duckduckgo.com`、`html.duckduckgo.com`。`web_fetch_allowed_hosts` 是已知站点名单，兼容 `web_allowed_hosts`。新键优先。
 - `web_fetch_initial_allow_any_public=true` 允许直接指定公网域名和公网 IP。关闭时首个请求查抓取名单。`web_search_follow_result_redirects=true` 允许用户选择 DuckDuckGo 包装链接。`web_follow_unknown_after_trusted` 默认为 `verify`，未知站外跳转先检查仿冒域名。`block` 禁止未知跳转，`allow` 允许并保留告警。任何模式都校验协议与地址。
@@ -354,9 +354,9 @@
 
 ## 安全相关开关（新增）
 
-工具默认关闭。启用示例：`"plugins":{"web":{"enabled":true,"allowFrom":["具体发送者 OpenID"]}}`，并开启对应功能开关。仅当前 QQ 消息整条为 `/tool web_search {"query":"示例"}` 时允许这一轮执行一次同名、同参数的调用。网页、OCR、记忆、模型和工具返回都不能追加授权。缺失或空名单、未知群管身份均拒绝。普通聊天不再自动调用工具。旧配置升级须显式授权；紧急关闭用 `plugins: {}`。
+工具默认关闭。启用示例：`"plugins":{"web":{"enabled":true,"allowFrom":["具体发送者 OpenID"]},"vision":{"enabled":true,"allowFrom":["具体发送者 OpenID"]}}`，并开启对应功能开关。`allowFrom=["*"]` 仅对群聊的 `web_fetch`/`web_search`/`see_image` 生效，私聊仍须列具体发送者 OpenID。仅当前 QQ 消息整条为 `/tool web_search {"query":"示例"}` 时允许这一轮执行一次同名、同参数的调用。网页、OCR、记忆、模型和工具返回都不能追加授权。缺失或空名单、未知群管身份均拒绝。普通聊天不再自动调用工具。旧配置升级须显式授权；紧急关闭用 `plugins: {}`。
 
-`media_allowed_hosts` 独立限制图片、语音及文件下载，空或未配置时禁用下载；语音和图片共用归档大小、超时上限且拒绝跳转。语音下载失败仍可使用 QQ 事件自带的识别文字。`action_allowlist` 只授权可信本机动作队列中的明确动作名，缺失或空数组时拒绝。不要对群成员开放队列写权限。模型不能通过 `send_media` 读取 state 中的业务数据。
+`media_allowed_hosts` 独立限制图片、语音及文件下载（默认含 `qpic.cn`、`multimedia.nt.qq.com`、`multimedia.nt.qq.com.cn`），空名单时禁用下载；语音和图片共用归档大小、超时上限且拒绝跳转。语音下载失败仍可使用 QQ 事件自带的识别文字。`action_allowlist` 只授权可信本机动作队列中的明确动作名，缺失或空数组时拒绝。不要对群成员开放队列写权限。模型不能通过 `send_media` 读取 state 中的业务数据。
 
 - `memory_model_write_enabled`（默认 `false`）：模型自主 `memory_save` 关闭；只有用户明确“记住…”会写入。开启后写入条目记为 `origin=model_self`、`trust_level=low`，注入/召回带 `[UNTRUSTED:memory]`。
 - `QQ_BRIDGE_BIND_HOST`（环境变量，默认 `127.0.0.1`）：健康/反馈 API 监听地址；仅在可信反向代理后设为 `0.0.0.0`。

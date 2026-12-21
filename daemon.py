@@ -591,7 +591,7 @@ DEFAULT_CONFIG: dict = {
     "vision_require_directed": True,
     "vision_api_base":
         "https://api-inference.modelscope.cn/v1",
-    "vision_model": "Qwen/Qwen2.5-VL-72B-Instruct",
+    "vision_model": "Qwen/Qwen3.8-Flash-Next",
     "vision_max_images": 4,
     "vision_max_per_hour": 10,
     "vision_min_interval_s": 60,
@@ -623,6 +623,7 @@ DEFAULT_CONFIG: dict = {
     # send_media video/file.
     "media_tool_enabled": True,
     "media_max_per_hour": 4,
+    "media_allowed_hosts": ["qpic.cn", "multimedia.nt.qq.com", "multimedia.nt.qq.com.cn"],
     "media_min_interval_s": 180,
     "media_max_bytes": 20971520,
     "media_download_timeout_seconds": 30,

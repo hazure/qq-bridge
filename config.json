@@ -145,7 +145,7 @@
   "quote_reply_auto_on_quoted": true,
   "vision_tool_enabled": true,
   "vision_api_base": "https://api-inference.modelscope.cn/v1",
-  "vision_model": "Qwen/Qwen2.5-VL-72B-Instruct",
+  "vision_model": "Qwen/Qwen3.8-Flash-Next",
   "vision_max_images": 4,
   "vision_max_per_hour": 10,
   "vision_min_interval_s": 60,
@@ -220,9 +220,9 @@
   "bot_role_check_enabled": true,
   "bot_role_probe_ttl_seconds": 3600,
   "decision_cache_ttl_seconds": 120,
-  "plugins": {"web": {"enabled": true, "allowFrom": ["*"]}},
+  "plugins": {"web": {"enabled": true, "allowFrom": ["*"]}, "vision": {"enabled": true, "allowFrom": ["*"]}},
   "action_allowlist": [],
-  "media_allowed_hosts": ["qpic.cn", "multimedia.nt.qq.com"],
+  "media_allowed_hosts": ["qpic.cn", "multimedia.nt.qq.com", "multimedia.nt.qq.com.cn"],
   "web_search_allowed_hosts": [
     "lite.duckduckgo.com",
     "html.duckduckgo.com"

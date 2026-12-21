@@ -2230,6 +2230,11 @@ def test_vision_media_members(tmp):
                 "members_tool_enabled", "members_list_max"):
         check(f"batch2 config {key}",
               key in cfg_file and f'"{key}"' in daemon_src)
+    check("batch2 media host allowlist includes qq cn",
+          "multimedia.nt.qq.com.cn" in cfg_file["media_allowed_hosts"])
+    check("batch2 vision wildcard config",
+          cfg_file["plugins"]["vision"] == {"enabled": True, "allowFrom": ["*"]}
+          and cfg_file["vision_model"] == "Qwen/Qwen3.8-Flash-Next")
     check("batch2 tools wired",
           "VISION_TOOLS" in daemon_src
           and "MEDIA_TOOLS" in daemon_src
