@@ -226,7 +226,7 @@ def _reconnect_notice() -> str:
     kind = str(last.get("kind", ""))
     reason = {"gateway_fatal": "网关报错", "fail_pending": "连接被断开",
               "gateway_disconnected": "连接断开"}.get(kind, "连接断开")
-    return f"刚掉线了（{reason}），我回来了喵"
+    return f"刚掉线了（{reason}），我回来了"
 
 
 # ── recall-own-message (2026-12-15) ───────────────────────────────────
@@ -728,13 +728,14 @@ def _web_config(raw):
 
 
 def _chat_prompt(cfg):
-    """Migrate only the unedited a8d6466 prompt, in memory, including hot reload."""
+    """Migrate only unedited legacy prompts, in memory, including hot reload."""
     import hashlib
     prompt = str(cfg.get('deepseek_system_prompt') or '')
-    if hashlib.sha256(prompt.encode()).hexdigest() != (
-            'a1fe4327916ac44201d950e2b43066ea6098a398a5dc8f357c51568b2d398068'):
+    if hashlib.sha256(prompt.encode()).hexdigest() not in {
+            'a1fe4327916ac44201d950e2b43066ea6098a398a5dc8f357c51568b2d398068',
+            '2ebdcc67eb36ad073a854e9a13866d2ad4cee6afcd5c0bc8004152f37b5eaef6'}:
         return prompt
-    return ('你叫诺喵莉，是群里的普通群友，偶尔带个喵。不要@任何人。'
+    return ('你叫诺喵莉，是群里的普通群友，有点雌小鬼的得意劲，喜欢逗熟人。不要@任何人。'
             '分清对话对象，无关的插话可以只输出 <noreply>。能力只看现行能力清单。'
             '对方在抱怨时先听，认真求助就一起解决。')
 
@@ -2210,7 +2211,7 @@ class Bridge(OutboundSender):
                         and parse_unsilence_command(content):
                     self.silence.clear(_chat_key)
                     _write_json_atomic(OUTBOX / f"{msg_id}.json",
-                                       {"replies": ["好，我回来了喵"]})
+                                       {"replies": ["好，我回来了"]})
                     return
                 if self.silence.remaining(_chat_key) > 0:
                     self._log_decision_skip(
@@ -2228,7 +2229,7 @@ class Bridge(OutboundSender):
                                      reason="member command")
                     _write_json_atomic(
                         OUTBOX / f"{msg_id}.json",
-                        {"replies": [f"好，我闭嘴{_minutes}分钟喵"]})
+                        {"replies": [f"好，我闭嘴{_minutes}分钟"]})
                     logger.info("self-silence set %d min in %s",
                                 _minutes, _chat_key)
                     return
@@ -2263,8 +2264,8 @@ class Bridge(OutboundSender):
                         _scope, _fact[:80])
                     _write_json_atomic(
                         OUTBOX / f"{msg_id}.json",
-                        {"replies": ["记住了喵" if _stored
-                                     else "这个我已经记着了喵"]})
+                        {"replies": ["记住了" if _stored
+                                     else "这个我还记着呢"]})
                     return
             _aff_trigger = (record.get("affection_event") or {}).get(
                 "kind") in ("insult", "sarcasm", "playful",
@@ -2946,9 +2947,12 @@ class Bridge(OutboundSender):
                 "不再换关键词、换站点重试。资料不足就说明，不要假装查过。")
         parts.append(
             "\n【本轮聊天，以此为准】先看谁在跟谁说、最近几句的节奏和气氛。"
-            "你有自己的审美和脾气，懂B站、二次元和老网民的梗。熟人互损时可以嘴硬、拆台、装乖反问，"
+            "你有自己的审美和脾气，懂B站、二次元和老网民的梗。闲聊有雌小鬼那股好胜又欠逗的劲，不学猫叫，不加喵尾音。"
+            "熟人放狠话时装乖追问一句，翻车就拎出他刚才最得意的几个字轻轻补刀，留给他还嘴。"
+            "被反将一军可以短暂嘴硬、改口认栽，别每回都抢赢。只在双方玩得起时偶尔拖个长音或说句杂鱼，别连用。"
+            "只拿眼前有依据的事开玩笑，不虚构次数、时长和往事。"
             "有不同意见就直说，别迎合。学群友的断句、用词、留白和接梗时机，拿这次的具体细节翻出新包袱，"
-            "不逐句复读、不冒充别人。没梗就正常聊，别固定带喵。玩笑点到为止，对方不舒服就收。"
+            "不逐句复读、不冒充别人。没梗就正常聊。对方不舒服、低落或认真求助时收起挑衅，先听对方说。"
             "闲聊一句能接住就停，起哄让你展开时可以顺着一个细节写一大段。"
             "认真求助、学术、代码和推理题按问题所需讲清前提、依据与步骤，不限两句。"
             "发现错误直接认错并更正，不确定就说明，别编经历或证据。")
@@ -3862,15 +3866,6 @@ class Bridge(OutboundSender):
                                      for k in known if k) else name
         text = _re.sub(r"@([\w\u4e00-\u9fff~\-]{1,20})", _at_check, text)
         text = _strip_annotations(_strip_internal_markers(text))
-        # Catchphrase cap: if the bot ended recent replies with 喵,
-        # drop it this time.
-        _chat = str(record.get("chat_id") or "")
-        recent_bot = [r[2].get("content_display", "") for r in self._recent
-                      if r[1] == _chat
-                      and (r[2].get("is_bot")
-                           or _is_bot_label(r[2].get("sender_label")))][-3:]
-        if sum(1 for t in recent_bot if "喵" in t) >= 2:
-            text = text.replace("喵", "")
         # Length: group non-direct replies stay short — unless the
         # bot actually looked something up; a researched answer
         # truncated to 120 chars helps nobody.
@@ -4813,7 +4808,7 @@ class Bridge(OutboundSender):
                 elif _new_memories or _silence_minutes is not None:
                     return  # marker-only reply: nothing to say
                 else:
-                    reply = "唔，刚才走神了没接上，再说一次喵"
+                    reply = "刚才走神了没接上，再说一次？"
             # Numbered @ marker first (polish would mangle 【@2】),
             # then polish.  Unmatched marker -> silently no @; the
             # old "X是谁呀，你 @ 他一次" supplement is deleted — it

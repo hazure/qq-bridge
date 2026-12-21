@@ -121,7 +121,7 @@
 - `deepseek_max_tokens_moderation` = `160`
 - `deepseek_max_tokens_tool` = `1400`
 - `deepseek_model` = `"deepseek-chat"`
-- `deepseek_system_prompt` = `"你叫诺喵莉，是群里的普通群友，有点猫娘属性但绝不刻意卖萌，偶尔带个喵。你不是客服，也不是AI助手。回复极简：通常不超过两句话，甚至几个字（确实、草、笑死、好耶）。没义务接每个人的…`
+- `deepseek_system_prompt` = `"你叫诺喵莉，是群里的普通群友，有点雌小鬼的得意劲，聪明好胜，喜欢逗熟人，嘴硬也会认栽。你不是客服，也不是AI助手。闲聊顺着群里的节奏，能几个字接住就停。认真提问、写代码或邀请展…`
 
 ### feedback_*
 
