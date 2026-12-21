@@ -45,6 +45,145 @@ class TestExplicitLookup(unittest.IsolatedAsyncioTestCase):
                            user_openid='member', msg_id='source',
                            content='<@BOT> /tool web_search {"query":"原始 关键词"}')
 
+    def context_bridge(self):
+        bridge = self.bridge
+        del bridge._build_generation_context, bridge._feature_prompt_suffix
+        bridge.cfg.update(identity_tracking_enabled=False, affection_enabled=False)
+        bridge.memories = features.MemoryStore(daemon.STATE)
+        self.record.update(content='今天又坐牢了', sender_label='甲', mentions_bot=True)
+        return bridge
+
+    def test_context_memory_is_local_and_bounded(self):
+        bridge = self.context_bridge()
+        for scope, text in [('user:member', '私聊专属约定'), ('group:other', '别群的事')]:
+            bridge.memories.add(scope, text, source='command')
+        for i in range(10):
+            bridge.memories.add('group:room', f'本群周末约定{i}', source='command')
+        group, _ = bridge._build_generation_context(self.record)
+        self.assertNotIn('私聊专属约定', group)
+        self.assertNotIn('别群的事', group)
+        self.assertGreater(group.count('本群周末约定'), 0)
+        self.assertLessEqual(group.count('本群周末约定'), 4)
+        private, _ = bridge._build_generation_context(dict(
+            self.record, scene='c2c', group_openid='', chat_id='member'))
+        self.assertIn('私聊专属约定', private)
+        self.assertNotIn('本群周末约定', private)
+
+    def test_group_style_requires_distinct_humans_and_survives_restart(self):
+        bridge = self.context_bridge()
+        entry = dict(sender_label='乙', sender_openid='second', content_display='我又坐牢了')
+        for change in ({'is_bot': True}, {'sender_openid': 'member'}, {'sender_openid': ''}):
+            record = dict(self.record, recent_context=[dict(entry, **change)])
+            bridge._build_generation_context(record)
+            self.assertFalse(bridge.memories.relevant_entries(['group:room'], ''))
+        bridge._build_generation_context(dict(self.record, recent_context=[entry]))
+        bridge.memories = features.MemoryStore(daemon.STATE)
+        context, _ = bridge._build_generation_context(dict(self.record, content='怎么又输了'))
+        self.assertIn('坐牢', context)
+        self.assertNotIn('我又坐牢了', context)
+        bridge.cfg['memory_enabled'] = False
+        self.assertNotIn('坐牢', bridge._build_generation_context(dict(
+            self.record, content='怎么又输了'))[0])
+
+    async def test_scoped_recall_once_no_marker_writeback(self):
+        bridge = self.context_bridge()
+        bridge.cfg['plugins']['memory'] = {'enabled': True, 'allowFrom': ['member']}
+        bridge.cfg['memory_model_write_enabled'] = True
+        bridge.memories.add('group:room', '周末团建', source='command')
+        bridge.memories.add('user:member', '周末私聊', source='command')
+        bridge._deepseek_chat.side_effect = [
+            {'tool_calls': [{'id': 'm', 'function': {'name': 'memory_recall',
+             'arguments': '{"query":"周末"}'}}]}, {'content': '团建啊\n[记住:错误回写]'}]
+        await bridge._deepseek_reply_locked(self.record)
+        first, last = bridge._deepseek_chat.await_args_list
+        names = {d['function']['name'] for d in first.kwargs['tools']}
+        self.assertIn('memory_recall', names)
+        self.assertNotIn('memory_update', names)
+        self.assertFalse(last.kwargs.get('tools'))
+        result = last.args[0][-1]['content']
+        self.assertIn('周末团建', result)
+        self.assertNotIn('周末私聊', result)
+        self.assertNotIn('错误回写', str(json.loads(bridge.memories.path.read_text())))
+
+    def test_style_duplicates_and_capacity_preserve_commitments(self):
+        bridge = self.context_bridge()
+        bridge.cfg['memory_max_items'] = 2
+        store = bridge.memories
+        store.add('group:room', '周末团建', source='command', max_items=2)
+        for i, phrase in enumerate(('这下成薯条了', '这下成薯条了', '又成猫饼了')):
+            entry = dict(sender_label='乙', sender_openid='second', content_display='啊' + phrase)
+            bridge._build_generation_context(dict(self.record, content='草' + phrase,
+                                                  recent_context=[entry], msg_id=str(i)))
+            rows = json.loads(store.path.read_text())['group:room']
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0]['text'], '周末团建')
+            self.assertIn(phrase, rows[1]['text'])
+            if i == 1:
+                self.assertEqual(rows[1]['source_msg_id'], '0')
+        store.add('group:room', '周一开会', source='command', max_items=2)
+        self.assertEqual([e['text'] for e in json.loads(store.path.read_text())['group:room']],
+                         ['周末团建', '周一开会'])
+
+    async def test_allowed_memory_save_binds_current_group(self):
+        bridge = self.context_bridge()
+        bridge.cfg['plugins']['memory'] = {'enabled': True, 'allowFrom': ['member']}
+        bridge.cfg['memory_model_write_enabled'] = True
+        self.record['content'] = '我平时爱喝乌龙茶'
+        bridge._deepseek_chat.side_effect = [
+            {'tool_calls': [{'id': 's', 'function': {'name': 'memory_save',
+             'arguments': '{"content":"甲爱喝乌龙茶"}'}}]}, {'content': '桃味的？'}]
+        await bridge._deepseek_reply_locked(self.record)
+        row, = json.loads(bridge.memories.path.read_text())['group:room']
+        self.assertEqual((row['text'], row['trust_level'], row['source_msg_id']),
+                         ('甲爱喝乌龙茶', 'low', 'source'))
+
+    def test_sent_opinions_and_mood_follow_the_conversation(self):
+        bridge = self.context_bridge()
+        bridge.cfg['affection_enabled'] = True
+        bridge._retractions.track_own_message('group', 'room', {'id': 'out'},
+                                              '我更喜欢手绘动画', source_msg_id='previous')
+        self.record.update(content='动画哪种好', affection_event={'kind': 'playful'})
+        bridge._build_generation_context(self.record)
+        self.record.pop('affection_event')
+        context, _ = bridge._build_generation_context(self.record)
+        self.assertIn('我更喜欢手绘动画', context)
+        self.assertIn('刚才在互相开玩笑', context)
+        bridge._retractions.pop_last_own_message('room')
+        context, _ = bridge._build_generation_context(dict(self.record, user_openid='other'))
+        self.assertNotIn('手绘动画', context)
+        self.assertNotIn('刚才在互相开玩笑', context)
+        with patch('daemon.time.monotonic', return_value=10**12):
+            self.assertNotIn('刚才在互相开玩笑', bridge._build_generation_context(self.record)[0])
+
+    def test_prompt_keeps_lookup_and_personality_with_legacy_markers(self):
+        bridge = self.context_bridge()
+        for prompt in ('[记住:内容]', '[禁言:10]',
+                       json.loads((ROOT / 'config.json').read_text())['deepseek_system_prompt']):
+            bridge.cfg['deepseek_system_prompt'] = prompt
+            suffix = bridge._feature_prompt_suffix(self.record)
+            self.assertIn('学术问题认真答', suffix)
+            self.assertIn('每轮先读', suffix)
+            self.assertIn('发现错误直接认错', suffix)
+            self.assertIn('现行能力清单', suffix)
+
+    def test_expand_only_when_needed(self):
+        bridge = self.context_bridge()
+        long = '这里要区分必要条件和充分条件。' * 16
+        for text in ('展开讲讲', '怎么证明这个结论', '给段代码看看'):
+            record = dict(self.record, mentions_bot=False, content=text)
+            self.assertEqual(bridge._polish_reply(long, record), long)
+        self.assertLess(len(bridge._polish_reply(long, dict(record, content='哦'))), len(long))
+
+    async def test_unlisted_sender_cannot_write_via_marker(self):
+        bridge = self.context_bridge()
+        bridge.cfg['memory_model_write_enabled'] = True
+        bridge.cfg['plugins']['memory'] = {'enabled': True, 'allowFrom': ['other']}
+        bridge._deepseek_chat.return_value = {'content': '行啊\n[记住:不应写入]'}
+        await bridge._deepseek_reply_locked(self.record)
+        self.assertFalse(bridge.memories.relevant_entries(['group:room'], ''))
+        self.assertFalse(any(d['function']['name'].startswith('memory_')
+                             for d in bridge._deepseek_chat.call_args.kwargs['tools']))
+
     async def test_search_precedes_model_and_cannot_repeat(self):
         self.bridge._deepseek_chat.return_value = {'tool_calls': [
             {'id': 'second', 'function': {'name': 'web_search', 'arguments': '{}'}}]}

@@ -121,7 +121,7 @@
 - `deepseek_max_tokens_moderation` = `160`
 - `deepseek_max_tokens_tool` = `1400`
 - `deepseek_model` = `"deepseek-chat"`
-- `deepseek_system_prompt` = `"你叫诺喵莉，是群里的普通群友，有点猫娘属性但绝不刻意卖萌，偶尔带个喵。你不是客服，也不是AI助手。回复极简：通常不超过两句话，甚至几个字（确实、草、笑死、好耶）。没义务接每个人的…`
+- `deepseek_system_prompt` = `"你叫诺喵莉，是群里的普通群友，有点雌小鬼的得意劲，聪明好胜，喜欢逗熟人，嘴硬也会认栽。你不是客服，也不是AI助手。闲聊顺着群里的节奏，能几个字接住就停。认真提问、写代码或邀请展…`
 
 ### feedback_*
 
@@ -190,12 +190,18 @@
 - `members_max_pages` = `3`
 - `members_tool_enabled` = `true`
 
+### 对话连续性
+
+同一会话按话题补充至多一条已发送的观点或承诺预览，复用发送记录中最近 20 条的前 60 字，撤回清理后不再从该记录提取。`memory_enabled` 关闭时不补充。好感度开启时，按会话和发言者保留短时语气提示，2 分钟后减弱，5 分钟后失效，道歉、认真求助时收敛。要求展开、推导或写代码时放开闲聊的 120 字裁剪。
+
 ### memory_*
 
 - `memory_bind_openid` = `true`
 - `memory_enabled` = `true`
-- `memory_inject_limit` = `8`
-- `memory_inject_recent` = `3`
+- `memory_inject_limit` = `4`，每轮仅取当前群或当前私聊的记忆。已有配置显式指定的数量优先。
+- `memory_inject_recent` = `1`，给最近的记忆预留一个位置。
+- `memory_group_style_enabled` = `true`，当前发言与最近 12 条上下文中另一名群友重复使用带语气特征的中文短语时，提取 3 至 8 字的片段作为低信任记忆。每轮最多一条，每群最多八条，容量不足时优先淘汰用语。关闭后停止新增，已有条目仍按记忆规则召回。
+- 普通对话可按需补查一次 `memory_recall`。需启用 `plugins.memory` 并将发送者明确列入 `allowFrom`。另开启 `memory_model_write_enabled` 才向模型提供 `memory_save`。未配置插件时仍自动选取记忆和学习群内用语。
 - `memory_inject_low_trust_max` = `2`（单次注入低信任记忆上限）
 - `memory_inject_low_trust_when_trusted` = `false`（默认有高信任命中时不注入低信任；仅当本轮无高信任命中时最多注入 N 条）
 - `memory_max_items` = `200`
@@ -365,7 +371,7 @@
 
 `media_allowed_hosts` 独立限制图片、语音及文件下载（默认含 `qpic.cn`、`multimedia.nt.qq.com`、`multimedia.nt.qq.com.cn`），空名单时禁用下载；语音和图片共用归档大小、超时上限且拒绝跳转。语音下载失败仍可使用 QQ 事件自带的识别文字。`action_allowlist` 只授权可信本机动作队列中的明确动作名，缺失或空数组时拒绝。不要对群成员开放队列写权限。模型不能通过 `send_media` 读取 state 中的业务数据。
 
-- `memory_model_write_enabled`（默认 `false`）：模型自主 `memory_save` 关闭；只有用户明确“记住…”会写入。开启后写入条目记为 `origin=model_self`、`trust_level=low`，注入/召回带 `[UNTRUSTED:memory]`。
+- `memory_model_write_enabled`（默认 `false`）：模型自主 `memory_save` 关闭；用户明确“记住…”仍可写入，群内用语由独立开关控制。旧版模型输出的记忆标记只清除，不写入。开启后写入条目记为 `origin=model_self`、`trust_level=low`，注入/召回带 `[UNTRUSTED:memory]`。
 - `QQ_BRIDGE_BIND_HOST`（环境变量，默认 `127.0.0.1`）：健康/反馈 API 监听地址；仅在可信反向代理后设为 `0.0.0.0`。
 - 撤回联动需要会话和来源消息 ID。旧记忆缺少信任元数据时按 `legacy_unknown`/`low` 处理；信任等级不能代替来源标识。
 - 更新器默认要求提交通过 `git verify-commit`；启用前请配置签名提交与 GitHub 分支保护（Require signed commits），失败告警写入 `state/UPDATE_ALERT` 需监控；临时例外 `VERIFY_SIGNATURES=0`。
