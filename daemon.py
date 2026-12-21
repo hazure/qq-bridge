@@ -854,8 +854,8 @@ _INT_KEYS = (
     "api_issue_email_max_per_hour",
     "api_issue_email_dedupe_minutes",
     "bot_role_probe_ttl_seconds", "decision_cache_ttl_seconds",
-              "plugins",
 )
+_DICT_KEYS = ("plugins",)
 _STR_KEYS = ("agent_name", "reply_backend", "deepseek_model",
              "web_follow_unknown_after_trusted", "web_untrusted_marker",
              "deepseek_system_prompt", "owner_name", "bot_name",
@@ -893,6 +893,10 @@ def sanitize_config(raw: dict, base: Optional[dict] = None) -> tuple:
         elif key in _INT_KEYS:
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 errors.append(f"{key} must be a number")
+                continue
+        elif key in _DICT_KEYS:
+            if not isinstance(value, dict):
+                errors.append(f"{key} must be an object")
                 continue
         elif key in _STR_KEYS:
             if not isinstance(value, str):
