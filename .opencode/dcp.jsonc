@@ -1,0 +1,11 @@
+{
+  "compress": {
+    "permission": "ask",
+    "protectedTools": ["bash", "read"]
+  },
+  "commands": { "protectedTools": ["bash", "read"] },
+  "strategies": {
+    "deduplication": { "protectedTools": ["bash", "read"] },
+    "purgeErrors": { "protectedTools": ["bash", "read"] }
+  }
+}
