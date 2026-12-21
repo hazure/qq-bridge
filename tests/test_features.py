@@ -665,7 +665,9 @@ def test_daemon_wiring():
     check("daemon suffix gates on 主动记",
           '"主动记" not in system' in daemon_src)
     check("memory_inject_recent wired",
-          cfg.get("memory_inject_recent") == 3
+          cfg.get("memory_inject_recent") == 1
+          and cfg.get("memory_inject_limit") == 4
+          and cfg.get("memory_group_style_enabled") is True
           and "memory_inject_recent" in daemon_src)
     # memory tools: config switch default on, daemon offers them
     # alongside web tools and dispatches through run_tool
@@ -1483,10 +1485,10 @@ def test_capability():
           "系统自动判" not in daemon_src
           and "能撤回违规成员的消息" not in daemon_src)
     # Lookup bias must reach a preserved live config: the web
-    # teaching sits before the [记住 early return, not after it.
+    # teaching sits before the [禁言: early return, not after it.
     check("web lookup bias before early return",
           daemon_src.index("不凭印象编")
-          < daemon_src.index('if "[记住" in system:')
+          < daemon_src.index('if "[禁言:" in system:')
           and "换关键词、换站点重试" in daemon_src
           and "学术问题认真答" in daemon_src)
     features_src = (root / "features.py").read_text(encoding="utf-8")

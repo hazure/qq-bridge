@@ -1621,6 +1621,14 @@ class MemoryStore:
         provenance = (str(source_chat_id or ""), str(source_msg_id or ""))
         if all(provenance) and json.dumps(provenance) in _source_marks(self.path.parent):
             return False
+        if source == 'group_style':
+            styles = [e for e in entries if e.get('source') == 'group_style']
+            if any(e['text'] == text and self._is_active(e) for e in styles):
+                return False
+            if len(styles) >= 8 or len(entries) >= max(1, int(max_items)):
+                if not styles:
+                    return False
+                entries.remove(styles[0])
         for e in entries:
             if not self._is_active(e):
                 continue
@@ -1687,11 +1695,14 @@ class MemoryStore:
             "union_openid": str(union_openid or ""),
             "nickname": str(nickname or "")[:40],
         })
-        data[scope] = entries[-max(1, int(max_items)):]
+        capacity = max(1, int(max_items))
+        if len(entries) > capacity:
+            # Chat mannerisms must never displace a normal memory.
+            entries.sort(key=lambda e: e.get('source') != 'group_style')
+        data[scope] = entries[-capacity:]
         _write_json_atomic(self.path, data)
         self.bump_stat("saves")
-        logger.info("memory stored in %s (%s) tags=%s: %s",
-                    scope, source or "-", merged_tags, text[:80])
+        logger.info("memory stored (origin=%s)", resolved_origin)
         return True
 
     @_memory_transaction
@@ -4160,8 +4171,7 @@ def run_memory_tool(name: str, arguments: dict, cfg: dict,
                                    or scopes.get("chat_id") or ""))
             label = "群记忆" if scope.startswith("group:") else "个人记忆"
             if saved:
-                logger.info("memory tool save %s: %s", scope,
-                            content[:80])
+                logger.info("memory tool saved")
                 bound = (f"，已绑定{speaker_label or '发言者'}"
                          f"（{openid_short(speaker_openid)}）"
                          if bind and speaker_openid else "")
@@ -4181,8 +4191,7 @@ def run_memory_tool(name: str, arguments: dict, cfg: dict,
             hits = store.search(
                 scope_list, query, limit=limit, tag=tag,
                 ttl_days=float(cfg.get("memory_ttl_days", 180)))
-            logger.info("memory tool recall query=%r tag=%r hits=%d",
-                        query[:80], tag, len(hits))
+            logger.info("memory tool recall hits=%d", len(hits))
             store.bump_stat("recall_hits" if hits else "recall_misses")
             if not hits:
                 if query or tag:
