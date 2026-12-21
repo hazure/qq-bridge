@@ -40,6 +40,16 @@ class TestDaemonHelpers(unittest.TestCase):
         self.assertIn("web_allowed_hosts", daemon.DEFAULT_CONFIG)
         self.assertIn("web_search_allowed_hosts", daemon.DEFAULT_CONFIG)
 
+    def test_plugin_config_is_an_object_and_survives_sanitize(self):
+        plugins = {'web': {'enabled': True, 'allowFrom': ['*']}}
+        cfg, errors = daemon.sanitize_config(
+            {'plugins': plugins}, daemon.DEFAULT_CONFIG)
+        self.assertEqual(errors, [])
+        self.assertEqual(cfg['plugins'], plugins)
+        _, errors = daemon.sanitize_config(
+            {'plugins': 'disabled'}, daemon.DEFAULT_CONFIG)
+        self.assertIn('plugins must be an object', errors)
+
     def test_stream_prefix_strips_cross_chunk_tag(self):
         full = "ok<qqbot-at-everyone />done"
         self.assertEqual(
