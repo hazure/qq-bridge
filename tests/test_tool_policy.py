@@ -61,6 +61,16 @@ class Policy(unittest.TestCase):
         self.assertIsNone(approved_call('/tool test {'))
         self.assertIsNone(approved_call('/tool test []'))
 
+    def test_tool_command_may_follow_leading_qq_mention(self):
+        raw = '<@BEE66B3F3F25C15922C48EBF9E91329B> /tool see_image {"question":"描述这张图片"}'
+        self.assertEqual(approved_call(raw), ('see_image', {'question': '描述这张图片'}))
+        self.assertEqual(approved_call('<@!BOT>/tool see_image {"question":"x"}'),
+                         ('see_image', {'question': 'x'}))
+        for bad in ('hello <@BOT> /tool see_image {}',
+                    '<@BOT> quoted /tool see_image {}',
+                    '<@BOT> /tool see_image {} extra'):
+            self.assertIsNone(approved_call(bad))
+
     def test_queue_capability(self):
         from outbound_sender import OutboundSender
         bridge = OutboundSender()

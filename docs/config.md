@@ -354,7 +354,7 @@
 
 ## 安全相关开关（新增）
 
-工具默认关闭。启用示例：`"plugins":{"web":{"enabled":true,"allowFrom":["具体发送者 OpenID"]},"vision":{"enabled":true,"allowFrom":["具体发送者 OpenID"]}}`，并开启对应功能开关。`allowFrom=["*"]` 仅对群聊的 `web_fetch`/`web_search`/`see_image` 生效，私聊仍须列具体发送者 OpenID。仅当前 QQ 消息整条为 `/tool web_search {"query":"示例"}` 时允许这一轮执行一次同名、同参数的调用。网页、OCR、记忆、模型和工具返回都不能追加授权。缺失或空名单、未知群管身份均拒绝。普通聊天不再自动调用工具。旧配置升级须显式授权；紧急关闭用 `plugins: {}`。
+工具默认关闭。启用示例：`"plugins":{"web":{"enabled":true,"allowFrom":["具体发送者 OpenID"]},"vision":{"enabled":true,"allowFrom":["具体发送者 OpenID"]}}`，并开启对应功能开关。`allowFrom=["*"]` 仅对群聊的 `web_fetch`/`web_search`/`see_image` 生效，私聊仍须列具体发送者 OpenID。仅当前 QQ 消息为 `/tool web_search {"query":"示例"}`（可带平台生成的 `<@机器人>` 前缀）时允许这一轮执行一次同名、同参数的调用。网页、OCR、记忆、模型和工具返回都不能追加授权。缺失或空名单、未知群管身份均拒绝。普通聊天不再自动调用工具。旧配置升级须显式授权；紧急关闭用 `plugins: {}`。
 
 `media_allowed_hosts` 独立限制图片、语音及文件下载（默认含 `qpic.cn`、`multimedia.nt.qq.com`、`multimedia.nt.qq.com.cn`），空名单时禁用下载；语音和图片共用归档大小、超时上限且拒绝跳转。语音下载失败仍可使用 QQ 事件自带的识别文字。`action_allowlist` 只授权可信本机动作队列中的明确动作名，缺失或空数组时拒绝。不要对群成员开放队列写权限。模型不能通过 `send_media` 读取 state 中的业务数据。
 

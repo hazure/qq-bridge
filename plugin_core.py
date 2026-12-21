@@ -11,6 +11,7 @@ import inspect
 import json
 import math
 import os
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Optional
@@ -20,9 +21,13 @@ GROUP_WILDCARD_TOOLS = {"web": frozenset({"web_fetch", "web_search"}),
                         "vision": frozenset({"see_image"})}
 
 
+_LEADING_QQ_MENTION = re.compile(r"^\s*(?:<@!?[0-9A-Za-z]+>\s*)+")
+
+
 def approved_call(text):
     """Parse only the original sender's complete, explicit request."""
-    parts = str(text or '').split(maxsplit=2)
+    text = _LEADING_QQ_MENTION.sub("", str(text or ""), count=1)
+    parts = text.split(maxsplit=2)
     if len(parts) != 3 or parts[0] != '/tool':
         return None
     try:
