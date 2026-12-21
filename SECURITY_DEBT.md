@@ -15,8 +15,7 @@ sensitive or adversarial groups; see README “安全与隐私” for the threat
 - State dirs 0700 / files 0600, startup permission enforcement + `umask 077`;
   logging redaction filter for secret values and bearer/`sk-` shapes;
   decision-backend subprocess env scrubbed of secret env vars.
-- Explicit web target allowlist (`web_allowed_hosts`, default common
-  knowledge/search domains; `run_web_tool` denies unlisted hosts).
+- DuckDuckGo endpoints are allowlisted. Explicit user fetches may reach public targets.
 - Health/API server binds `127.0.0.1` by default; set `QQ_BRIDGE_BIND_HOST`
   (e.g. `0.0.0.0`) only for a trusted reverse-proxy deployment.
 - Updater refuses unsigned commits (`git verify-commit`), CI Actions pinned
@@ -36,13 +35,31 @@ sensitive or adversarial groups; see README “安全与隐私” for the threat
 - Secret redaction uses exact registered secret values plus JSON/base64 forms
   and known credential shapes; long hashes are not rewritten. Filter errors
   are swallowed with a one-time stderr notice.
-- `web_allowed_hosts` (fetch) and `web_search_allowed_hosts` (search) are
-  separate fail-closed allowlists (empty = deny all); redirects re-check each
-  hop. In `offline_safe`, connector `/api/feedback*` GET/POST return 403;
+- `web_fetch_allowed_hosts` (legacy `web_allowed_hosts`) and `web_search_allowed_hosts`
+  control Fake-IP exceptions. Unknown cross-site redirects default to verification.
+  In `offline_safe`, connector `/api/feedback*` GET/POST return 403;
   `/api/status` remains local read-only. State permission enforcement is
   recursive (existing dirs 0700/files 0600).
 
+## Local Web smoke, 2026-12-21
+
+On Termux with proxy DNS, the authorized group-member dispatch returned
+parseable JSON for all four samples. `柚子社`, `萌娘百科 柚子社 角色列表`
+and `ゆずソフト` each returned `ok`, five Lite results, no fallback.
+`qq-bridge github` returned `blocked`, zero results, HTML fallback used.
+The historical six empty responses have no per-request evidence here.
+Moegirl's 柚子社 page, www.yuzu-soft.com and github.com/hazure/qq-bridge
+returned HTTP 200 with text. Wikipedia's Internet article returned 200
+but exceeded the byte limit. A simulated 429 stopped after one request.
+These samples do not measure production reliability or QQ delivery.
+
 ## Deferred / accepted
+
+- System DNS answers are filtered and pinned per hop. DoH is deferred. Public
+  address substitution remains possible. Fake-IP requires a trusted proxy.
+- Search results are text only. Opening a result requires a new explicit
+  command. Similarity warnings are heuristic. QQ link rendering and the
+  visibility of warnings still require manual verification on a real device.
 
 - Track daemon.py separately and exercise its call sites.
   1. M1 extracted `outbound_sender`. Mock transport tests cover stream, text,

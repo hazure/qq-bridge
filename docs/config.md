@@ -335,8 +335,13 @@
 ### web_*
 
 - 临时开放：仓库配置 `plugins.web.enabled=true`、`allowFrom=["*"]` 只在群聊对有平台身份的用户开放 `web_fetch` / `web_search`，仍需明确发送 `/tool web_fetch {"url":"https://example.com"}`；普通聊天不授权。恢复限定账号时把 `*` 替换为具体发送者 OpenID；紧急停用设 `enabled=false`。已有部署使用共享 `config.json`，升级代码不会覆盖这份文件。
-- `web_allow_proxy_fake_ip`：缺省 `false`，当前代理环境配置显式开启。只对 `web_fetch` 严格匹配 `web_allowed_hosts` 具体域名（不继承父域名）且全部解析为 `198.18.0.0/15` 的目标生效。仅在可信 Fake-IP 代理接管连接时开启。每次跳转和连接前复验；混合解析、字面 Fake-IP 不放行。搜索及媒体下载仍只接受公网解析。切回真实 DNS 后关闭此项。
+- Web 的 `allowed_senders` 与 `allowFrom` 同义，同时设置时优先使用 `allowed_senders`。`/tool web_search {"query":"DeepSeek"}` 优先请求 DuckDuckGo Lite，空页、挑战或异常时最多回退一次 HTML 端点，无需 API Key。打开结果须另发命令。
+- `web_search_allowed_hosts` 默认含 `lite.duckduckgo.com`、`html.duckduckgo.com`。`web_fetch_allowed_hosts` 是已知站点名单，兼容 `web_allowed_hosts`。新键优先。
+- `web_fetch_initial_allow_any_public=true` 允许直接指定公网域名和公网 IP。关闭时首个请求查抓取名单。`web_search_follow_result_redirects=true` 允许用户选择 DuckDuckGo 包装链接。`web_follow_unknown_after_trusted` 默认为 `verify`，未知站外跳转先检查仿冒域名。`block` 禁止未知跳转，`allow` 允许并保留告警。任何模式都校验协议与地址。
+- `web_allow_fake_ip_for_whitelist=true`（旧键 `web_allow_proxy_fake_ip`）。仅在可信代理环境使用，要求每跳域名精确命中对应名单且所有地址均在 `198.18.0.0/15`。媒体不适用。
+- `web_similar_domain_guard=true`（兼容 `web_hook_similar_domain_guard=true`），可疑最终域名在正文前告警。`web_untrusted_marker="[UNTRUSTED:web]"` 标明外部文本。
 - 群主可 @机器人发送 `诊断 web_fetch https://example.com`。仍走插件授权，执行 GET 到响应头，返回拒绝分类、跳转次数和 HTTP 状态，不转发正文或原始 URL。不要在群里发送带凭据的地址。
+- 搜索结果 URL 不会自动抓取。另发抓取命令时按用户输入处理。搜索状态为 `ok`、`empty`、`blocked`、`rate_limited`、`parse_error` 或 `network_error`。
 - `web_fetch_max_bytes` = `512000`
 - `web_fetch_max_chars` = `4000`
 - `web_search_max_chars` = `3000`
@@ -354,7 +359,6 @@
 `media_allowed_hosts` 独立限制图片、语音及文件下载，空或未配置时禁用下载；语音和图片共用归档大小、超时上限且拒绝跳转。语音下载失败仍可使用 QQ 事件自带的识别文字。`action_allowlist` 只授权可信本机动作队列中的明确动作名，缺失或空数组时拒绝。不要对群成员开放队列写权限。模型不能通过 `send_media` 读取 state 中的业务数据。
 
 - `memory_model_write_enabled`（默认 `false`）：模型自主 `memory_save` 关闭；只有用户明确“记住…”会写入。开启后写入条目记为 `origin=model_self`、`trust_level=low`，注入/召回带 `[UNTRUSTED:memory]`。
-- `web_allowed_hosts`：`web_fetch` 的目标域名白名单；`web_search_allowed_hosts`：`web_search` 搜索引擎域名白名单（两者独立，空列表表示全部拒绝）。
 - `QQ_BRIDGE_BIND_HOST`（环境变量，默认 `127.0.0.1`）：健康/反馈 API 监听地址；仅在可信反向代理后设为 `0.0.0.0`。
 - 撤回联动需要会话和来源消息 ID。旧记忆缺少信任元数据时按 `legacy_unknown`/`low` 处理；信任等级不能代替来源标识。
 - 更新器默认要求提交通过 `git verify-commit`；启用前请配置签名提交与 GitHub 分支保护（Require signed commits），失败告警写入 `state/UPDATE_ALERT` 需监控；临时例外 `VERIFY_SIGNATURES=0`。
@@ -363,11 +367,10 @@
 
 - 记忆注入：高信任记忆优先，低信任记忆受 `memory_inject_low_trust_max` 限制；默认 `memory_inject_low_trust_when_trusted=false`，即高信任命中时低信任记忆不注入。高信任命中定义：当轮相关记忆召回集合中只要存在 `trust_level=trusted` 的条目即算命中（没有额外分数阈值）；决策日志的 `memory_injection` 事件记录 `high_trust_hit`、`low_trust_injected_count`、`low_trust_skipped_due_to_trusted` 便于调参。
 - 每条回复独立计时。收到新片段时，若未闭合的平台标签超过 `stream_tag_hold_max_chars=64` 或已等待 `stream_tag_hold_timeout_seconds=2` 秒，删除起始括号。全角等兼容字符也参与检查。
-- `web_fetch_max_redirects=3` 允许跟随三次跳转，每跳重新校验白名单。超限拒绝并只记录限制值。短链接可能需要调高上限，先核对整条跳转链的域名。
+- `web_fetch_max_redirects=10` 允许跟随十次跳转。后续公网域名可跨名单，每跳仍校验 HTTP(S)、域名和全部解析结果。超限告警并返回 `too_many_redirects`。设为 0 禁止跟随。
 - 默认 `decisions_log_max_bytes=5000000`、`decisions_log_backups=2`。写入整批会超限时先轮转，再将整批写入新文件。如果单条本身就超过上限，该批直接追加并记录大小告警，下一批正常写入时再判断轮转。`.1` 和 `.2` 权限为 0600，按代数覆盖，无固定天数。
 - 在线心跳的 `decision_write_latency.p50_ms`、`p99_ms` 统计当前进程最近 256 次决策日志写盘耗时，含等待文件锁和轮转。单次达到 50 ms 时记录警告，不含 JSON 序列化和强制磁盘同步。
 - `FEEDBACK_API_TOKEN` 去掉首尾空白后至少 16 字符。升级前可在可信终端用 `openssl rand -hex 16` 生成并同步更新服务端和调用方。过短会禁用全部 `/api/*` 并提示重新生成，根路径和 `/health` 仍可访问。机器人在线模式由另外三项必需凭据决定。
-- `web_search_allowed_hosts` 限制的是发送搜索查询的目标搜索引擎域名（出站请求），不是搜索结果 URL 的域名；抓取结果 URL 仍需通过 `web_allowed_hosts`。两者配合：只配搜索白名单而不配抓取白名单时，搜索结果链接调用 `web_fetch` 仍会被拒绝；需要抓取结果站点时请把目标域名加入 `web_allowed_hosts`。
 - 记忆注入统计事件只在有记忆召回/注入时写入 `decisions.jsonl`；`decisions.jsonl` 按 `decisions_log_max_bytes` 自动轮转。
 - `/api/status` 在 offline_safe 下保持本地只读可访问并返回 `status=degraded`，`/api/feedback` 读写均 403。
 

@@ -1,5 +1,6 @@
 """Network-free Web policy tests through the registry, transport and QQ parser."""
 import io
+import ipaddress
 import json
 import socket
 import tempfile
@@ -50,13 +51,17 @@ class WebFetch(unittest.TestCase):
             dns.assert_not_called()
 
     def test_proxy_request_and_pinned_connection(self):
-        with patch('socket.getaddrinfo', return_value=addresses('198.19.2.3')), \
+        with patch('socket.getaddrinfo', return_value=addresses('198.19.2.3')) as dns, \
                 patch('public_transport.opener') as op, patch('socket.socket') as sock:
             op.return_value.open.return_value = response()
             self.assertIn('example body', self.fetch())
             grant = op.call_args.kwargs['fake_host']
             self.assertEqual(grant, 'example.com')
-            public_transport.connect(('example.com', 443), 5, None, fake_host=grant)
+            pinned = op.call_args.kwargs['pinned']
+            self.assertEqual(pinned, (('example.com', 443), (ipaddress.ip_address('198.19.2.3'),)))
+            sock.return_value.getpeername.return_value = ('198.19.2.3', 443)
+            public_transport.connect(('example.com', 443), 5, None, fake_host=grant, pinned=pinned)
+            dns.assert_called_once()
             sock.return_value.connect.assert_called_once_with(('198.19.2.3', 443))
             for host, allowed in [('example.com', None), ('other.example', grant)]:
                 with self.assertRaises(public_transport.DestinationError):
@@ -67,36 +72,58 @@ class WebFetch(unittest.TestCase):
         with patch('socket.getaddrinfo', return_value=addresses('198.18.0.1')), \
                 patch('public_transport.opener') as op:
             self.cfg['web_allow_proxy_fake_ip'] = False
-            self.assertIn('fake_ip_denied', self.fetch())
+            result = self.fetch()
+            self.assertIn('blocked_ip', result)
+            self.assertIn('fake_ip_denied', result)
             self.cfg['web_allow_proxy_fake_ip'] = True
             self.url = 'https://other.example/'
-            self.assertIn('allowlist', self.fetch())
+            self.assertIn('fake_ip_denied', self.fetch())
             self.url = 'https://sub.example.com/'
             self.assertIn('fake_ip_denied', self.fetch())
             for host in ('198.18.0.1', '0.0.0.0', '[::1]', '[::ffff:127.0.0.1]'):
                 self.cfg['web_allowed_hosts'] = [host.strip('[]')]
                 self.url = 'http://' + host
-                self.assertIn('工具调用失败', self.fetch())
+                self.assertIn('blocked_ip', self.fetch())
             op.assert_not_called()
 
     def test_redirect_and_changed_resolution(self):
         with patch('socket.getaddrinfo', return_value=addresses('198.18.2.3')) as dns, \
                 patch('public_transport.opener') as op:
             op.return_value.open.side_effect = [response('/next'), response('https://other.example')]
-            self.assertIn('allowlist', self.fetch())
+            self.assertIn('fake_ip_denied', self.fetch())
             self.assertEqual(op.return_value.open.call_count, 2)
             dns.return_value = addresses('198.18.2.3', '127.0.0.1')
             self.assertIn('fake_ip_denied', self.fetch())
-        with patch('socket.getaddrinfo', side_effect=[addresses('198.18.2.3'), addresses('10.0.0.1')]), \
-                patch('socket.socket') as sock:
-            self.assertIn('non-public', self.fetch())
-            sock.assert_not_called()
+        with patch('socket.getaddrinfo', side_effect=[addresses('198.18.2.3'), addresses('10.0.0.1')]) as dns, \
+                patch('public_transport.opener') as op:
+            op.return_value.open.return_value = response('/next')
+            self.assertIn('blocked_ip', self.fetch())
+            self.assertEqual(dns.call_count, 2)
+            op.return_value.open.assert_called_once()
+
+    def test_public_entry_and_cross_domain_pins(self):
+        self.url = 'https://article.example/start'
+        with patch('socket.getaddrinfo', side_effect=[addresses('1.1.1.1'), addresses('8.8.8.8')]) as dns, \
+                patch('public_transport.resolve_host', wraps=public_transport.resolve_host) as resolve, \
+                patch('public_transport.opener') as op:
+            op.return_value.open.side_effect = [response('https://cdn.example:8443/end'), response()]
+            self.assertIn('example body', self.fetch())
+            self.assertEqual([c.args[0] for c in resolve.call_args_list], ['article.example', 'cdn.example'])
+            self.assertEqual(dns.call_count, 2)
+            self.assertEqual([c.kwargs['pinned'] for c in op.call_args_list], [
+                (('article.example', 443), (ipaddress.ip_address('1.1.1.1'),)),
+                (('cdn.example', 8443), (ipaddress.ip_address('8.8.8.8'),))])
+            for call in op.call_args_list:
+                self.assertIsInstance(call.args[0], features._NoRedirect)
+                self.assertIsNone(call.kwargs['fake_host'])
 
     def test_owner_diagnostics(self):
+        self.cfg['web_fetch_max_redirects'] = 3
         def diag():
             return features.diagnose_web_fetch(self.url, self.cfg, 'u', 'owner')
         with patch('socket.getaddrinfo', return_value=[]) as dns, \
                 patch('public_transport.opener') as op, self.assertLogs(features.logger) as logs:
+            self.assertIn('dns_resolve_failed', self.fetch())
             self.assertIn('DNS', diag())
             dns.return_value = addresses('198.18.2.3')
             op.return_value.open.side_effect = [response('/next'), response()] + [response('/x') for _ in range(4)]

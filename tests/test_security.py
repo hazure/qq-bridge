@@ -10,6 +10,7 @@ import stat
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -149,34 +150,33 @@ def test_web_allowlist_and_scope_retract():
     except features.FetchError as exc:
         check("web allowlist blocks unlisted host",
               "allowlist" in str(exc))
+    search_hosts = {'lite.duckduckgo.com', 'html.duckduckgo.com'}
     check("default allowlists are explicit",
-          "moegirl.org.cn" in features.DEFAULT_WEB_ALLOWED_HOSTS
-          and "example.com" in features.DEFAULT_WEB_ALLOWED_HOSTS
-          and "bing.com" in features.DEFAULT_WEB_SEARCH_ALLOWED_HOSTS)
+          set(features.DEFAULT_WEB_SEARCH_ALLOWED_HOSTS) == search_hosts
+          and set(features.DEFAULT_WEB_ALLOWED_HOSTS) == search_hosts | {
+              'example.com', 'github.com', 'en.wikipedia.org',
+              'zh.moegirl.org.cn', 'www.yuzu-soft.com'})
     check("empty allowlist fails closed",
           features._host_allowed("example.com", []) is False
           and features._host_allowed("", features.DEFAULT_WEB_ALLOWED_HOSTS)
           is False)
-    old_resolver = features._host_is_public
-    features._host_is_public = lambda _host: True
-    try:
+    with patch('socket.getaddrinfo', return_value=[(2, 1, 6, '', ('1.1.1.1', 443))]):
         def _redirect(_req, timeout=None):
             raise urllib.error.HTTPError(
                 "https://example.com/", 302, "Found",
-                {"Location": "https://evil.example/x"}, None)
+                {"Location": "https://duckduckqo.com/x"}, None)
         try:
             features.web_fetch(
                 "https://example.com/", allowed_hosts=["example.com"],
                 opener=_redirect)
-            check("redirect hop re-checks allowlist", False)
+            check("redirect rejects lookalike", False)
         except features.FetchError as exc:
-            check("redirect hop re-checks allowlist",
-                  "allowlist" in str(exc) or "evil.example" in str(exc))
-        # Multi-hop chain: first hop stays on allowlist, second escapes it.
+            check("redirect rejects lookalike", 'suspicious_domain' in str(exc))
+        # A public cross-domain hop cannot grant access to a private address.
         hop_calls = []
         class _HopResp:
             status = 302
-            headers = {"Location": "https://example.com/next"}
+            headers = {"Location": "https://article.example/next"}
             def __enter__(self): return self
             def __exit__(self, *a): return False
             def read(self, n=-1): return b""
@@ -184,33 +184,29 @@ def test_web_allowlist_and_scope_retract():
             hop_calls.append(req.full_url)
             if "next" in req.full_url:
                 raise urllib.error.HTTPError(
-                    "https://example.com/next", 302, "Found",
-                    {"Location": "https://evil.example/end"}, None)
+                    req.full_url, 302, "Found",
+                    {"Location": "https://10.0.0.1/end"}, None)
             return _HopResp()
         try:
             features.web_fetch(
                 "https://example.com/start",
-                allowed_hosts=["example.com"], opener=_two_hop)
+                allowed_hosts=["example.com"], initial_allow_any_public=False, opener=_two_hop)
             check("multi-hop redirect validates every hop", False)
         except features.FetchError as exc:
             check("multi-hop redirect validates every hop",
-                  len(hop_calls) == 2 and "allowlist" in str(exc))
+                  hop_calls == ['https://example.com/start', 'https://article.example/next']
+                  and 'blocked_ip' in str(exc))
         denied = features.run_web_tool(
             "web_fetch", {"url": "https://example.com/"},
-            {"web_allowed_hosts": ["baidu.com"]})
+            {"web_allowed_hosts": ["baidu.com"], "web_fetch_initial_allow_any_public": False})
         check("run_web_tool fetch uses web_allowed_hosts",
-              "allowlist" in denied or "工具调用失败" in denied)
+              "allowlist" in denied)
         try:
             features._raw_fetch("https://example.com/", allowed_hosts=[])
             check("empty allowlist denies fetch", False)
         except features.FetchError as exc:
             check("empty allowlist denies fetch",
                   "allowlist" in str(exc))
-    except features.FetchError as exc:
-        check("empty allowlist denies fetch",
-              "allowlist" in str(exc))
-    finally:
-        features._host_is_public = old_resolver
     with tempfile.TemporaryDirectory() as tmp:
         state = Path(tmp)
         store = features.MemoryStore(state)
@@ -375,18 +371,14 @@ def test_behavior_injection_boundaries():
             return self
         def __exit__(self, *a):
             return False
-    old_resolver = features._host_is_public
-    features._host_is_public = lambda _host: True
     calls = []
-    try:
+    with patch('socket.getaddrinfo', return_value=[(2, 1, 6, '', ('1.1.1.1', 443))]):
         def _opener(req, timeout=None):
             calls.append(req.full_url)
             return _Resp(injection.encode("utf-8"))
         out = features.web_fetch(
             "https://example.com/page", allowed_hosts=["example.com"],
             opener=_opener)
-    finally:
-        features._host_is_public = old_resolver
     check("web tool result tagged untrusted and not executed",
           out.startswith("[UNTRUSTED:web]") and injection in out
           and calls == ["https://example.com/page"])
@@ -698,10 +690,7 @@ def test_latest_review_seams():
               target.exists() and (state / "decisions.jsonl.1").exists()
               and target.stat().st_size <= 300)
     # Third redirect hop is re-validated; exceeding max_redirects refuses.
-    import urllib.error
-    old_resolver = features._host_is_public
-    features._host_is_public = lambda _host: True
-    try:
+    with patch('socket.getaddrinfo', return_value=[(2, 1, 6, '', ('1.1.1.1', 443))]):
         calls = []
         class _R302:
             status = 302
@@ -717,16 +706,16 @@ def test_latest_review_seams():
             if req.full_url.endswith("/r2"):
                 return _R302("https://example.com/r3")
             if req.full_url.endswith("/r3"):
-                return _R302("https://evil.example/r4")
-            raise AssertionError("must not fetch unlisted third hop")
+                return _R302("https://192.168.1.1/r4")
+            raise AssertionError("must not fetch private third hop")
         try:
             features.web_fetch(
                 "https://example.com/r1", allowed_hosts=["example.com"],
                 opener=_three_hop)
-            check("third redirect hop re-validates allowlist", False)
+            check("third redirect hop blocks private address", False)
         except features.FetchError as exc:
-            check("third redirect hop re-validates allowlist",
-                  len(calls) == 3 and "allowlist" in str(exc))
+            check("third redirect hop blocks private address",
+                  len(calls) == 3 and "blocked_ip" in str(exc))
         def _loop_hop(req, timeout=None):
             return _R302("https://example.com/next")
         import unittest
@@ -738,11 +727,11 @@ def test_latest_review_seams():
                 check("max_redirects refuses instead of silently stopping", False)
             except features.FetchError as exc:
                 check("max_redirects refuses instead of silently stopping",
-                      "too many redirects" in str(exc))
+                      "too_many_redirects" in str(exc) and "too many redirects" in str(exc))
+        messages = '\n'.join(captured.output)
         check('redirect warning excludes URL and query',
-              captured.records[0].getMessage() == 'web_fetch refused: redirect limit=1')
-    finally:
-        features._host_is_public = old_resolver
+              'too_many_redirects' in messages and 'https://' not in messages
+              and 'private_sample' not in messages and '/start' not in messages)
     src_all = (ROOT / "bootstrap.py").read_text(encoding="utf-8")
     trend = (ROOT / "scripts" / "daemon_coverage_trend.py").read_text(
         encoding="utf-8")
@@ -832,30 +821,38 @@ def test_cve_injection():
 
 def test_cve_network():
     import socket, unittest, urllib.error
-    from unittest.mock import patch
     import public_transport
     case = unittest.TestCase()
     url = 'https://media.example/file'
     cfg = {'media_allowed_hosts':['media.example']}
-    for fn in (lambda: features.web_fetch(url, allowed_hosts=[]),
+    for fn in (lambda: features.web_fetch(url, allowed_hosts=[], initial_allow_any_public=False),
                lambda: features._raw_fetch(url, allowed_hosts=[]),
                lambda: features.download_image_bytes(url, {}),
                lambda: features.download_public_file(url, ROOT, {}, 'file')):
-        with case.assertRaisesRegex(features.FetchError, 'allowlist'):
+        with patch('socket.getaddrinfo') as dns, case.assertRaisesRegex(features.FetchError, 'allowlist'):
             fn()
+        dns.assert_not_called()
     check('41914 empty policies reject before DNS', True)
     def addr(ip):
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', (ip,443))]
-    for fn in (lambda: features.web_fetch(url, allowed_hosts=['media.example']),
-               lambda: features._raw_fetch(url, allowed_hosts=['media.example']),
+    with patch('socket.getaddrinfo', side_effect=[addr('1.1.1.1'), addr('127.0.0.1')]) as dns, patch.object(public_transport, 'opener') as op:
+        op.return_value.open.side_effect = OSError('offline')
+        with case.assertRaises((features.FetchError, OSError)):
+            features.web_fetch(url, allowed_hosts=['media.example'])
+        dns.assert_called_once()
+        destination, ips = op.call_args.kwargs['pinned']
+        check('62216 web fetch pins validated DNS answer',
+              destination == ('media.example', 443) and list(map(str, ips)) == ['1.1.1.1'])
+    for fn in (lambda: features._raw_fetch(url, allowed_hosts=['media.example']),
                lambda: features.download_image_bytes(url, cfg),
                lambda: features.download_public_file(url, ROOT, cfg, 'file')):
-        with patch('socket.getaddrinfo', side_effect=[addr('1.1.1.1'), addr('127.0.0.1')]), patch('socket.socket') as sock:
+        with patch('socket.getaddrinfo', side_effect=[addr('1.1.1.1'), addr('127.0.0.1')]) as dns, patch('socket.socket') as sock:
             with case.assertRaises((features.FetchError, OSError)):
                 fn()
+            case.assertEqual(dns.call_count, 2)
             sock.assert_not_called()
         check('62216 changed DNS rejected before socket', True)
-    with patch('features._host_is_public', return_value=True), patch.object(public_transport, 'opener') as op:
+    with patch('socket.getaddrinfo', return_value=addr('1.1.1.1')), patch.object(public_transport, 'opener') as op:
         op.return_value.open.side_effect = urllib.error.HTTPError(url,302,'redirect',{'Location':'https://other.example'}, None)
         with case.assertRaisesRegex(features.FetchError, 'allowlist'):
             features.download_public_file(url, ROOT, cfg, 'file')
