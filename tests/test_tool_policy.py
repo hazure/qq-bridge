@@ -8,6 +8,15 @@ from tests import test_security
 
 
 class Policy(unittest.TestCase):
+    def test_web_sender_alias(self):
+        from plugin_core import plugin_config
+        policy = {'enabled': True, 'allowed_senders': ['member'], 'allowFrom': ['*']}
+        cfg = {'plugins': {'web': policy, 'memory': policy}}
+        self.assertEqual(plugin_config(cfg, 'web')['allowFrom'], ['member'])
+        self.assertEqual(plugin_config(cfg, 'memory')['allowFrom'], ['*'])
+        policy['allowed_senders'] = []
+        self.assertEqual(plugin_config(cfg, 'web')['allowFrom'], [])
+
     def test_dispatch(self):
         test_security.test_cve_dispatch()
         test_security.test_cve_injection()

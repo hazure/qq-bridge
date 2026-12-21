@@ -130,6 +130,8 @@ def plugin_config(cfg: dict, plugin: str) -> dict:
     if isinstance(plugins, dict):
         sub = plugins.get(plugin)
         if isinstance(sub, dict):
+            if plugin == 'web' and 'allowed_senders' in sub:
+                return dict(sub, allowFrom=sub['allowed_senders'])
             return sub
     return {}
 
