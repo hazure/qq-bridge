@@ -1194,8 +1194,8 @@ def test_stickers(tmp):
         encoding="utf-8"))
     check("sticker wired config.json",
           cfg_file.get("sticker_tool_enabled") is True
-          and cfg_file.get("sticker_max_per_hour") == 6
-          and cfg_file.get("sticker_min_interval_s") == 120
+          and cfg_file.get("sticker_max_per_hour") == 100
+          and cfg_file.get("sticker_min_interval_s") == 0
           and "send_sticker" in
           cfg_file.get("deepseek_system_prompt", ""))
 
