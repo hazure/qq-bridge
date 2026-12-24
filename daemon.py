@@ -4394,6 +4394,7 @@ class Bridge(OutboundSender):
                     _bot_role_tools = self._bot_role_cached(
                         str(record.get("group_openid") or ""))
                 _approval = lookup or command
+                _offered_names = {_approval[0]} if _approval else set()
                 definitions = tool_definitions(self.cfg, _bot_role_tools, _scene_tools)
                 _tools = [d for d in definitions if _approval and d['function']['name'] == _approval[0]] or None
                 _memory_scopes = {}
@@ -4617,6 +4618,7 @@ class Bridge(OutboundSender):
                             and isinstance(allowed, list) and ('*' in allowed or record['user_openid'] in allowed)
                             and not re.search('别记|不要记|不许记|别存|忘掉', _lookup_text(record))):
                         offered.add('memory_recall')
+                        offered |= {'memory_update', 'memory_forget'}
                         if self.cfg.get('memory_model_write_enabled') is True and msg_id:
                             offered.add('memory_save')
                     if _lookup_text(record) and not re.search(r'https?://', _lookup_text(record), re.I):
@@ -4624,6 +4626,14 @@ class Bridge(OutboundSender):
                     if _vision_images and (_vision_context['directed'] or _image_relevant):
                         offered.add('see_image')
                         messages[0]['content'] += '\n本轮有可看的图片，涉及画面或追问图片细节时先用see_image。'
+                    # Action tools are offered every natural round so the
+                    # model can act on plain requests (sticker/voice/card/
+                    # reminder/...). Lookup/memory/vision stay gated above.
+                    offered |= {d['function']['name'] for d in definitions} - {
+                        'web_search', 'web_fetch', 'see_image',
+                        'memory_recall', 'memory_save',
+                        'memory_update', 'memory_forget'}
+                    _offered_names = offered
                     _tools = [d for d in definitions if d['function']['name'] in offered] or None
                     if _tools:
                         # Do not stream a speculative answer before a tool call.
@@ -4757,6 +4767,11 @@ class Bridge(OutboundSender):
                         except Exception:
                             _args = None
                         _grant, _approval = _approval, None
+                        if _grant is None and str(_fn.get("name") or "") in _offered_names:
+                            # Model chose a tool we offered this round:
+                            # that offer is the dispatch approval. Role,
+                            # enabled and allowFrom gates still re-check.
+                            _grant = (str(_fn.get("name") or ""), _args)
                         _tools = None
                         logger.info('tool dispatch: explicit_request=%s', bool(_grant))
                         _result = await asyncio.to_thread(

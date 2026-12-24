@@ -98,7 +98,7 @@ class TestExplicitLookup(unittest.IsolatedAsyncioTestCase):
         first, last = bridge._deepseek_chat.await_args_list
         names = {d['function']['name'] for d in first.kwargs['tools']}
         self.assertIn('memory_recall', names)
-        self.assertNotIn('memory_update', names)
+        self.assertIn('memory_update', names)  # allowed sender may update/forget
         self.assertFalse(last.kwargs.get('tools'))
         result = last.args[0][-1]['content']
         self.assertIn('周末团建', result)
