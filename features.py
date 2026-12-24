@@ -5730,8 +5730,17 @@ def download_public_file(url: str, dest_dir: Path, cfg: dict,
     # addresses); a non-empty list restricts to those domains. The
     # archive allowlist (media_allowed_hosts, QQ CDN) is separate.
     allowed = cfg.get('media_send_allowed_hosts') or None
-    current = validate_public_url(url, allowed_hosts=allowed)
-    opener = public_transport.opener(_NoRedirect())
+
+    def _validate(target):
+        # Fake-IP proxy DNS (198.18/15) is how the owner's network
+        # resolves; same opt-in pattern as image archive downloads.
+        host = urllib.parse.urlparse(target).hostname or ''
+        fake = host if cfg.get('media_send_allow_fake_ip') is True else None
+        return validate_public_url(
+            target, allowed_hosts=allowed or [host], fake_host=fake), fake
+
+    current, _fake = _validate(url)
+    opener = public_transport.opener(_NoRedirect(), fake_host=_fake)
     data = b""
     final_url = current
     limit = min(3, max(0, int(cfg.get('web_fetch_max_redirects', 3))))
@@ -5760,8 +5769,10 @@ def download_public_file(url: str, dest_dir: Path, cfg: dict,
                 if _hop >= limit:
                     logger.warning('media refused: redirect limit=%d', limit)
                     raise FetchError('too many redirects') from exc
-                current = validate_public_url(
-                    urllib.parse.urljoin(current, loc), allowed_hosts=allowed)
+                current, _fake = _validate(
+                    urllib.parse.urljoin(current, loc))
+                opener = public_transport.opener(
+                    _NoRedirect(), fake_host=_fake)
                 continue
             raise
     if not data:

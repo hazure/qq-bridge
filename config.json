@@ -235,6 +235,7 @@
   "action_allowlist": [],
   "media_allowed_hosts": ["qpic.cn", "multimedia.nt.qq.com", "multimedia.nt.qq.com.cn"],
   "media_send_allowed_hosts": [],
+  "media_send_allow_fake_ip": true,
   "web_search_allowed_hosts": [
     "lite.duckduckgo.com",
     "html.duckduckgo.com"
