@@ -3,40 +3,37 @@ import asyncio
 import unittest
 from unittest.mock import AsyncMock, Mock
 
-from plugin_core import ToolContext, ToolRegistry, Tool, approved_call
+from features import ToolContext, ToolTable, Tool, approved_call
 from tests import test_security
 
 
 class Policy(unittest.TestCase):
     def test_web_sender_alias(self):
-        from plugin_core import plugin_config
+        from features import tool_policy
         policy = {'enabled': True, 'allowed_senders': ['member'], 'allowFrom': ['*']}
-        cfg = {'plugins': {'web': policy, 'memory': policy}}
-        self.assertEqual(plugin_config(cfg, 'web')['allowFrom'], ['member'])
-        self.assertEqual(plugin_config(cfg, 'memory')['allowFrom'], ['*'])
+        cfg = {'tools': {'web': policy, 'memory': policy}}
+        self.assertEqual(tool_policy(cfg, 'web')['allowFrom'], ['member'])
+        self.assertEqual(tool_policy(cfg, 'memory')['allowFrom'], ['*'])
         policy['allowed_senders'] = []
-        self.assertEqual(plugin_config(cfg, 'web')['allowFrom'], [])
+        self.assertEqual(tool_policy(cfg, 'web')['allowFrom'], [])
 
-    def test_group_wildcard_vision_only(self):
-        reg = ToolRegistry()
-        cfg = {'plugins': {p: {'enabled': True, 'allowFrom': ['*']}
+    def test_wildcard_all_scenes_all_groups(self):
+        cfg = {'tools': {p: {'enabled': True, 'allowFrom': ['*']}
                            for p in ('vision', 'web', 'memory')}}
-        for name, plugin in (('see_image', 'vision'),
-                             ('web_fetch', 'web'),
-                             ('memory_save', 'memory')):
-            reg.register(Tool(name, '', {'type': 'object'},
-                              AsyncMock(return_value='ok'), plugin=plugin))
+        reg = ToolTable([Tool(name, '', {'type': 'object'},
+                              AsyncMock(return_value='ok'), group=group)
+                         for name, group in (('see_image', 'vision'),
+                                             ('web_fetch', 'web'),
+                                             ('memory_save', 'memory'))])
         ctx = ToolContext(cfg=cfg, sender='u', scene='group')
-        for name in ('see_image', 'web_fetch'):
+        for name in ('see_image', 'web_fetch', 'memory_save'):
             ctx.approval = (name, {})
             self.assertTrue(asyncio.run(reg.run_async(name, {}, ctx)).ok)
-        ctx.approval = ('memory_save', {})
-        self.assertFalse(asyncio.run(reg.run_async('memory_save', {}, ctx)).ok)
         private = ToolContext(cfg=cfg, sender='u', scene='private')
         private.approval = ('see_image', {})
-        self.assertFalse(asyncio.run(reg.run_async('see_image', {}, private)).ok)
-        cfg['plugins']['vision']['allowFrom'] = ['u']
         self.assertTrue(asyncio.run(reg.run_async('see_image', {}, private)).ok)
+        cfg['tools']['vision']['allowFrom'] = ['other']
+        self.assertFalse(asyncio.run(reg.run_async('see_image', {}, private)).ok)
 
     def test_dispatch(self):
         test_security.test_cve_dispatch()
@@ -46,9 +43,9 @@ class Policy(unittest.TestCase):
         schema = {'type':'object','required':['labels','count'], 'properties':{
             'labels': {'type':'array','items':{'type':'string','enum':['a','b']}},
             'count': {'type':'integer','minimum':1,'maximum':3}}}
-        reg = ToolRegistry()
-        tool = reg.register(Tool('test','',schema,AsyncMock(return_value='ok'),plugin='fixture'))
-        ctx = ToolContext(cfg={'plugins':{'fixture':{'enabled':True,'allowFrom':['u']}}}, sender='u')
+        tool = Tool('test','',schema,AsyncMock(return_value='ok'),group='fixture')
+        reg = ToolTable([tool])
+        ctx = ToolContext(cfg={'tools':{'fixture':{'enabled':True,'allowFrom':['u']}}}, sender='u')
         for args in ({}, {'labels':['a'],'count':True}, {'labels':['c'],'count':2},
                      {'labels':'a','count':1}, {'labels':[],'count':4}):
             ctx.approval = ('test', args)

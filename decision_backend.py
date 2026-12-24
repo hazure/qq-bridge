@@ -12,7 +12,7 @@ Priority at startup:
   3. ``rules_only``  deterministic alias/@/keyword rules (stdlib only)
 
 The selected backend name is written to state/runtime_mode.json (and
-state/decision_backend.json) for /api/status and every decision log
+state/decision_backend.json) for diagnostics and every decision log
 entry records it, so replay vs online differences stay visible.
 """
 from __future__ import annotations
@@ -246,7 +246,7 @@ class RulesBackend(DecisionBackend):
     """Pure-stdlib fallback: alias/@ detection + keyword thresholds.
 
     Keeps the bot usable without torch; explicitly named rules_only so
-    logs and /api/status never pretend the Laya model is running.
+    logs and diagnostics never pretend the Laya model is running.
     """
 
     name = "rules_only"
@@ -353,7 +353,7 @@ def select_backend(cfg: Optional[dict] = None, *, base: Path = BASE,
 
 def record_backend(state_dir: Path, name: str,
                    extra: Optional[dict] = None) -> None:
-    """Persist the active backend for /api/status and diagnostics."""
+    """Persist the active backend for diagnostics."""
     state_dir = Path(state_dir)
     state_dir.mkdir(parents=True, exist_ok=True)
     from features import _read_json, _write_json_atomic

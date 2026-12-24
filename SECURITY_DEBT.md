@@ -37,8 +37,7 @@ sensitive or adversarial groups; see README “安全与隐私” for the threat
   are swallowed with a one-time stderr notice.
 - `web_fetch_allowed_hosts` (legacy `web_allowed_hosts`) and `web_search_allowed_hosts`
   control Fake-IP exceptions. Unknown cross-site redirects default to verification.
-  In `offline_safe`, connector `/api/feedback*` GET/POST return 403;
-  `/api/status` remains local read-only. State permission enforcement is
+  The health port serves only the root liveness check. State permission enforcement is
   recursive (existing dirs 0700/files 0600).
 
 ## Local Web smoke, 2026-12-21

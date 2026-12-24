@@ -20,11 +20,10 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 import bootstrap  # noqa: E402
-from plugin_core import (Decision, JudgeContext, Tool, ToolContext,  # noqa: E402
-                         ToolRegistry, offline_safe_mode)
-from plugins import judge_chain, load_plugins  # noqa: E402
 from decision_backend import RulesBackend  # noqa: E402
-from features import ModerationDetector, tool_definitions  # noqa: E402
+from features import (ModerationDetector, Tool, ToolContext,  # noqa: E402
+                      ToolTable, offline_safe_mode, run_pre_judges,
+                      tool_definitions)
 
 
 class Recorder:
@@ -69,10 +68,9 @@ def scenario_normal_qa(cfg, target, aliases, threshold):
     recorder = Recorder()
     alias = aliases[0] if aliases else "机器人"
     ev = _event(f"{alias} 在吗", target)
-    chain = judge_chain().run("pre", JudgeContext(
-        record=ev, cfg=cfg,
-        extras={"mentions_others_blocked": False}))
-    assert chain.decision is not Decision.BLOCK, chain
+    verdict = run_pre_judges(ev, cfg, [],
+                             mentions_others_blocked=False)
+    assert not verdict.blocked, verdict
     backend = RulesBackend()
     resp = asyncio.run(backend.judge(ev["content_display"],
                                      threshold=threshold, cfg=cfg))
@@ -96,32 +94,30 @@ def scenario_insult_moderation(cfg, target):
 
 def scenario_mention_other(cfg, target):
     ev = _event("@other 你先来", target, mentions_others=True)
-    verdict = judge_chain().run("pre", JudgeContext(
-        record=ev, cfg=cfg,
-        extras={"mentions_others_blocked": True}))
-    assert verdict.decision is Decision.BLOCK
+    verdict = run_pre_judges(ev, cfg, [],
+                             mentions_others_blocked=True)
+    assert verdict.blocked
     assert verdict.reason == "mentions_others_not_bot"
     print("[ok] @other anti-interrupt blocks reply")
 
 
 def scenario_recall_permission(cfg, target):
-    registry = ToolRegistry()
     called = []
 
     def recall(args, ctx):
         called.append(True)
         return "recalled"
 
-    registry.register(Tool(
+    registry = ToolTable([Tool(
         name="recall_group", description="recall", parameters={},
-        run=recall, requires_role="admin", plugin="moderation"))
+        run=recall, requires_role="admin", group="moderation")])
     member = ToolContext(cfg=cfg, scene="group", chat_id=target,
                          bot_role="member")
     blocked = registry.run("recall_group", {}, member)
     assert not blocked.ok and "普通成员" in str(blocked)
     assert not called
     policy = {'enabled': True, 'allowFrom': ['fixture']}
-    admin = ToolContext(cfg=dict(cfg, plugins={'moderation': policy}), scene="group", chat_id=target,
+    admin = ToolContext(cfg=dict(cfg, tools={'moderation': policy}), scene="group", chat_id=target,
                         bot_role="admin", sender='fixture', member_role='admin', approval=('recall_group', {}))
     allowed = registry.run("recall_group", {}, admin)
     assert allowed.ok and called
@@ -134,7 +130,7 @@ def scenario_offline_boundary(cfg, target):
     os.environ["QQ_BRIDGE_OFFLINE_SAFE"] = "1"
     try:
         assert offline_safe_mode(cfg) is True
-        cfg = dict(cfg, plugins={p: {'enabled': True, 'allowFrom': ['fixture']} for p in ('web', 'memory')})
+        cfg = dict(cfg, tools={p: {'enabled': True, 'allowFrom': ['fixture']} for p in ('web', 'memory')})
         tools = {d["function"]["name"]
                  for d in tool_definitions(cfg, "admin", "group")}
         assert "web_search" not in tools and "web_fetch" not in tools
@@ -169,7 +165,6 @@ def main(argv=None):
     target = _require_test_target(cfg)
     aliases = [str(a) for a in cfg.get("bot_aliases") or [] if str(a)]
     threshold = float(cfg.get("local_decision_threshold", 0.3))
-    load_plugins(force=True)
     scenario_normal_qa(cfg, target, aliases, threshold)
     scenario_insult_moderation(cfg, target)
     scenario_mention_other(cfg, target)

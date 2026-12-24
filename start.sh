@@ -19,12 +19,13 @@ mkdir -p state logs inbox outbox events actions proactive done
 [ -f state/identities.json ] || echo '{}' > state/identities.json
 
 echo "[3/6] bridge venv (.venv)"
-[ -x .venv/bin/python ] || python3 -m venv .venv
+# A venv interrupted during ensurepip has python but no pip; recreate it.
+[ -x .venv/bin/pip ] || { rm -rf .venv; python3 -m venv .venv; }
 .venv/bin/pip install -q --upgrade pip
 .venv/bin/pip install -q -r requirements.txt
 
 echo "[4/6] decision venv (.venv-decision, torch CPU ~200MB)"
-[ -x .venv-decision/bin/python ] || python3 -m venv .venv-decision
+[ -x .venv-decision/bin/pip ] || { rm -rf .venv-decision; python3 -m venv .venv-decision; }
 .venv-decision/bin/pip install -q --upgrade pip || true
 # CPU-only torch wheel; without the extra index pip pulls CUDA build (GBs).
 # Platforms without a torch wheel (Termux ARM64) keep going: daemon selects

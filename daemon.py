@@ -106,7 +106,7 @@ from outbound_sender import OutboundSender, _sanitize_outbound
 from qqapi import QQApi
 from admin import AdminFacade, AdminServer, ensure_token
 from features import (
-    FEEDBACK_TOOLS, FeedbackStore, STICKER_TOOLS, StickerLibrary,
+    STICKER_TOOLS, StickerLibrary,
     VOICE_TOOLS, CARD_TOOLS,
     VISION_TOOLS, MEDIA_TOOLS, MEMBERS_TOOLS,
     REMINDER_TOOLS, ReminderStore,
@@ -140,9 +140,9 @@ from features import (
     SecretRedactionFilter, redact_secrets,
     secure_state_permissions, strip_platform_tags,
     tag_untrusted, limit_memory_injection, memory_injection_stats,
+    approved_call, run_pre_judges, tool_policy,
 )
 from decision_backend import RulesBackend, record_backend, select_backend
-from plugin_core import approved_call, plugin_config
 from retract_handler import PendingCleanup, RetractHandler, UncertainRecall
 
 BASE = Path(os.environ.get("QQ_BRIDGE_HOME", Path(__file__).resolve().parent))
@@ -301,6 +301,9 @@ def _record_disconnect(kind: str, detail: str = "") -> None:
 DEFAULT_CONFIG: dict = {
     # C2C senders allowed to reach the agent. Empty = binding mode.
     "allow_openids": [],
+    # True = any C2C sender may chat (block_openids still applies);
+    # allow_openids then only marks the owner (quick commands etc.).
+    "allow_all_c2c": False,
     # Group senders (member_openid) allowed to reach the agent.
     # Empty = every member of a group the bot sits in may talk to it.
     "allow_group_member_openids": [],
@@ -493,7 +496,7 @@ DEFAULT_CONFIG: dict = {
     "decision_cache_ttl_seconds": 120,
     "decisions_log_max_bytes": 5000000,
     "decisions_log_backups": 2,
-    "plugins": {},
+    "tools": {},
     # Context timestamps ([YYYY-MM-DD HH:MM] per message + current
     # time at the end of the dynamic context, never in the fixed
     # system prompt, so prefix cache survives).  Explicit zone,
@@ -501,17 +504,6 @@ DEFAULT_CONFIG: dict = {
     # zone itself via the set_timezone tool (per chat, persisted).
     "timezone_default": "Asia/Shanghai",
     "timezone_tool_enabled": True,
-    # Feedback to Muse (feature_feedback tool -> state/feedback.jsonl
-    # queue; Muse reads it on the daily check for the owner to
-    # approve — no inbound channel, so never real-time).  Hourly cap
-    # stops members spamming the queue through the bot.
-    "feedback_tool_enabled": True,
-    "feedback_max_per_hour": 5,
-    # Connector API on the health port for Muse to read the queue
-    # (GET /api/status, GET /api/feedback, POST /api/feedback/ack).
-    # Bearer token from env FEEDBACK_API_TOKEN; no token = API 403
-    # even when enabled.  app.py reads this switch from config.json.
-    "feedback_api_enabled": True,
     # Stickers (send-only): send_sticker tool queues one cat
     # reaction image into the current reply.  Repo stickers/ seeds
     # merge with state/stickers/ owner-dropped images.  Per-chat
@@ -531,8 +523,7 @@ DEFAULT_CONFIG: dict = {
     "context_window_keep": 8,
     "context_anchor_block": 8,
     # Cost ledger (2026-12-20): per-day/per-scene token accounting
-    # in state/usage_stats.json, exposed as usage_today on the
-    # connector /api/status.  Warn once a day when today's cache
+    # in state/usage_stats.json.  Warn once a day when today's cache
     # hit rate is under the floor with enough samples.
     "usage_ledger_enabled": True,
     "usage_ledger_retention_days": 31,
@@ -628,6 +619,8 @@ DEFAULT_CONFIG: dict = {
     "media_tool_enabled": True,
     "media_max_per_hour": 4,
     "media_allowed_hosts": ["qpic.cn", "multimedia.nt.qq.com", "multimedia.nt.qq.com.cn"],
+    "media_send_allowed_hosts": [],
+    "media_send_allow_fake_ip": False,
     "media_min_interval_s": 180,
     "media_max_bytes": 20971520,
     "media_download_timeout_seconds": 30,
@@ -697,7 +690,7 @@ DEFAULT_CONFIG: dict = {
     # official calls leave sanitized evidence in
     # state/api_issues.jsonl (source/timestamp/http_status/
     # category/error_body/request_id/trigger_context/model, no
-    # key, no full openid), separate from feature_feedback.
+    # key, no full openid).
     # DeepSeek entries dual-write legacy state/api_errors.jsonl.
     # Blame aimed at the API within the window of a recorded
     # DeepSeek service fault is acked, not defended; caller-side
@@ -758,8 +751,8 @@ _LIST_KEYS = ("allow_openids", "allow_group_member_openids", "block_openids",
               "api_issue_email_recipients",
               "api_issue_email_whitelist_extra",
               "web_allowed_hosts", "web_fetch_allowed_hosts", "web_search_allowed_hosts",
-              "media_allowed_hosts", "action_allowlist")
-_BOOL_KEYS = ("typing", "group_full_messages", "actions_enabled",
+              "media_allowed_hosts", "media_send_allowed_hosts", "action_allowlist")
+_BOOL_KEYS = ("allow_all_c2c", "typing", "group_full_messages", "actions_enabled",
               "proactive_enabled", "voice_asr", "quick_commands",
               "local_decision_enabled", "mentions_others_block",
               "memory_enabled", "memory_tools_enabled", "memory_group_style_enabled",
@@ -774,13 +767,12 @@ _BOOL_KEYS = ("typing", "group_full_messages", "actions_enabled",
               "decision_already_answered_enabled",
               "decision_silence_streak_enabled",
               "timezone_tool_enabled",
-              "feedback_tool_enabled", "feedback_api_enabled",
               "sticker_tool_enabled", "markdown_reply_enabled",
               "usage_ledger_enabled", "message_merge_enabled",
               "voice_tool_enabled", "card_tool_enabled",
               "quote_reply_enabled", "quote_reply_auto_on_quoted",
               "vision_tool_enabled", "vision_require_directed",
-              "media_archive_enabled", "media_image_allow_fake_ip",
+              "media_archive_enabled", "media_image_allow_fake_ip", "media_send_allow_fake_ip",
               "media_tool_enabled",
               "members_tool_enabled", "reminder_tool_enabled", "stream_reply_enabled",
               "bot_alias_dynamic_enabled",
@@ -820,7 +812,6 @@ _INT_KEYS = (
     "web_fetch_max_redirects",
     "web_search_max_results", "moderation_threshold",
     "moderation_cooldown_minutes", "moderation_max_per_hour",
-    "feedback_max_per_hour",
     "sticker_max_per_hour", "sticker_min_interval_s",
     "context_window_keep", "context_anchor_block",
     "usage_ledger_retention_days", "usage_cache_warn_rate",
@@ -873,7 +864,7 @@ _INT_KEYS = (
     "api_issue_email_dedupe_minutes",
     "bot_role_probe_ttl_seconds", "decision_cache_ttl_seconds",
 )
-_DICT_KEYS = ("plugins",)
+_DICT_KEYS = ("tools",)
 _STR_KEYS = ("agent_name", "reply_backend", "deepseek_model",
              "web_follow_unknown_after_trusted", "web_untrusted_marker",
              "deepseek_system_prompt", "owner_name", "bot_name",
@@ -894,6 +885,10 @@ def sanitize_config(raw: dict, base: Optional[dict] = None) -> tuple:
     for key, value in _web_config(raw).items():
         if key == 'web_hook_similar_domain_guard':
             continue
+        if key == 'plugins':
+            # Pre-monolith tool policy section; renamed to tools.
+            # Existing deployment configs keep working.
+            key = 'tools'
         if key == 'web_follow_unknown_after_trusted' and value not in ('verify', 'block', 'allow'):
             errors.append('web_follow_unknown_after_trusted must be verify, block or allow')
             continue
@@ -1159,6 +1154,10 @@ def _strip_internal_markers(text: str) -> str:
     # Bare 【昵称】 target markers leaked before (【小昭】); the only
     # bracket marker allowed through is 【补充】, split later.
     text = re.sub(r"【(?!补充】)[^】]{1,20}】", "", text)
+    # Model sometimes prefixes a bare null/None token (tool-result
+    # leakage); never let it reach the group.
+    text = re.sub(r"^(?:null|None|undefined)\s*(?=[^\s])", "",
+                  text.strip(), flags=re.I)
     return text.strip()
 
 
@@ -1448,7 +1447,6 @@ class Bridge(OutboundSender):
         self.memories = MemoryStore(STATE)
         self.silence = SilenceStore(STATE)
         self.timezones = TimezoneStore(STATE)
-        self.feedback = FeedbackStore(STATE)
         self.stickers = StickerLibrary(BASE / "stickers", STATE)
         self.reminders = ReminderStore(STATE)
         self.media_archive = MediaArchive(STATE)
@@ -1465,6 +1463,7 @@ class Bridge(OutboundSender):
         self._detector_key = None
         self.qq = QQApi(api, on_error=self._record_qq_error)
         self.started_at = time.time()
+        self._last_usage = None
         try:
             self._cfg_mtime = CONFIG_FILE.stat().st_mtime
         except OSError:
@@ -1766,12 +1765,13 @@ class Bridge(OutboundSender):
                 logger.info("c2c sender %s... is blocked; dropped", sender[:8])
                 return
             allow = [str(x) for x in self.cfg.get("allow_openids", [])]
-            if not allow:
-                await self._handle_unbound(sender, msg_id, content)
-                return
-            if sender not in allow:
-                logger.info("c2c sender %s... not in allowlist; dropped", sender[:8])
-                return
+            if not self.cfg.get("allow_all_c2c", False):
+                if not allow:
+                    await self._handle_unbound(sender, msg_id, content)
+                    return
+                if sender not in allow:
+                    logger.info("c2c sender %s... not in allowlist; dropped", sender[:8])
+                    return
         elif event.chat_scope == "group":
             allow_g = [str(x) for x in self.cfg.get("allow_group_member_openids", [])]
             if allow_g and sender not in allow_g:
@@ -1785,7 +1785,20 @@ class Bridge(OutboundSender):
             event.chat_scope == "c2c"
             and not attachments
             and self.cfg.get("quick_commands", True)
+            and sender in [str(x) for x in self.cfg.get("allow_openids", [])]
         ):
+            quick_text = self._quick_command_reply(content)
+        # /status also works in group for owner/admin, and in C2C
+        # for allowlisted senders (repo config may have empty
+        # allow_openids under allow_all_c2c).
+        if (quick_text is None and not attachments
+                and content.strip().lower() == "/status"
+                and self.cfg.get("quick_commands", True)
+                and (sender in [str(x) for x in
+                                self.cfg.get("allow_openids", [])]
+                     or normalize_member_role(
+                         author.get("member_role"))
+                     in ("owner", "admin"))):
             quick_text = self._quick_command_reply(content)
 
         target = INBOX / f"{msg_id}.json"
@@ -2154,8 +2167,11 @@ class Bridge(OutboundSender):
                     diagnose_web_fetch, diagnostic[1], self.cfg, sender,
                     record['sender_member_role'])
             _write_json_atomic(
-                OUTBOX / f"{msg_id}.json", {"replies": [quick_text]}
-            )
+                OUTBOX / f"{msg_id}.json",
+                {"replies": [quick_text],
+                 "markdown": bool(
+                     self.cfg.get("markdown_reply_enabled", True)
+                     and looks_like_markdown(quick_text))})
             logger.info("quick command answered by daemon for %s", msg_id)
             return
         if event.chat_scope == "c2c" and self.cfg["typing"]:
@@ -2834,21 +2850,6 @@ class Bridge(OutboundSender):
                 "的时区（timezone填IANA名如Asia/Tokyo或UTC偏移"
                 "如UTC+8，调回中国填Asia/Shanghai）；没人提就别"
                 "乱调，默认中国时区。回复里别提时间戳和工具。")
-        # Feedback tool: appended unless the configured prompt
-        # already teaches it; before the [记住 early return so old
-        # live configs gain it on update too.
-        if self.cfg.get("feedback_tool_enabled", True) \
-                and "feature_feedback" not in system:
-            parts.append(
-                "你能向维护你的Claude反馈：有人问你想要什么功能、"
-                "你发现自己缺某个工具/能力、做某事出错或做不到时，"
-                "自己调feature_feedback工具把需求说清楚（kind选"
-                "feature/bug/limitation，title一句话说清想要什么，"
-                "detail写什么场景需要、reason写为什么需要）。"
-                "反馈记进队列，Claude定期查看并转给主人审，批准了"
-                "才会做，不是实时直达：调完告诉对方已记下会转达"
-                "就行，不要承诺一定做，不要编造Claude本人已经"
-                "实时收到。普通闲聊不要乱调用，一件事只反馈一次。")
         # Stickers: appended unless the configured prompt already
         # teaches send_sticker; before the [记住 early return so
         # old live configs gain it on update too.
@@ -3660,23 +3661,18 @@ class Bridge(OutboundSender):
         threshold = effective_threshold(
             float(self.cfg.get("local_decision_threshold", 0.6)),
             _social, self.cfg)
-        # Judge chain (plugins): moderation signal, @-others
-        # block, already-answered, silence streak — priority
-        # ordered PreJudges, first BLOCK wins, deltas accumulate.
-        from plugin_core import Decision as _Decision, JudgeContext
-        from plugins import judge_chain as _judge_chain
-        _verdict = _judge_chain().run("pre", JudgeContext(
-            record=record, cfg=self.cfg, recent=_recent_flat,
-            extras={
-                "mentions_others_blocked":
-                    self._mentions_others_blocked(
-                        record, _textual_at_bot),
-                "silence_streak": self._silence_streak,
-                "chat_key": _chat_key,
-                "directed": _social["social"] == "directed",
-                "recv_ts": _t0,
-                "moderation_hit": record.get("moderation_hit"),
-            }))
+        # Pre-judges (fixed sequence): moderation signal,
+        # @-others block, already-answered, silence streak —
+        # first block wins, threshold deltas accumulate.
+        _verdict = run_pre_judges(
+            record, self.cfg, _recent_flat,
+            mentions_others_blocked=self._mentions_others_blocked(
+                record, _textual_at_bot),
+            silence_streak=self._silence_streak,
+            chat_key=_chat_key,
+            directed=_social["social"] == "directed",
+            recv_ts=_t0,
+            moderation_hit=record.get("moderation_hit"))
         _streak_pen = float(
             (_verdict.data.get("silence_streak") or {})
             .get("penalty") or 0)
@@ -3685,7 +3681,7 @@ class Bridge(OutboundSender):
         if _verdict.data.get("already_answered"):
             log["already_answered"] = \
                 _verdict.data["already_answered"]
-        if _verdict.decision is _Decision.BLOCK:
+        if _verdict.blocked:
             if _verdict.data.get("rule"):
                 log["rule"] = _verdict.data["rule"]
             if _verdict.path:
@@ -4055,6 +4051,8 @@ class Bridge(OutboundSender):
             raise RuntimeError(f"deepseek http {_resp.status_code}")
         _usage = _data.get("usage", {}) or {}
         _cache = cache_usage_summary(_usage)
+        self._last_usage = {"scene": scene, "usage": dict(_usage),
+                            "cache": dict(_cache), "at": time.time()}
         logger.info(
             "deepseek usage scene=%s: %s cache_hit_rate=%s "
             "cache_hit_tokens=%s cache_miss_tokens=%s",
@@ -4179,6 +4177,10 @@ class Bridge(OutboundSender):
                 scene, 0, f"{type(exc).__name__}: {exc}",
                 trigger_context=self._trigger_summary(messages))
             raise
+        if usage:
+            self._last_usage = {
+                "scene": scene, "usage": dict(usage),
+                "cache": cache_usage_summary(usage), "at": time.time()}
         if usage and self.cfg.get("usage_ledger_enabled", True):
             try:
                 self.usage_ledger.record(
@@ -4390,6 +4392,7 @@ class Bridge(OutboundSender):
                     _bot_role_tools = self._bot_role_cached(
                         str(record.get("group_openid") or ""))
                 _approval = lookup or command
+                _offered_names = {_approval[0]} if _approval else set()
                 definitions = tool_definitions(self.cfg, _bot_role_tools, _scene_tools)
                 _tools = [d for d in definitions if _approval and d['function']['name'] == _approval[0]] or None
                 _memory_scopes = {}
@@ -4412,18 +4415,6 @@ class Bridge(OutboundSender):
                     or record.get("user_openid") or "")
                 _memory_scopes["source_msg_id"] = str(
                     record.get("msg_id") or "")
-                # Feedback source (scene + speaker), injected by
-                # dispatch like the memory openid binding.
-                _feedback_context = {
-                    "scene": "group" if record.get("group_openid")
-                             else "private",
-                    "group_openid": str(
-                        record.get("group_openid") or ""),
-                    "speaker_label": _clean_label(
-                        record.get("sender_label")),
-                    "speaker_openid": str(
-                        record.get("user_openid") or ""),
-                }
                 # Sticker queue for this reply: scene/chat/silence
                 # injected here, the model only picks a mood.
                 _sticker_context = {
@@ -4608,18 +4599,31 @@ class Bridge(OutboundSender):
                     "web_tool_max_rounds", 3)))
                 if natural and not lookup and _max_rounds:
                     offered = set()
-                    allowed = plugin_config(self.cfg, 'memory').get('allowFrom')
+                    allowed = tool_policy(self.cfg, 'memory').get('allowFrom')
                     if (self._memory_scopes(record) and record.get('user_openid')
-                            and isinstance(allowed, list) and record['user_openid'] in allowed
-                            and not re.search('别记|不要记|不许记|别存|忘掉', _lookup_text(record))):
+                            and isinstance(allowed, list) and ('*' in allowed or record['user_openid'] in allowed)
+                            and not re.search('别记|不要记|不许记|别存', _lookup_text(record))):
                         offered.add('memory_recall')
-                        if self.cfg.get('memory_model_write_enabled') is True and msg_id:
+                        offered |= {'memory_update', 'memory_forget'}
+                        # An explicit forget request must reach
+                        # memory_forget, but must not invite a fresh save
+                        # of the thing being forgotten.
+                        if (self.cfg.get('memory_model_write_enabled') is True and msg_id
+                                and not re.search('忘掉|忘记|删掉|删除', _lookup_text(record))):
                             offered.add('memory_save')
                     if _lookup_text(record) and not re.search(r'https?://', _lookup_text(record), re.I):
                         offered.add('web_search')
                     if _vision_images and (_vision_context['directed'] or _image_relevant):
                         offered.add('see_image')
                         messages[0]['content'] += '\n本轮有可看的图片，涉及画面或追问图片细节时先用see_image。'
+                    # Action tools are offered every natural round so the
+                    # model can act on plain requests (sticker/voice/card/
+                    # reminder/...). Lookup/memory/vision stay gated above.
+                    offered |= {d['function']['name'] for d in definitions} - {
+                        'web_search', 'web_fetch', 'see_image',
+                        'memory_recall', 'memory_save',
+                        'memory_update', 'memory_forget'}
+                    _offered_names = offered
                     _tools = [d for d in definitions if d['function']['name'] in offered] or None
                     if _tools:
                         # Do not stream a speculative answer before a tool call.
@@ -4753,6 +4757,11 @@ class Bridge(OutboundSender):
                         except Exception:
                             _args = None
                         _grant, _approval = _approval, None
+                        if _grant is None and str(_fn.get("name") or "") in _offered_names:
+                            # Model chose a tool we offered this round:
+                            # that offer is the dispatch approval. Role,
+                            # enabled and allowFrom gates still re-check.
+                            _grant = (str(_fn.get("name") or ""), _args)
                         _tools = None
                         logger.info('tool dispatch: explicit_request=%s', bool(_grant))
                         _result = await asyncio.to_thread(
@@ -4760,7 +4769,6 @@ class Bridge(OutboundSender):
                             _args, self.cfg,
                             self.memories, _memory_scopes,
                             self.timezones, _chat,
-                            self.feedback, _feedback_context,
                             self.stickers, _sticker_context,
                             voice_context=_voice_context,
                             card_context=_card_context,
@@ -5044,20 +5052,76 @@ class Bridge(OutboundSender):
                 f"回复窗口 {int(self.cfg.get('reply_window_seconds', 600))}s"
                 f" · 正在输入 {typing} · 快捷命令 开"
             )
+        if low == "/status":
+            return self._status_report(uptime)
         if text in ("帮助", "命令") or low in ("help", "commands"):
             name = str(self.cfg.get("agent_name") or "Muse")
             return (
                 f"这几个词桥本身秒回，不用等 {name} 醒：\n"
                 "ping — 看桥活没活\n"
                 "状态 — 桥的运行状态\n"
+                "/status — 完整状态+上一条token用量+缓存命中率\n"
                 "帮助 — 这条说明\n"
                 f"其余消息都原样转给 {name} 本人。"
             )
         return None
 
+
+    def _status_report(self, uptime: str) -> str:
+        """Full status for /status, compact: QQ markdown body
+        font is client-fixed and large, so keep lines few and
+        dense instead of one field per line."""
+        gateway = "正常" if self.bot_openids else "未就绪"
+        backend = getattr(self.decision_backend, "name", "unknown")
+        pending = sum(
+            1 for p in INBOX.glob("*.json")
+            if not p.name.startswith("."))
+        lines = [
+            "**诺喵莉状态**",
+            f"运行 {uptime} · 网关{gateway} · {backend} · "
+            f"{self.cfg.get('deepseek_model')}",
+            f"待回复 {pending} 条 · 私聊"
+            f"{'所有人可聊' if self.cfg.get('allow_all_c2c') else '白名单'}"
+            f"（白名单 {len(self.cfg.get('allow_openids', []))} 人）",
+        ]
+        last = self._last_usage
+        if last:
+            u, c = last["usage"], last["cache"]
+            rate = c.get("cache_hit_rate")
+            ago = _fmt_uptime(time.time() - last["at"])
+            lines += [
+                f"**上一条**（{last['scene']} · {ago}前）",
+                f"输入 {u.get('prompt_tokens', '?')}"
+                f"（命中 {c.get('cache_hit_tokens', '?')}"
+                f"/未命中 {c.get('cache_miss_tokens', '?')}）"
+                f" · 输出 {u.get('completion_tokens', '?')}"
+                f" · 总计 {u.get('total_tokens', '?')}",
+                "缓存命中率 "
+                + (f"{rate:.1%}" if rate is not None else "无数据"),
+            ]
+        else:
+            lines += ["**上一条** 本次启动后还没调用过模型"]
+        try:
+            today = self.usage_ledger.today(
+                tz_spec=str(self.cfg.get("timezone_default")
+                            or "Asia/Shanghai"))
+            rate = today.get("cache_hit_rate")
+            lines += [
+                f"**今日** 调用 {today.get('calls', 0)} 次",
+                f"输入 {today.get('input_tokens', 0)}"
+                f"（命中 {today.get('cache_hit_tokens', 0)}"
+                f"/未命中 {today.get('cache_miss_tokens', 0)}）"
+                f" · 输出 {today.get('output_tokens', 0)}",
+                "缓存命中率 "
+                + (f"{rate:.1%}" if rate is not None else "无数据"),
+            ]
+        except Exception:
+            logger.debug("status today usage failed", exc_info=True)
+        return "\n".join(lines)
+
     async def _recall_last_own(self, record: dict) -> str:
         """Recall the bot's own most recent message in this chat.
-        Success is silent (the message disappearing is the feedback);
+        Success is silent (the message disappearing is the signal);
         failure gets one short honest reply instead of silence."""
         scene = str(record.get("scene") or "")
         chat_id = str(record.get("chat_id") or "")

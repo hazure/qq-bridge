@@ -43,13 +43,6 @@ Stickers   : send-only cat reaction images (send_sticker tool).
              unindexed files auto-discovered).  Rate-limited per
              chat, one per reply, queued into the outbox media
              parts.  No image recognition / viewing.
-Feedback   : state/feedback.jsonl queue via the feature_feedback
-             tool.  There is no inbound channel from the bridge host
-             to Muse, so feedback is NOT delivered in real time:
-             Muse reads the queue on the daily check, reports it to
-             the owner for approval, and only then is a feature
-             built / real-tested / uploaded.  Deduped by similar
-             title, rate-limited per hour.
 Affection  : state/affection.json per-openid affection/grudge
              ledger + decaying global mood.  Silent normally;
              directed insults/sarcasm trigger a clash reply
@@ -75,10 +68,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import hmac
 import html
+import inspect
 import ipaddress
 import logging
+import math
 import json
 import os
 import re
@@ -90,14 +84,13 @@ import urllib.parse as _urlparse
 import urllib.request
 import uuid
 import unicodedata
-from http.server import BaseHTTPRequestHandler
-from plugin_core import Tool, ToolContext, ToolRegistry
 import public_transport
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 logger = logging.getLogger("qq-bridge")
 
@@ -237,7 +230,7 @@ def moderation_reminder_fallback(label: str, recalled: bool,
 
 
 # ── capability list: single source of truth ──────────────────────────
-# Feedback fb-d9ffdb3d: the bot's self-description of her admin powers
+# The bot's self-description of her admin powers
 # drifted from the actual rules because capabilities were hand-written
 # in the config persona, the daemon suffix and the README separately.
 # This list is the ONE place capabilities are stated; the daemon
@@ -301,11 +294,6 @@ def capability_prompt(cfg: dict, bot_role: str = "unknown",
             "一次查不到换关键词或换站点重试，仍查不到才如实说"
             "没查到。学术问题认真答、答准，可以答长一点；"
             "纯闲聊和主观感受不用查")
-    if cfg.get("feedback_tool_enabled", True):
-        items.append(
-            "你能用feature_feedback工具向维护你的Claude反馈"
-            "想要的功能和遇到的问题（进队列定期转给主人审，"
-            "不是实时直达）")
     if cfg.get("sticker_tool_enabled", True):
         items.append(
             "你能用send_sticker工具发表情包图片（只发不看，"
@@ -384,10 +372,57 @@ def capability_prompt(cfg: dict, bot_role: str = "unknown",
             "问题只留日志走社区工单；没故障证据不乱认")
     if cfg.get("markdown_reply_enabled", True):
         items.append(
-            "你的回复可以带markdown排版（标题/加粗/列表/链接/"
-            "代码块），系统会自动按markdown卡片发送；普通闲聊"
-            "保持纯文本，不要硬排版")
-    return ("【现行能力清单】你能做什么、权限范围多大，一律以"
+            "你的回复可以带markdown排版，系统会自动按markdown"
+            "卡片发送；普通闲聊保持纯文本，不要硬排版。用"
+            "markdown时必须守QQ官方语法：分隔线用***不用---；"
+            "下划线加粗用__text__不用<u>标签；标题最多两级"
+            "（#和##），禁止###及以下；图片必须带尺寸"
+            "![描述 #宽px #高px](url)，没尺寸就别嵌图；"
+            "不要连续空行；禁止宽表格（超过3列），对比改用"
+            "「项目：值」列表；群聊单条控制在1500字符内，"
+            "超长主动拆成多条短段落。不要自己写@标签和"
+            "指令按钮标签，系统会丢弃。排版必须按QQ官方"
+            "markdown模板来：正文字号客户端写死且偏大，"
+            "所以行数要少、每行信息要密，字段合并同行用"
+            "「·」分隔；不用#标题（只会更大），小节标题用"
+            "**加粗**单独一行；列表用「- 」；不要一字段一行"
+            "把卡片撑得老长")
+    rules = (
+        "【工具调用铁律】上面每个工具都是真能执行的，不是摆设。"
+        "一、请求匹配某个工具的能力时，必须先调用工具再回复，"
+        "禁止只用文字答应、描述或假装完成：让发东西就调对应的"
+        "send_*工具，让查资料、记事、提醒、查成员、改时区、看图"
+        "就调清单里对应的工具。"
+        "二、没拿到工具的成功结果前，禁止说已发、已记下、已排好、"
+        "已删掉、查到了；工具返回失败就如实说，并换关键词、换链接、"
+        "换参数重试一次，仍失败才报告失败原因。"
+        "三、禁止没试就说发不了、做不到、没权限、工具不认。"
+        "参数自己生成补全，不要反问对方要你能自己填的东西："
+        "卡片自己填标题、描述、链接，没封面图先web_fetch页面找图，"
+        "找不到就无图发；发媒体自己判断kind是video还是file；"
+        "搜索自己拼关键词和URL，查不到换语言、换站点再查。"
+        "四、一句话里有多个意图就逐个调用、全部完成再统一回复；"
+        "工具结果与你的记忆或上下文冲突时，以工具结果为准。"
+        "五、纯闲聊不用硬调工具；但只要涉及事实核查、实际动作或"
+        "状态变更就必须调，不确定该不该调时就调。"
+        "六、调用后回复只简短确认结果，不复述工具过程、"
+        "不贴内部标记、不把工具返回原文整段复制出来。"
+        "【学术模式】对方说认真讲、要有依据、讲原理、为什么会这样，"
+        "或问题本身是学术、专业、需要严谨论证的，必须切换到学术"
+        "模式，不许用闲聊口吻随口答；切换后先上网查证再作答，"
+        "即使你自认知道答案也要查，依据"
+        "必须来自查证结果："
+        "先用一句话重述对方的约束（范围、版本、条件），再作答；"
+        "每个关键论断锚定依据位置，写明来自哪次搜索结果、哪个"
+        "页面或哪段原文，不泛泛说「研究表明」；标注依据类型："
+        "有查证证据、合理推断还是推测，推测不用确定语气；"
+        "绝不编造数值、引用、DOI、ID 和出处，数据不足就写"
+        "「基于现有上下文」；输出形状固定：一段概述加不超过"
+        "4个要点，固定骨架且必须排版：**结论**：一句话；**依据**：下面用「- 」列表列2到3条短句；**局限**：一句话；**下一步**：一句话。标签必须加粗、依据必须用列表，这样系统才会按卡片发送；"
+        "提出因果解释时说明什么结果会证伪它，并至少给一种替代"
+        "解释及为何排除或未排除；问题有歧义时列2到3种合理解释"
+        "并标注假设，不要只挑一个。闲聊不套这个格式。")
+    return (rules + "【现行能力清单】你能做什么、权限范围多大，一律以"
             "这一段为准；前面设定里与此冲突的旧说法（比如只能"
             "撤回自己消息、权限只有撤回自己）全部作废，不要再"
             "那样回答。被问起你的功能或权限时按这份清单如实说："
@@ -607,8 +642,8 @@ def cache_usage_summary(usage: dict) -> dict:
 
 # ── token usage ledger ───────────────────────────────────────────────
 # Cost accounting by day and scene (group / private / moderation /
-# tool rounds) so cache hit rate is a number Muse can read from
-# /api/status, not a grep over bridge.log.  DeepSeek reports
+# tool rounds) so cache hit rate is a number in
+# state/usage_stats.json, not a grep over bridge.log.  DeepSeek reports
 # prompt_cache_hit/miss_tokens; input = hit+miss when present, else
 # prompt_tokens.  Warn once per day when today's hit rate stays
 # under the configured floor with enough samples — that means some
@@ -2488,8 +2523,7 @@ def affection_query(text: str) -> bool:
 
 
 # ── API issue evidence (dual source) + ack （认账） ────────────────
-# feature_feedback is "what she wants / lacks" for Muse to review;
-# API faults are a different queue entirely: state/api_issues.jsonl
+# API faults land in state/api_issues.jsonl
 # holds sanitized evidence for the OWNER to forward to the provider
 # that actually broke — DeepSeek issues to api-service@deepseek.com
 # (x-request-id), QQ official issues to the QQ developer community
@@ -2621,8 +2655,7 @@ class ApiIssueLog:
     provider call, dual source — {source: deepseek|qq_official,
     timestamp (tz, to the second), at, scene/operation,
     http_status, category, error_body, request_id,
-    trigger_context, model}.  Separate from the feature_feedback
-    queue: feedback is what she wants, this is what broke.
+    trigger_context, model}.
     DeepSeek entries are dual-written to legacy
     state/api_errors.jsonl (old shape) for compat; recent_fault
     reads the new log and falls back to the legacy file."""
@@ -3936,7 +3969,7 @@ def diagnose_web_fetch(url, cfg, sender, member_role):
     ctx = ToolContext(cfg=cfg, scene='group', sender=sender, member_role=member_role,
                       approval=('web_fetch', args),
                       extras={'_tool_name': 'web_fetch', 'web_trace': trace})
-    result = tool_registry().run('web_fetch', args, ctx)
+    result = tool_table().run('web_fetch', args, ctx)
     if not result.ok:
         return str(result)
     reason = {
@@ -4263,276 +4296,6 @@ def run_memory_tool(name: str, arguments: dict, cfg: dict,
                         "先memory_recall确认id或关键词再删。")
             return f"已忘掉：{removed}"
         return f"未知工具：{name}"
-    except Exception as exc:
-        return f"工具调用失败：{exc}"
-
-
-# Feedback to Muse as a first-class built-in tool, same level as
-# web_search / memory_*: the model files feature wishes / bugs /
-# limitations it hits.  Honest plumbing: the bridge host has no
-# inbound channel to Muse, so entries land in state/feedback.jsonl
-# and Muse picks them up on the daily check for the owner to
-# approve — never pretend real-time delivery.
-FEEDBACK_KINDS = ("feature", "bug", "limitation")
-FEEDBACK_PRIORITIES = ("low", "normal", "high")
-
-FEEDBACK_TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "feature_feedback",
-            "description": "把想要的功能、遇到的bug、做不到的事反馈给"
-                           "维护你的Claude。有人问你想要什么功能、你"
-                           "缺工具/能力、出错或做不到时自己调用：kind"
-                           "选feature/bug/limitation，title一句话，detail"
-                           "写具体场景，reason写为什么需要。反馈进队列"
-                           "定期查看并转给主人审、批准才做，不是实时直达：不要"
-                           "承诺一定做、不要编造Claude已实时收到。调完"
-                           "告诉对方已记下会转达。闲聊别乱调，一件事"
-                           "只反馈一次。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "kind": {"type": "string",
-                             "enum": ["feature", "bug", "limitation"],
-                             "description": "feature=想要新功能；bug=出错了；limitation=做不到/缺能力"},
-                    "title": {"type": "string",
-                              "description": "一句话说清想要什么/出了什么问题，如「想要发猫猫表情包的功能」"},
-                    "detail": {"type": "string",
-                               "description": "具体场景：什么时候需要、希望怎么用、现在卡在哪"},
-                    "reason": {"type": "string",
-                               "description": "为什么需要这个，如「群友斗图我只能打字，接不上梗」"},
-                    "priority": {"type": "string",
-                                 "enum": ["low", "normal", "high"],
-                                 "description": "重要程度，默认normal；影响正常聊天才用high"},
-                },
-                "required": ["kind", "title", "detail", "reason"],
-            },
-        },
-    },
-]
-
-
-def _feedback_title_similar(a: str, b: str) -> bool:
-    """Similar feedback titles = same request.  Lower bar than
-    memory dedupe (titles are short: dropping 的 already drops
-    bigram Jaccard to ~0.73)."""
-    if not a or not b:
-        return False
-    if a == b:
-        return True
-    if min(len(a), len(b)) >= 4 and (a in b or b in a):
-        return True
-    ga = {a[i:i + 2] for i in range(len(a) - 1)}
-    gb = {b[i:i + 2] for i in range(len(b) - 1)}
-    if not ga or not gb:
-        return False
-    return len(ga & gb) / len(ga | gb) >= 0.6
-
-
-class FeedbackStore:
-    """state/feedback.jsonl: one JSON object per line.
-
-    Entry: {id, at, at_ts, kind, title, detail, reason, priority,
-    scene, group_openid_short, speaker_label, speaker_openid_short,
-    status} with status starting "new" (Muse / the owner flip it
-    when reviewed).  Source scene + speaker are injected by tool
-    dispatch, never typed by the model.  Deduped on similar title,
-    rate-limited per hour so members cannot spam the queue."""
-
-    def __init__(self, state_dir: Path) -> None:
-        self.state_dir = Path(state_dir)
-        self.path = self.state_dir / "feedback.jsonl"
-
-    def entries(self) -> list:
-        out = []
-        try:
-            lines = self.path.read_text(
-                encoding="utf-8").splitlines()
-        except OSError:
-            return out
-        for line in lines:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                entry = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(entry, dict):
-                out.append(entry)
-        return out
-
-    def add(self, kind: str, title: str, detail: str, reason: str,
-            priority: str = "normal", scene: str = "",
-            group_openid: str = "", speaker_label: str = "",
-            speaker_openid: str = "", max_per_hour: int = 5,
-            now: Optional[float] = None) -> tuple:
-        """Append one feedback entry.
-
-        Returns (status, entry): status is "recorded",
-        "duplicate" (entry = the existing similar one) or
-        "rate_limited" (entry = None)."""
-        now = time.time() if now is None else float(now)
-        # Serialise the whole check+append with ack()'s read+rewrite:
-        # otherwise an ack snapshot can replace away a just-appended row.
-        with _state_lock(self.path):
-            existing = self.entries()
-            norm = _norm_memory(title)
-            for entry in existing:
-                other = _norm_memory(str(entry.get("title") or ""))
-                if norm and _feedback_title_similar(norm, other):
-                    return "duplicate", entry
-            if max_per_hour and max_per_hour > 0:
-                recent = [e for e in existing
-                          if now - float(e.get("at_ts") or 0) < 3600]
-                if len(recent) >= int(max_per_hour):
-                    return "rate_limited", None
-            entry = {
-                "id": "fb-" + uuid.uuid4().hex[:8],
-                "at": datetime.fromtimestamp(
-                    now, timezone.utc).isoformat(),
-                "at_ts": now,
-                "kind": kind,
-                "title": title,
-                "detail": detail,
-                "reason": reason,
-                "priority": priority,
-                "scene": scene,
-                "group_openid_short": openid_short(group_openid),
-                "speaker_label": speaker_label,
-                "speaker_openid_short": openid_short(speaker_openid),
-                "status": "new",
-            }
-            self.state_dir.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        logger.info("feedback recorded %s [%s] %s",
-                    entry["id"], kind, title[:80])
-        return "recorded", entry
-
-    def query(self, since: str = "", status: str = "",
-              limit: int = 100) -> list:
-        """Entries filtered for the connector API.
-
-        ``since`` is either a feedback id (entries after it, file
-        order; unknown id returns everything so nothing is lost)
-        or a time (epoch seconds or ISO string, entries at/after
-        it).  ``status`` filters exact status when given."""
-        entries = self.entries()
-        since = str(since or "").strip()
-        if since:
-            ids = [str(e.get("id") or "") for e in entries]
-            if since in ids:
-                entries = entries[ids.index(since) + 1:]
-            else:
-                ts = None
-                try:
-                    ts = float(since)
-                except ValueError:
-                    moment = _coerce_moment(since)
-                    ts = moment.timestamp() if moment else None
-                if ts is not None:
-                    entries = [e for e in entries
-                               if float(e.get("at_ts") or 0) >= ts]
-        if status:
-            entries = [e for e in entries
-                       if str(e.get("status") or "new") == status]
-        limit = max(1, min(int(limit or 100), 200))
-        return entries[-limit:] if len(entries) > limit else entries
-
-    def ack(self, ids: list, status: str,
-            now: Optional[float] = None) -> tuple:
-        """Flip entries to seen/done/rejected (Muse processed
-        them, so they are not reported twice).  Rewrites the
-        jsonl atomically.  Returns (updated_ids, missing_ids)."""
-        if status not in ("seen", "done", "rejected"):
-            raise ValueError(f"bad ack status: {status}")
-        now = time.time() if now is None else float(now)
-        wanted = [str(i) for i in ids or []]
-        with _state_lock(self.path):
-            entries = self.entries()
-            updated, found = [], set()
-            for entry in entries:
-                if str(entry.get("id") or "") in wanted:
-                    entry["status"] = status
-                    entry["acked_at"] = datetime.fromtimestamp(
-                        now, timezone.utc).isoformat()
-                    updated.append(str(entry["id"]))
-                    found.add(str(entry["id"]))
-            if updated:
-                self.state_dir.mkdir(parents=True, exist_ok=True)
-                tmp = self.path.with_suffix(
-                    self.path.suffix + f".tmp{threading.get_ident()}")
-                tmp.write_text(
-                    "".join(json.dumps(e, ensure_ascii=False) + "\n"
-                            for e in entries), encoding="utf-8")
-                os.replace(tmp, self.path)
-        logger.info("feedback ack %s -> %s", updated, status)
-        missing = [i for i in wanted if i not in found]
-        return updated, missing
-
-    def counts(self) -> dict:
-        out = {"total": 0, "new": 0}
-        for entry in self.entries():
-            out["total"] += 1
-            if str(entry.get("status") or "new") == "new":
-                out["new"] += 1
-        return out
-
-
-def run_feedback_tool(name: str, arguments: dict, cfg: dict,
-                      store: FeedbackStore,
-                      context: Optional[dict] = None) -> str:
-    """Execute feature_feedback; explicit text back for the model
-    (recorded id / already recorded / rate-limited), no raise."""
-    context = context or {}
-    try:
-        if name != "feature_feedback":
-            return f"未知工具：{name}"
-        kind = str(arguments.get("kind") or "").strip()
-        if kind not in FEEDBACK_KINDS:
-            return (f"没记下：kind只能是feature/bug/limitation，"
-                    f"你给的是「{kind}」。想清楚是哪类再反馈。")
-        def _clean(key, limit):
-            return re.sub(r"\s+", " ",
-                          str(arguments.get(key) or "")
-                          ).strip()[:limit]
-        title = _clean("title", 80)
-        detail = _clean("detail", 1000)
-        reason = _clean("reason", 300)
-        if len(title) < 2:
-            return "没记下：title太短或为空，一句话说清想要什么再反馈。"
-        if not detail or not reason:
-            return ("没记下：detail（什么场景需要）和reason"
-                    "（为什么需要）都要写，Claude和主人要靠"
-                    "这些判断做不做。")
-        priority = str(arguments.get("priority")
-                       or "normal").strip()
-        if priority not in FEEDBACK_PRIORITIES:
-            priority = "normal"
-        max_per_hour = int(cfg.get("feedback_max_per_hour", 5))
-        status, entry = store.add(
-            kind, title, detail, reason, priority=priority,
-            scene=str(context.get("scene") or ""),
-            group_openid=str(context.get("group_openid") or ""),
-            speaker_label=str(context.get("speaker_label") or ""),
-            speaker_openid=str(context.get("speaker_openid") or ""),
-            max_per_hour=max_per_hour)
-        if status == "duplicate":
-            return (f"这条已经记录过了（编号{entry.get('id')}："
-                    f"「{entry.get('title')}」），不用重复反馈。"
-                    "告诉对方这条之前记过、还在队列里等审就行，"
-                    "不要承诺一定做。")
-        if status == "rate_limited":
-            return (f"没记下：这一小时反馈已经记满{max_per_hour}条"
-                    "了，防刷屏限频。告诉对方这条先没记上，"
-                    "过阵子再说，不要反复重试。")
-        return (f"已记录反馈编号{entry['id']}：「{title}」。"
-                "它进了反馈队列，Claude定期查看并转给主人审，"
-                "批准了才会做，不是实时直达。告诉对方已记下"
-                "会转达就行，不要承诺一定做，也不要说Claude"
-                "本人已经实时收到了。")
     except Exception as exc:
         return f"工具调用失败：{exc}"
 
@@ -5842,8 +5605,7 @@ def run_vision_tool(name: str, args: dict, cfg: dict,
     if not vision_configured(cfg):
         return ("视觉接口还没启用（没配端点/模型/密钥），你现在"
                 "确实看不到图片。如实告诉对方看不到，别编图里"
-                "有什么；可以让他描述一下，或者用"
-                "feature_feedback把想要看图这件事记下来。")
+                "有什么；可以让他描述一下。")
     max_images = max(1, int(cfg.get("vision_max_images") or 4))
     indexes = args.get('image_indexes', [1])
     if not isinstance(indexes, list) or not indexes or any(
@@ -6010,9 +5772,22 @@ def download_public_file(url: str, dest_dir: Path, cfg: dict,
     every redirect hop (same rules as web_fetch), size cap."""
     max_bytes = int(cfg.get("media_max_bytes") or 20 * 1024 * 1024)
     timeout = float(cfg.get("media_download_timeout_seconds") or 30)
-    allowed = cfg.get('media_allowed_hosts') or []
-    current = validate_public_url(url, allowed_hosts=allowed)
-    opener = public_transport.opener(_NoRedirect())
+    # send_media downloads: empty media_send_allowed_hosts means any
+    # public host (validate_public_url still blocks private/reserved
+    # addresses); a non-empty list restricts to those domains. The
+    # archive allowlist (media_allowed_hosts, QQ CDN) is separate.
+    allowed = cfg.get('media_send_allowed_hosts') or None
+
+    def _validate(target):
+        # Fake-IP proxy DNS (198.18/15) is how the owner's network
+        # resolves; same opt-in pattern as image archive downloads.
+        host = urllib.parse.urlparse(target).hostname or ''
+        fake = host if cfg.get('media_send_allow_fake_ip') is True else None
+        return validate_public_url(
+            target, allowed_hosts=allowed or [host], fake_host=fake), fake
+
+    current, _fake = _validate(url)
+    opener = public_transport.opener(_NoRedirect(), fake_host=_fake)
     data = b""
     final_url = current
     limit = min(3, max(0, int(cfg.get('web_fetch_max_redirects', 3))))
@@ -6041,8 +5816,10 @@ def download_public_file(url: str, dest_dir: Path, cfg: dict,
                 if _hop >= limit:
                     logger.warning('media refused: redirect limit=%d', limit)
                     raise FetchError('too many redirects') from exc
-                current = validate_public_url(
-                    urllib.parse.urljoin(current, loc), allowed_hosts=allowed)
+                current, _fake = _validate(
+                    urllib.parse.urljoin(current, loc))
+                opener = public_transport.opener(
+                    _NoRedirect(), fake_host=_fake)
                 continue
             raise
     if not data:
@@ -6090,6 +5867,8 @@ def run_media_tool(name: str, args: dict, cfg: dict,
                 source, Path(context.get("state_dir") or ".")
                 / "media", cfg, kind)
         except Exception as exc:
+            logger.warning('media download failed kind=%s err=%s',
+                           kind, str(exc)[:160])
             return (f"下载失败（{str(exc)[:120]}），没发成。"
                     f"把链接直接发给对方：{source}")
         path = str(dest)
@@ -6117,6 +5896,7 @@ def run_media_tool(name: str, args: dict, cfg: dict,
         fallback = caption or f"[{kind}文件发送失败]"
     pending.append({"kind": kind, "path": path, "text": caption,
                     "fallback_text": fallback})
+    logger.info('media queued kind=%s path=%s', kind, path)
     limiter.record(str(context.get("chat_id") or ""))
     return (f"已排队发送{kind}，会随你这条回复发出去。"
             "回复正文简短配一句就行，别重复贴链接。")
@@ -6568,259 +6348,233 @@ def stream_safe_prefix(raw, holdback=40, *, max_tag_hold: int = 64,
     return text[:-holdback].rstrip()
 
 
-# ── feedback connector API (read-mostly, for Muse) ───────────────────
-# Served by app.py on the health port (8000); Altare Network maps an
-# extra port + HTTPS domain onto it.  Bearer token from env
-# FEEDBACK_API_TOKEN; no token (or feedback_api_enabled=false) ->
-# every /api/* route is 403, health root stays as before.  Only
-# status/feedback data leaves; never config or secrets.
+# ── built-in tool dispatch (monolith: fixed table, no plugins) ─────
+# Every capability ships in this file and is wired directly into
+# _tool_handlers() below.  There is no registration API, no loader
+# and no extension point: adding a tool means editing this codebase.
+# Permission still lives in dispatch, not the prompt: the model can
+# hallucinate a call, so role/enabled/allowFrom/approval are all
+# re-checked here before any handler runs.
 
-FEEDBACK_API_MAX_BODY = 16384
-FEEDBACK_API_RATE_PER_MINUTE = 60
+ROLE_RANK = {"member": 0, "admin": 1, "owner": 2}
+# allowFrom=["*"] in a tool group's policy means any sender may use
+# that group's tools, in group chat and in private chat alike. The
+# wildcard is opt-in per group via config; groups without it still
+# require the sender's openid to be listed explicitly.
+# Tool groups doing network/QQ outbound I/O must not even appear in
+# the model tool list while offline_safe is active.
+OFFLINE_BLOCKED_GROUPS = frozenset({
+    "web", "vision", "voice", "media", "members",
+})
+
+_LEADING_QQ_MENTION = re.compile(r"^\s*(?:<@!?[0-9A-Za-z]+>\s*)+")
 
 
-def detect_bridge_version(state_dir: Path) -> str:
-    """Best-effort running commit: updater state, then release dir
-    name (releases/<short-commit> is the cwd under the updater)."""
-    state = _read_json(Path(state_dir) / "update_state.json", {})
-    if isinstance(state, dict) and state.get("current"):
-        return str(state["current"])[:40]
-    name = Path.cwd().name
-    if re.fullmatch(r"[0-9a-f]{7,40}", name):
-        return name
-    return os.environ.get("QQ_BRIDGE_VERSION", "")[:40]
+def approved_call(text):
+    """Parse only the original sender's complete, explicit request."""
+    text = _LEADING_QQ_MENTION.sub("", str(text or ""), count=1)
+    parts = text.split(maxsplit=2)
+    if len(parts) != 3 or parts[0] != '/tool':
+        return None
+    try:
+        args = json.loads(parts[2])
+    except (ValueError, RecursionError):
+        return None
+    return (parts[1], args) if isinstance(args, dict) else None
 
 
-def make_feedback_api_handler(state_dir: Path, token: str = "",
-                              enabled: bool = True,
-                              version: str = "",
-                              usage_enabled: bool = True,
-                              usage_timezone: str = "Asia/Shanghai"):
-    """BaseHTTPRequestHandler subclass for health + feedback API."""
-    store = FeedbackStore(Path(state_dir))
-    state_path = Path(state_dir)
-    hits: dict = {}
+def valid_arguments(value, schema):
+    kind = schema.get('type', 'object')
+    if kind == 'object':
+        props = schema.get('properties', {})
+        return (isinstance(value, dict) and value.keys() <= props.keys()
+                and set(schema.get('required', ())) <= value.keys()
+                and all(valid_arguments(v, props[k]) for k, v in value.items()))
+    if kind == 'array':
+        return isinstance(value, list) and all(valid_arguments(v, schema['items']) for v in value)
+    if kind in ('number', 'integer'):
+        if type(value) is not int and not (kind == 'number' and type(value) is float and math.isfinite(value)):
+            return False
+        if not schema.get('minimum', value) <= value <= schema.get('maximum', value):
+            return False
+    elif kind == 'string':
+        if not isinstance(value, str) or not schema.get('minLength', 0) <= len(value) <= schema.get('maxLength', len(value)):
+            return False
+    elif kind != 'boolean' or type(value) is not bool:
+        return False
+    return 'enum' not in schema or value in schema['enum']
 
-    class FeedbackAPIHandler(BaseHTTPRequestHandler):
-        server_version = "qq-bridge"
-        sys_version = ""
 
-        def log_message(self, *args):  # keep bridge log clean
-            pass
+def offline_safe_mode(cfg: dict = None) -> bool:
+    if os.environ.get("QQ_BRIDGE_OFFLINE_SAFE") == "1":
+        return True
+    cfg = cfg or {}
+    return (str(cfg.get("runtime_mode") or cfg.get("mode") or "")
+            == "offline_safe") or cfg.get("offline_safe") is True
 
-        # -- helpers -------------------------------------------------
-        def _send_json(self, code: int, obj: dict) -> None:
-            body = json.dumps(obj, ensure_ascii=False).encode()
-            self.send_response(code)
-            self.send_header("Content-Type",
-                             "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
 
-        def _rate_limited(self) -> bool:
-            now = time.time()
-            ip = self.client_address[0] if self.client_address else ""
-            window = [t for t in hits.get(ip, []) if now - t < 60]
-            window.append(now)
-            hits[ip] = window
-            return len(window) > FEEDBACK_API_RATE_PER_MINUTE
+class ToolResult(str):
+    """Tool output.  Str subclass so legacy callers that treat the
+    result as reply text keep working; ``ok``/``tool`` let dispatch
+    tell a refusal apart from content without parsing Chinese."""
 
-        def _authorized(self) -> bool:
-            """403 when API off / no token, 401 on bad token."""
-            if not enabled or not token:
-                self._send_json(403, {
-                    "ok": False,
-                    "error": "feedback api disabled "
-                             "(no FEEDBACK_API_TOKEN configured)"})
-                return False
-            header = str(self.headers.get("Authorization") or "")
-            presented = header[7:].strip()                 if header.lower().startswith("bearer ") else ""
-            if not presented or not hmac.compare_digest(
-                    presented, token):
-                self._send_json(401, {"ok": False,
-                                      "error": "unauthorized"})
-                return False
+    ok: bool
+    tool: str
+
+    def __new__(cls, text: str, ok: bool = True, tool: str = ""):
+        obj = super().__new__(cls, text)
+        obj.ok, obj.tool = ok, tool
+        return obj
+
+
+@dataclass
+class ToolContext:
+    """Everything a tool run may need, injected by dispatch.
+
+    The model only supplies ``args``; identity, scene, stores and
+    the bot's group role come from here and cannot be forged.
+    """
+    cfg: dict = field(default_factory=dict)
+    scene: str = "private"          # group | private
+    chat_id: str = ""
+    bot_role: str = "unknown"       # member|admin|owner|unknown
+    trace_id: str = ""              # QQ msg_id, joins DS/QQ ids
+    sender: str = ''
+    member_role: str = 'unknown'
+    approval: Optional[tuple] = None
+    extras: dict = field(default_factory=dict)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.extras.get(key, default)
+
+
+@dataclass
+class Tool:
+    name: str
+    description: str
+    parameters: dict                # JSON Schema
+    run: Callable                   # (args, ctx) -> str | awaitable
+    requires_role: Optional[str] = None   # None | admin | owner
+    group: str = ""                 # built-in group, config policy key
+    config_keys: tuple = ()         # cfg switches, all must pass
+    group_only: bool = False
+
+    def definition(self) -> dict:
+        return {"type": "function", "function": {
+            "name": self.name, "description": self.description,
+            "parameters": self.parameters}}
+
+    def role_allowed(self, bot_role: str) -> bool:
+        if not self.requires_role:
             return True
-
-        # -- routes --------------------------------------------------
-        def do_GET(self):
-            parsed = _urlparse.urlparse(self.path)
-            path = parsed.path.rstrip("/") or "/"
-            if path in ("/", "/health"):
-                body = b"qq-bridge alive"
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            if not path.startswith("/api/"):
-                self._send_json(404, {"ok": False,
-                                      "error": "not found"})
-                return
-            if self._rate_limited():
-                self._send_json(429, {"ok": False,
-                                      "error": "rate limited"})
-                return
-            if not self._authorized():
-                return
-            params = _urlparse.parse_qs(parsed.query)
-            def _one(key):
-                values = params.get(key) or [""]
-                return str(values[0])
-            if path == "/api/status":
-                hb = _read_json(state_path / "heartbeat.json", {})
-                age = None
-                if isinstance(hb, dict) and hb.get("ts"):
-                    age = round(time.time() - float(hb["ts"]), 1)
-                runtime = _read_json(state_path / "runtime_mode.json", {})
-                if not isinstance(runtime, dict):
-                    runtime = {}
-                backend_info = _read_json(
-                    state_path / "decision_backend.json", {})
-                if not isinstance(backend_info, dict):
-                    backend_info = {}
-                runtime_mode = str(
-                    runtime.get("runtime_mode")
-                    or runtime.get("mode")
-                    or "online")
-                decision_backend = str(
-                    runtime.get("decision_backend")
-                    or backend_info.get("decision_backend")
-                    or "unknown")
-                degraded = (runtime_mode == "offline_safe"
-                            or runtime.get("status") == "degraded")
-                counts = store.counts()
-                usage_today = (UsageLedger(state_path).today(
-                    tz_spec=usage_timezone) if usage_enabled else None)
-                self._send_json(200, {
-                    "ok": True,
-                    "status": "degraded" if degraded else "ok",
-                    "runtime_mode": runtime_mode,
-                    "mode": runtime_mode,
-                    "decision_backend": decision_backend,
-                    "version": version
-                               or detect_bridge_version(state_path),
-                    "heartbeat_age_s": age,
-                    "heartbeat_fresh": age is not None and age < 60,
-                    "gateway_ready": bool(
-                        isinstance(hb, dict)
-                        and hb.get("gateway_ready")),
-                    "feedback_new": counts["new"],
-                    "feedback_total": counts["total"],
-                    "usage_today": usage_today,
-                    "server_time": datetime.now(
-                        timezone.utc).isoformat(),
-                })
-                return
-            if path == "/api/feedback":
-                _off = _read_json(state_path / "runtime_mode.json", {})
-                if isinstance(_off, dict) and (
-                        _off.get("runtime_mode") == "offline_safe"
-                        or _off.get("mode") == "offline_safe"):
-                    self._send_json(403, {
-                        "ok": False,
-                        "error": "offline_safe mode: feedback API disabled"})
-                    return
-                status = _one("status")
-                if status and status not in (
-                        "new", "seen", "done", "rejected"):
-                    self._send_json(400, {
-                        "ok": False,
-                        "error": "status must be "
-                                 "new/seen/done/rejected"})
-                    return
-                try:
-                    limit = int(_one("limit") or 100)
-                except ValueError:
-                    limit = 100
-                entries = store.query(since=_one("since"),
-                                      status=status, limit=limit)
-                self._send_json(200, {"ok": True,
-                                      "count": len(entries),
-                                      "feedback": entries})
-                return
-            self._send_json(404, {"ok": False,
-                                  "error": "not found"})
-
-        def do_POST(self):
-            parsed = _urlparse.urlparse(self.path)
-            path = parsed.path.rstrip("/") or "/"
-            if path != "/api/feedback/ack":
-                self._send_json(404, {"ok": False,
-                                      "error": "not found"})
-                return
-            runtime = _read_json(state_path / "runtime_mode.json", {})
-            if isinstance(runtime, dict) and (
-                    runtime.get("runtime_mode") == "offline_safe"
-                    or runtime.get("mode") == "offline_safe"):
-                self._send_json(403, {
-                    "ok": False,
-                    "error": "offline_safe mode: feedback ack disabled"})
-                return
-            if self._rate_limited():
-                self._send_json(429, {"ok": False,
-                                      "error": "rate limited"})
-                return
-            if not self._authorized():
-                return
-            ctype = str(self.headers.get("Content-Type") or "")
-            if "application/json" not in ctype.lower():
-                self._send_json(415, {
-                    "ok": False,
-                    "error": "content-type must be application/json"})
-                return
-            try:
-                length = int(self.headers.get("Content-Length")
-                             or 0)
-            except ValueError:
-                length = 0
-            if length <= 0 or length > FEEDBACK_API_MAX_BODY:
-                self._send_json(413, {
-                    "ok": False,
-                    "error": f"body must be 1.."
-                             f"{FEEDBACK_API_MAX_BODY} bytes"})
-                return
-            try:
-                payload = json.loads(
-                    self.rfile.read(length).decode("utf-8"))
-            except Exception:
-                self._send_json(400, {"ok": False,
-                                      "error": "invalid json"})
-                return
-            ids = payload.get("ids") if isinstance(payload, dict)                 else None
-            status = str(payload.get("status") or "")                 if isinstance(payload, dict) else ""
-            if not isinstance(ids, list) or not ids \
-                    or len(ids) > 100 \
-                    or not all(isinstance(i, str) for i in ids):
-                self._send_json(400, {
-                    "ok": False,
-                    "error": "ids must be a list of 1..100 strings"})
-                return
-            if status not in ("seen", "done", "rejected"):
-                self._send_json(400, {
-                    "ok": False,
-                    "error": "status must be seen/done/rejected"})
-                return
-            updated, missing = store.ack(ids, status)
-            self._send_json(200, {"ok": True, "updated": updated,
-                                  "missing": missing,
-                                  "status": status})
-
-    return FeedbackAPIHandler
+        if bot_role not in ROLE_RANK or self.requires_role not in ROLE_RANK:
+            return False
+        return ROLE_RANK[bot_role] >= ROLE_RANK[self.requires_role]
 
 
-# ── unified tool registry ───────────────────────────────────────
-# Every model tool registers once with name/description/parameters/
-# requires_role/run; definitions are generated dynamically and the
-# role gate runs before dispatch.  plugins/ (step 2) registers the
-# same tools through register(registry); this builder is the
-# built-in fallback so features.py alone stays fully functional.
+def tool_policy(cfg: dict, group: str) -> dict:
+    """Per-group tool policy from config ``tools.<group>``.
+
+    The pre-monolith ``plugins.<group>`` key is still read as a
+    fallback so an existing deployment config keeps working after
+    the upgrade; new configs only write ``tools``.
+    """
+    cfg = cfg or {}
+    for section in ("tools", "plugins"):
+        groups = cfg.get(section)
+        if isinstance(groups, dict):
+            sub = groups.get(group)
+            if isinstance(sub, dict):
+                if group == 'web' and 'allowed_senders' in sub:
+                    return dict(sub, allowFrom=sub['allowed_senders'])
+                return sub
+    return {}
+
+
+class ToolTable:
+    """The fixed set of built-in tools, built once at import of the
+    dispatch path.  Construction takes the complete tuple; there is
+    deliberately no register() — the table cannot grow at runtime.
+    """
+
+    def __init__(self, tools=()):
+        self.tools: dict[str, Tool] = {}
+        for tool in tools:
+            if tool.name in self.tools:
+                raise ValueError(f"duplicate tool: {tool.name}")
+            self.tools[tool.name] = tool
+
+    def get(self, name: str) -> Optional[Tool]:
+        return self.tools.get(name)
+
+    def _enabled(self, tool: Tool, cfg: dict) -> bool:
+        if offline_safe_mode(cfg) and tool.group in OFFLINE_BLOCKED_GROUPS:
+            return False
+        policy = tool_policy(cfg, tool.group)
+        if policy.get('enabled') is not True or not isinstance(policy.get('allowFrom'), list) or not policy['allowFrom']:
+            return False
+        return all(cfg.get(k) is True for k in tool.config_keys)
+
+    def available(self, cfg: dict, bot_role: str = "unknown",
+                  scene: str = "private") -> list:
+        return [t for t in self.tools.values()
+                if self._enabled(t, cfg or {})
+                and t.role_allowed(bot_role)
+                and not (t.group_only and scene != "group")]
+
+    def definitions(self, cfg: dict, bot_role: str = "unknown",
+                    scene: str = "private") -> list:
+        return [t.definition()
+                for t in self.available(cfg, bot_role, scene)]
+
+    def _gate(self, name: str, args: dict, ctx: ToolContext) -> Optional[ToolResult]:
+        tool = self.tools.get(name)
+        if tool is None:
+            return ToolResult(f"未知工具：{name}", ok=False, tool=name)
+        if not tool.role_allowed(ctx.bot_role) or not tool.role_allowed(ctx.member_role):
+            return ToolResult(
+                f"没调：{name} 需要{tool.requires_role}权限，"
+                "我在这个群只是普通成员，做不了。",
+                ok=False, tool=name)
+        if (not self._enabled(tool, ctx.cfg or {}) or not ctx.sender
+                or (tool.group_only and ctx.scene != 'group')):
+            return ToolResult(f"工具调用失败：{name} 未启用。",
+                              ok=False, tool=name)
+        allowed = tool_policy(ctx.cfg, tool.group)['allowFrom']
+        if '*' not in allowed and ctx.sender not in allowed:
+            return ToolResult(f"工具调用失败：{name} 无权限。", ok=False, tool=name)
+        if (not valid_arguments(args, tool.parameters) or ctx.approval != (name, args)
+                or not valid_arguments(ctx.approval[1], tool.parameters)):
+            return ToolResult('工具参数或本轮授权不匹配。', ok=False, tool=name)
+        ctx.approval = None
+        return None
+
+    def run(self, name: str, args: dict, ctx: ToolContext) -> ToolResult:
+        blocked = self._gate(name, args, ctx)
+        if blocked is not None:
+            return blocked
+        result = self.tools[name].run(args or {}, ctx)
+        if inspect.isawaitable(result):
+            raise TypeError(f"tool {name} is async; use run_async")
+        return ToolResult(str(result), tool=name)
+
+    async def run_async(self, name: str, args: dict,
+                        ctx: ToolContext) -> ToolResult:
+        blocked = self._gate(name, args, ctx)
+        if blocked is not None:
+            return blocked
+        result = self.tools[name].run(args or {}, ctx)
+        if inspect.isawaitable(result):
+            result = await result
+        return ToolResult(str(result), tool=name)
+
+
 
 def _tool_handlers():
-    """name -> (definitions, handler(args, ctx), plugin, cfg_keys,
-    requires_role, group_only).  Handlers adapt the legacy run_*
-    signatures onto ToolContext.extras."""
+    """(definitions, handler(args, ctx), group, cfg_keys,
+    requires_role, group_only) for every built-in tool group.
+    Handlers adapt the legacy run_* signatures onto
+    ToolContext.extras."""
     def web(args, ctx):
         return run_web_tool(ctx.get("_tool_name", ""), args, ctx.cfg,
                             trace=ctx.get('web_trace'))
@@ -6836,20 +6590,12 @@ def _tool_handlers():
         return run_timezone_tool("set_timezone", args, ctx.cfg,
                                  ctx.get("timezone_store"),
                                  ctx.chat_id)
-    def feedback(args, ctx):
-        if ctx.get("feedback_store") is None:
-            return "工具调用失败：反馈工具未启用。"
-        return run_feedback_tool("feature_feedback", args, ctx.cfg,
-                                 ctx.get("feedback_store"),
-                                 ctx.get("feedback_context"))
     return [
         (WEB_TOOLS, web, "web", ("web_tools_enabled",), None, False),
         (MEMORY_TOOLS, memory, "memory",
          ("memory_enabled", "memory_tools_enabled"), None, False),
         (TIMEZONE_TOOLS, timezone_, "timezone",
          ("timezone_tool_enabled",), None, False),
-        (FEEDBACK_TOOLS, feedback, "feedback",
-         ("feedback_tool_enabled",), None, False),
         (STICKER_TOOLS,
          lambda a, c: run_sticker_tool("send_sticker", a, c.cfg,
                                        c.get("sticker_library"),
@@ -6883,42 +6629,39 @@ def _tool_handlers():
     ]
 
 
-def build_tool_registry() -> ToolRegistry:
-    registry = ToolRegistry()
-    for defs, handler, plugin, keys, role, group_only in \
+def build_tool_table() -> ToolTable:
+    tools = []
+    for defs, handler, group, keys, role, group_only in \
             _tool_handlers():
         for definition in defs:
-            registry.register_definition(
-                definition, handler, plugin=plugin,
-                config_keys=keys, requires_role=role,
-                group_only=group_only)
-    return registry
+            fn = definition["function"]
+            tools.append(Tool(
+                name=fn["name"],
+                description=fn.get("description", ""),
+                parameters=fn.get("parameters") or {},
+                run=handler, group=group, config_keys=keys,
+                requires_role=role, group_only=group_only))
+    return ToolTable(tools)
 
 
-_TOOL_REGISTRY = None
+_TOOL_TABLE = None
 
 
-def tool_registry() -> ToolRegistry:
-    global _TOOL_REGISTRY
-    if _TOOL_REGISTRY is None:
-        try:
-            from plugins import load_plugins
-            _TOOL_REGISTRY = load_plugins()
-        except Exception:
-            logger.exception("plugin load failed; built-ins only")
-            _TOOL_REGISTRY = build_tool_registry()
-    return _TOOL_REGISTRY
+def tool_table() -> ToolTable:
+    global _TOOL_TABLE
+    if _TOOL_TABLE is None:
+        _TOOL_TABLE = build_tool_table()
+    return _TOOL_TABLE
 
 
 def tool_definitions(cfg: dict, bot_role: str = "unknown",
                      scene: str = "private") -> list:
-    return tool_registry().definitions(cfg or {}, bot_role, scene)
+    return tool_table().definitions(cfg or {}, bot_role, scene)
 
 
 def run_tool(name: str, arguments: dict, cfg: dict,
              memory_store=None, memory_scopes=None,
              timezone_store=None, chat_id: str = "",
-             feedback_store=None, feedback_context=None,
              sticker_library=None, sticker_context=None,
              voice_context=None, card_context=None,
              vision_context=None, media_context=None,
@@ -6934,8 +6677,6 @@ def run_tool(name: str, arguments: dict, cfg: dict,
                 "memory_store": memory_store,
                 "memory_scopes": memory_scopes,
                 "timezone_store": timezone_store,
-                "feedback_store": feedback_store,
-                "feedback_context": feedback_context,
                 "sticker_library": sticker_library,
                 "sticker_context": sticker_context,
                 "voice_context": voice_context,
@@ -6944,7 +6685,7 @@ def run_tool(name: str, arguments: dict, cfg: dict,
                 "media_context": media_context,
                 "members_context": members_context,
                 "reminder_context": reminder_context})
-    result = tool_registry().run(name, arguments, ctx)
+    result = tool_table().run(name, arguments, ctx)
     if name == 'web_search':
         if result.ok:
             return str(result)
@@ -7734,3 +7475,60 @@ def retract_turn(state_dir: Path, scopes: Optional[list], *, chat_id: str = "",
                                       reason=reason, msg_id=msg_id,
                                       chat_id=chat_id)
     return {"decisions": decisions, "memories": memories}
+
+# ── pre-judges (monolith: fixed sequence, no judge plugins) ────────
+# The four rule checks that run before the probabilistic decision,
+# in this exact order.  First block wins; threshold deltas from the
+# non-blocking checks accumulate.  Adding a check means editing
+# run_pre_judges() — there is no registration or priority system.
+
+@dataclass
+class PreJudgeVerdict:
+    blocked: bool = False
+    reason: str = ""
+    path: str = ""              # decision_path for the log
+    threshold_delta: float = 0.0
+    data: dict = field(default_factory=dict)
+
+
+def run_pre_judges(record: dict, cfg: dict, recent: list, *,
+                   mentions_others_blocked: bool = False,
+                   silence_streak=None, chat_key: str = "",
+                   directed: bool = False, recv_ts=None,
+                   moderation_hit=None) -> PreJudgeVerdict:
+    # 1. Moderation signal: daemon runs the recall/remind flow
+    #    before judging; here we only surface the hit so later
+    #    checks/logs can see it.  Never blocks by itself.
+    data = {"moderation_hit": bool(moderation_hit)}
+    # 2. @-others anti-interrupt: never answer a message aimed at
+    #    someone else.
+    if mentions_others_blocked:
+        data["rule"] = "mentions_others"
+        return PreJudgeVerdict(
+            blocked=True, reason="mentions_others_not_bot",
+            path="rule_skip", data=data)
+    delta = 0.0
+    # 3. Already answered by a group member: strong match blocks,
+    #    weak match only raises the reply threshold.
+    rec = dict(record)
+    rec["_recv_ts"] = recv_ts
+    answered = already_answered(rec, recent, cfg)
+    if answered:
+        data["already_answered"] = answered
+        if answered.get("strength") == "strong":
+            return PreJudgeVerdict(
+                blocked=True, reason="already_answered",
+                path="already_answered",
+                threshold_delta=delta, data=data)
+        delta += float(cfg.get(
+            "decision_already_answered_penalty", 0.25))
+    # 4. Silence streak: consecutive skips raise the bar so the
+    #    conversation can fade naturally.
+    if silence_streak is not None:
+        penalty = silence_streak.penalty(
+            chat_key, cfg, directed=directed, now=recv_ts)
+        delta += penalty
+        data["silence_streak"] = {
+            "count": silence_streak.count(chat_key),
+            "penalty": penalty}
+    return PreJudgeVerdict(threshold_delta=delta, data=data)

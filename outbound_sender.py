@@ -20,8 +20,7 @@ from qqbot_agent_sdk.dto import (
     MessageToCreate,
 )
 from features import (build_card_payload, build_stream_chunk, card_fallback_markdown,
-                      markdown_to_plain, strip_platform_tags)
-from plugin_core import offline_safe_mode
+                      markdown_to_plain, offline_safe_mode, strip_platform_tags)
 
 logger = logging.getLogger("qq-bridge")
 

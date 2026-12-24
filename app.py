@@ -34,46 +34,27 @@ try:
 except (OSError, ValueError):
     pass  # crash evidence is best-effort; a bad heartbeat file
     # must not stop the bridge from starting
-# Health root (GET /) + feedback connector API for Muse on the same
-# port: GET /api/status, GET /api/feedback, POST /api/feedback/ack.
-# Bearer token from env FEEDBACK_API_TOKEN (.env); unset token or
-# config feedback_api_enabled=false -> /api/* is 403, health root
-# unchanged.  Altare Network maps an extra HTTPS domain onto this.
-from http.server import ThreadingHTTPServer
+# Health root (GET /) on the health port; nothing else is served.
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path as _Path
 try:
     from features import secure_state_permissions as _secure_state
     _secure_state(_Path("state"))
 except Exception:
     pass
-try:
-    from features import make_feedback_api_handler as _make_api
-    _api_enabled = True
-    _usage_enabled = True
-    _usage_tz = "Asia/Shanghai"
-    try:
-        _cfg = _json.load(open("config.json"))
-        _api_enabled = bool(_cfg.get("feedback_api_enabled", True))
-        _usage_enabled = bool(_cfg.get("usage_ledger_enabled", True))
-        _usage_tz = str(_cfg.get("timezone_default")
-                        or "Asia/Shanghai")
-    except (OSError, ValueError):
-        pass  # config unreadable -> API defaults; daemon reports
-        # the real config error on its own load path
-    H = _make_api(_Path("state"),
-                  token=os.environ.get("FEEDBACK_API_TOKEN", ""),
-                  enabled=_api_enabled,
-                  usage_enabled=_usage_enabled,
-                  usage_timezone=_usage_tz)
-except Exception:
-    # Health root must survive a broken features import, otherwise
-    # the watchdog cannot tell "API down" from "bridge dead".
-    from http.server import BaseHTTPRequestHandler
-    class H(BaseHTTPRequestHandler):
-        def do_GET(self):
-            body=b"qq-bridge alive"
-            self.send_response(200); self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body)
-        def log_message(self,*a): pass
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.split("?", 1)[0] != "/":
+            body = b"not found"
+            self.send_response(404)
+        else:
+            body = b"qq-bridge alive"
+            self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a):
+        pass
 def start_health():
     port = int(os.environ.get('PORT', '8000'))
     host = os.environ.get("QQ_BRIDGE_BIND_HOST", "127.0.0.1")

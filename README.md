@@ -20,7 +20,7 @@
 
 ## 配置在哪
 
-- 密钥只在 `.env`（不进仓库）；其余参数全在 `config.json`，每个参数都真实生效；工具插件开关在 `plugins.<名字>.enabled` 热生效，判定插件开关在各自 `plugins/<名字>/plugin.json` 的 `config.enabled`（重启生效）
+- 密钥只在 `.env`（不进仓库）；其余参数全在 `config.json`，每个参数都真实生效；内置工具组开关在 `tools.<组>.enabled` 热生效（旧配置的 `plugins.<组>` 仍可读）。本项目是整机式设计，没有插件/扩展机制，全部能力内置
 - 细节见 [docs/config.md](docs/config.md)
 
 ## 常见问题
@@ -33,7 +33,7 @@
 
 ## 测试
 
-- `bash test.sh`：离线全量（features 检查 + 插件/集成 unittest + 回放门禁），CI 同款
+- `bash test.sh`：离线全量（features 检查 + 工具表/集成 unittest + 回放门禁），CI 同款
 - `bash test.sh replay`：回放指标（默认 backend=rules_only；带权重的机器手动 `python3 tests/replay.py --backend torch`）
 - `bash tests/lifecycle_offline.sh`：空密钥启动 → degraded 健康页 → SIGTERM → `clean_exit` 回归
 - `bash tests/test_updater_verify.sh`：模拟签名提交、缺失公钥、未签名提交三种情况，断言 updater 验签分类为 `ok`/`missing_public_key`/`invalid_signature`
@@ -41,15 +41,15 @@
 
 ## 文档
 
-- [架构](docs/architecture.md) · [配置](docs/config.md) · [插件](docs/plugins.md)
-- [记忆](docs/memory.md) · [反馈与 API 故障](docs/feedback.md) · [功能细节](docs/features.md)
+- [架构](docs/architecture.md) · [配置](docs/config.md)
+- [记忆](docs/memory.md) · [功能细节](docs/features.md)
 
 ## 入口与降级
 
 - 唯一入口是 `bootstrap.py`（`start.sh` / `watchdog.sh` / `updater.sh` 都通过它启动）：优先用 `gpg --decrypt` 在内存中解密 `.env.gpg`，没有则读取明文 `.env` 并提示迁移；密钥只从环境变量或 `.env.gpg` 加载，不写入日志
 - 可用 `bash scripts/encrypt_env.sh [公钥ID]` 生成 `.env.gpg`，`python bootstrap.py --check` 可只做启动前自检
-- 缺少 `QQBOT_APP_ID` / `QQBOT_APP_SECRET` / `DEEPSEEK_API_KEY` 时不抛异常，进入 `offline_safe`（不发起任何外部调用，心跳照常、`/api/status` 返回 `status=degraded` 与 `runtime_mode=offline_safe`）
-- 判定后端按 `torch` → `onnx` → `rules_only` 选择；没有 torch/ONNX 时显式落到规则后端（别名/@/关键词），日志、`/api/status` 的 `decision_backend` 和每条决策日志的 `backend` 都会标出 `rules_only`
+- 缺少 `QQBOT_APP_ID` / `QQBOT_APP_SECRET` / `DEEPSEEK_API_KEY` 时不抛异常，进入 `offline_safe`（不发起任何外部调用，心跳照常，状态写入 `state/runtime_mode.json`）
+- 判定后端按 `torch` → `onnx` → `rules_only` 选择；没有 torch/ONNX 时显式落到规则后端（别名/@/关键词），日志、`state/runtime_mode.json` 的 `decision_backend` 和每条决策日志的 `backend` 都会标出 `rules_only`
 
 ## 安全与隐私（威胁声明）
 
@@ -62,8 +62,8 @@
 - 模型/用户文本里的 `<qqbot-*>` 平台标签（含 `@everyone`）发送前剥离，仅保留守护进程生成的控制标签
 - 状态目录 0700、状态文件 0600；日志过滤器脱敏已知密钥与 `Bearer`/`sk-` 形式；判定子进程不继承密钥环境变量
 - 更新器默认拒绝未通过 `git verify-commit` 的提交；GitHub Actions 固定到 commit SHA，依赖精确钉版
-- 健康/API 端口默认仅监听 `127.0.0.1`；外部映射请用可信反向代理并设置 `QQ_BRIDGE_BIND_HOST`
+- 健康端口默认仅监听 `127.0.0.1`，只服务根路径存活检查；外部映射请用可信反向代理并设置 `QQ_BRIDGE_BIND_HOST`
 - 撤回联动只对新格式条目（带 `(source_chat_id, source_msg_id)`）自动生效；缺 `source_chat_id` 的旧条目不会按消息 ID 自动删除，可用 `scripts/clean_legacy_memory.py list/clean`（先备份再原子删除，见 docs/memory.md）清理（宁可漏删避免跨群误删）
-- `FEEDBACK_API_TOKEN` 至少 16 字符；`decisions.jsonl` 超过 `decisions_log_max_bytes` 自动轮转；覆盖率基线文件由 PR 手动提交更新（CI 不回写），daemon 趋势告警阈值 0.1pp 并写入 GitHub Actions job summary
-- `daemon.py` 单独统计 `tests.test_daemon_helpers` 覆盖率。下降至少 0.1 个百分点时，CI 在作业摘要显示告警和相对变化。下载本次 `daemon-coverage.json` 后，可用 `python scripts/daemon_coverage_trend.py --update-baseline daemon-coverage.json tests/fixtures/daemon_coverage_baseline.json` 手动更新，检查差异后随 PR 提交。插件门禁另用 `tests/fixtures/coverage_baseline.json`，CI 不回写两份基线。
+- `decisions.jsonl` 超过 `decisions_log_max_bytes` 自动轮转；覆盖率基线文件由 PR 手动提交更新（CI 不回写），daemon 趋势告警阈值 0.1pp 并写入 GitHub Actions job summary
+- `daemon.py` 单独统计 `tests.test_daemon_helpers` 覆盖率。下降至少 0.1 个百分点时，CI 在作业摘要显示告警和相对变化。下载本次 `daemon-coverage.json` 后，可用 `python scripts/daemon_coverage_trend.py --update-baseline daemon-coverage.json tests/fixtures/daemon_coverage_baseline.json` 手动更新，检查差异后随 PR 提交。features 覆盖率门禁另用 `tests/fixtures/coverage_baseline.json`，CI 不回写两份基线。
 - 已知未覆盖项与接受风险见 [SECURITY_DEBT.md](SECURITY_DEBT.md)；安全回归测试见 `tests/test_security.py`

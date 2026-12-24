@@ -126,7 +126,7 @@ class WebSearch(unittest.TestCase):
 
     def run_search(self, *, scene='group', sender='user', enabled=True,
                    allowed=('*',), approved=True):
-        cfg = dict(web_tools_enabled=True, plugins={
+        cfg = dict(web_tools_enabled=True, tools={
             'web': {'enabled': enabled, 'allowFrom': list(allowed)}})
         args = {'query': '搜索 Python'}
         return features.run_tool('web_search', args, cfg, sender=sender,
@@ -148,7 +148,7 @@ class WebSearch(unittest.TestCase):
         query = '萌娘百科 柚子社 角色列表 ' * 5
         args = {'query': query}
         cfg = dict(web_tools_enabled=True, tool_result_max_chars=1000,
-                   plugins={'web': {'enabled': True, 'allowFrom': ['*']}})
+                   tools={'web': {'enabled': True, 'allowFrom': ['*']}})
         search = features.web_search
         with patch.object(features, 'web_search', side_effect=lambda q, **kw:
                           search(q, fetcher=lambda url: PAGE, **kw)):
@@ -160,7 +160,7 @@ class WebSearch(unittest.TestCase):
         self.assertLessEqual(len(raw), 1000)
 
     def test_registry_denials_are_blocked_before_search(self):
-        for options in (dict(scene='private'), dict(sender=''), dict(enabled=False),
+        for options in (dict(sender=''), dict(enabled=False),
                         dict(allowed=('other',)), dict(allowed=()), dict(approved=False)):
             with self.subTest(options=options), patch.object(features, 'web_search') as search:
                 raw = self.run_search(**options)

@@ -1,5 +1,5 @@
 {
-  "percent": 90.40,
-  "scope": "plugin_core,plugins",
-  "note": "no-drop baseline"
+  "percent": 86.4,
+  "scope": "features",
+  "note": "no-drop baseline; monolith core (tool dispatch + pre-judges live in features.py), measured 86.48 locally 2026-12-25"
 }
