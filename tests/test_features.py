@@ -20,9 +20,8 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from features import (  # noqa: E402
-    FEEDBACK_TOOLS, FeedbackStore, FetchError, MEMORY_TOOLS,
-    MemoryStore, ModerationDetector, make_feedback_api_handler,
-    run_feedback_tool,
+    FetchError, MEMORY_TOOLS,
+    MemoryStore, ModerationDetector,
     SilenceStore, TIMEZONE_TOOLS, TimezoneStore, WEB_TOOLS,
     find_identity_profile, format_identity_card, format_timestamp,
     observe_identity, openid_short, parse_timezone,
@@ -1055,248 +1054,6 @@ def test_decision():
                 "[已有人接]", "[无人接]", "silence_streak"):
         check(f"decision wired: {key}", key in daemon_src)
 
-def test_feedback(tmp):
-    import http.client
-    from http.server import ThreadingHTTPServer
-    state = Path(tmp) / "feedback"
-    store = FeedbackStore(state)
-    ctx = {"scene": "group", "group_openid": "GROUPOID123456",
-           "speaker_label": "星野梓の猫喵",
-           "speaker_openid": "USEROID1234567"}
-    cfg = {"feedback_max_per_hour": 2}
-    names = [t["function"]["name"] for t in FEEDBACK_TOOLS]
-    check("feedback tool registered", names == ["feature_feedback"])
-    desc = FEEDBACK_TOOLS[0]["function"]["description"]
-    check("feedback tool honest delivery",
-          "不是实时直达" in desc and "不要承诺" in desc)
-    out = run_tool("feature_feedback",
-                   {"kind": "feature", "title": "想要发猫猫表情包的功能",
-                    "detail": "群友斗图时只能打字", "reason": "接不上梗",
-                    "priority": "normal"},
-                   cfg, feedback_store=store, feedback_context=ctx)
-    check("feedback recorded with id",
-          "已记录反馈编号fb-" in out and "不要承诺一定做" in out)
-    entries = store.entries()
-    e = entries[0]
-    check("feedback entry fields",
-          e["kind"] == "feature" and e["status"] == "new"
-          and e["scene"] == "group"
-          and e["speaker_label"] == "星野梓の猫喵"
-          and e["speaker_openid_short"] == "oid-USEROI"
-          and e["group_openid_short"] == "oid-GROUPO"
-          and "USEROID1234567" not in json.dumps(e))
-    check("feedback jsonl persisted",
-          (state / "feedback.jsonl").exists())
-    dup = run_feedback_tool(
-        "feature_feedback",
-        {"kind": "feature", "title": "想要发猫猫表情包功能",
-         "detail": "x场景", "reason": "y原因"}, cfg, store, ctx)
-    check("feedback dedupe similar title",
-          "已经记录过了" in dup and len(store.entries()) == 1)
-    bad = run_feedback_tool(
-        "feature_feedback",
-        {"kind": "wish", "title": "想要东西", "detail": "d",
-         "reason": "r"}, cfg, store, ctx)
-    check("feedback bad kind rejected", "kind只能是" in bad)
-    empty = run_feedback_tool(
-        "feature_feedback",
-        {"kind": "bug", "title": "出错了", "detail": "",
-         "reason": ""}, cfg, store, ctx)
-    check("feedback detail/reason required", "都要写" in empty)
-    # truncation
-    long_out = run_feedback_tool(
-        "feature_feedback",
-        {"kind": "limitation", "title": "题" * 200,
-         "detail": "详" * 2000, "reason": "因" * 500},
-        {"feedback_max_per_hour": 99}, store, ctx)
-    e2 = store.entries()[-1]
-    check("feedback truncation",
-          "已记录" in long_out and len(e2["title"]) == 80
-          and len(e2["detail"]) == 1000 and len(e2["reason"]) == 300)
-    # rate limit: cfg allows 2/hour, already 2 recorded
-    limited = run_feedback_tool(
-        "feature_feedback",
-        {"kind": "feature", "title": "想要语音聊天功能",
-         "detail": "d场景", "reason": "r原因"}, cfg, store, ctx)
-    check("feedback rate limited",
-          "限频" in limited and len(store.entries()) == 2)
-    # query since id / time / status
-    check("feedback query since id",
-          [x["id"] for x in store.query(since=e["id"])]
-          == [e2["id"]])
-    check("feedback query since time",
-          len(store.query(since=str(e["at_ts"] - 1))) == 2
-          and store.query(since=str(e["at_ts"] + 9999)) == [])
-    check("feedback query status filter",
-          len(store.query(status="new")) == 2
-          and store.query(status="done") == [])
-    # ack transitions
-    updated, missing = store.ack([e["id"], "fb-nope"], "seen")
-    check("feedback ack seen",
-          updated == [e["id"]] and missing == ["fb-nope"]
-          and store.entries()[0]["status"] == "seen"
-          and store.counts() == {"total": 2, "new": 1})
-    store.ack([e["id"]], "done")
-    check("feedback ack done",
-          store.entries()[0]["status"] == "done")
-    try:
-        store.ack([e["id"]], "new")
-        check("feedback ack bad status raises", False)
-    except ValueError:
-        check("feedback ack bad status raises", True)
-
-    # ── connector API over real HTTP on an ephemeral port ──
-    (state / "heartbeat.json").write_text(json.dumps(
-        {"ts": time.time(), "gateway_ready": True}),
-        encoding="utf-8")
-    (state / "update_state.json").write_text(json.dumps(
-        {"current": "abc1234deadbeef"}), encoding="utf-8")
-
-    def serve(handler):
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        import threading
-        threading.Thread(target=srv.serve_forever,
-                         daemon=True).start()
-        return srv, srv.server_address[1]
-
-    def call(port, method, path, token=None, body=None,
-             ctype="application/json"):
-        conn = http.client.HTTPConnection("127.0.0.1", port,
-                                          timeout=5)
-        headers = {}
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        if body is not None:
-            headers["Content-Type"] = ctype
-        conn.request(method, path, body=body, headers=headers)
-        resp = conn.getresponse()
-        data = resp.read().decode("utf-8")
-        conn.close()
-        return resp.status, data
-
-    srv, port = serve(make_feedback_api_handler(
-        state, token="test-token-123", enabled=True))
-    try:
-        code, body = call(port, "GET", "/")
-        check("api health root unchanged",
-              code == 200 and body == "qq-bridge alive")
-        code, _ = call(port, "GET", "/api/status")
-        check("api no token header 401", code == 401)
-        code, _ = call(port, "GET", "/api/status", token="wrong")
-        check("api wrong token 401", code == 401)
-        code, body = call(port, "GET", "/api/status",
-                          token="test-token-123")
-        st = json.loads(body)
-        check("api status fields",
-              code == 200 and st["version"] == "abc1234deadbeef"
-              and st["heartbeat_fresh"] and st["gateway_ready"]
-              and st["feedback_new"] == 1
-              and st["feedback_total"] == 2)
-        (state / "runtime_mode.json").write_text(json.dumps({
-            "runtime_mode": "offline_safe", "mode": "offline_safe",
-            "status": "degraded", "decision_backend": "rules_only"}),
-            encoding="utf-8")
-        code, body = call(port, "GET", "/api/status",
-                          token="test-token-123")
-        st_off = json.loads(body)
-        check("api degraded offline status",
-              code == 200 and st_off["status"] == "degraded"
-              and st_off["runtime_mode"] == "offline_safe"
-              and st_off["decision_backend"] == "rules_only")
-        code, body = call(port, "GET", "/api/feedback?status=new",
-                          token="test-token-123")
-        check("api offline feedback read closed 403",
-              code == 403 and "offline_safe" in body)
-        code, body = call(
-            port, "POST", "/api/feedback/ack",
-            token="test-token-123",
-            body=json.dumps({"ids": [e["id"]], "status": "done"}))
-        check("api offline ack closed 403",
-              code == 403 and "offline_safe" in body)
-        (state / "runtime_mode.json").unlink()
-        code, body = call(port, "GET",
-                          "/api/feedback?status=new",
-                          token="test-token-123")
-        fb = json.loads(body)
-        check("api feedback status=new",
-              code == 200 and fb["count"] == 1
-              and fb["feedback"][0]["id"] == e2["id"])
-        code, body = call(
-            port, "GET", f"/api/feedback?since={e['id']}",
-            token="test-token-123")
-        check("api feedback since id",
-              json.loads(body)["count"] == 1)
-        code, _ = call(port, "GET", "/api/feedback?status=bogus",
-                       token="test-token-123")
-        check("api feedback bad status 400", code == 400)
-        code, body = call(
-            port, "POST", "/api/feedback/ack",
-            token="test-token-123",
-            body=json.dumps({"ids": [e2["id"], "fb-nope"],
-                             "status": "rejected"}))
-        ack = json.loads(body)
-        check("api ack rejected + missing",
-              code == 200 and ack["updated"] == [e2["id"]]
-              and ack["missing"] == ["fb-nope"]
-              and store.entries()[-1]["status"] == "rejected")
-        code, _ = call(port, "POST", "/api/feedback/ack",
-                       token="test-token-123",
-                       body=json.dumps({"ids": [e2["id"]],
-                                        "status": "new"}))
-        check("api ack bad status 400", code == 400)
-        code, _ = call(port, "POST", "/api/feedback/ack",
-                       token="test-token-123", body="ids=x",
-                       ctype="text/plain")
-        check("api ack non-json 415", code == 415)
-        code, _ = call(port, "POST", "/api/feedback/ack",
-                       token="test-token-123",
-                       body="x" * 20000)
-        check("api ack oversize body 413", code == 413)
-        code, _ = call(port, "GET", "/api/nope",
-                       token="test-token-123")
-        check("api unknown route 404", code == 404)
-    finally:
-        srv.shutdown()
-    # no token configured -> API closed, health still up
-    srv, port = serve(make_feedback_api_handler(
-        state, token="", enabled=True))
-    try:
-        code, _ = call(port, "GET", "/api/status",
-                       token="anything")
-        check("api no token configured 403", code == 403)
-        code, body = call(port, "GET", "/")
-        check("api closed health still 200",
-              code == 200 and body == "qq-bridge alive")
-    finally:
-        srv.shutdown()
-    # disabled switch -> 403 even with token
-    srv, port = serve(make_feedback_api_handler(
-        state, token="test-token-123", enabled=False))
-    try:
-        code, _ = call(port, "GET", "/api/feedback",
-                       token="test-token-123")
-        check("api disabled switch 403", code == 403)
-    finally:
-        srv.shutdown()
-    # daemon/config wiring
-    root = Path(__file__).parent.parent
-    daemon_src = (root / "daemon.py").read_text(encoding="utf-8")
-    for key in ("feedback_tool_enabled", "feedback_max_per_hour",
-                "feedback_api_enabled", "FEEDBACK_TOOLS",
-                "FeedbackStore", "feature_feedback"):
-        check(f"feedback wired daemon: {key}", key in daemon_src)
-    app_src = (root / "app.py").read_text(encoding="utf-8")
-    check("feedback wired app token env",
-          "FEEDBACK_API_TOKEN" in app_src
-          and "make_feedback_api_handler" in app_src)
-    cfg_file = json.loads((root / "config.json").read_text(
-        encoding="utf-8"))
-    check("feedback wired config.json",
-          cfg_file.get("feedback_tool_enabled") is True
-          and cfg_file.get("feedback_max_per_hour") == 5
-          and cfg_file.get("feedback_api_enabled") is True
-          and "feature_feedback" in
-          cfg_file.get("deepseek_system_prompt", ""))
 
 def test_stickers(tmp):
     import random as _random
@@ -1454,7 +1211,7 @@ def test_capability():
                    "事实类问题", "知识里没有", "先查证再答",
                    "不凭印象编", "换关键词或换站点重试",
                    "学术问题认真答",
-                   "feature_feedback", "send_sticker", "只发不看",
+                   "send_sticker", "只发不看",
                    "set_timezone", "全部作废", "不要编造"):
         check(f"capability contains {needle}", needle in text)
     for stale in ("系统自动判定执行", "系统自动判定",
@@ -1463,11 +1220,11 @@ def test_capability():
     # Disabled features are never claimed.
     off = capability_prompt({
         "moderation_enabled": False, "sticker_tool_enabled": False,
-        "feedback_tool_enabled": False, "web_tools_enabled": False,
+        "web_tools_enabled": False,
         "memory_enabled": False, "silence_enabled": False,
         "recall_own_enabled": False,
         "timezone_tool_enabled": False})
-    for absent in ("管理全群", "send_sticker", "feature_feedback",
+    for absent in ("管理全群", "send_sticker",
                    "web_search", "长期记忆", "给自己禁言",
                    "任何人@你说撤回", "set_timezone"):
         check(f"capability off hides {absent}", absent not in off)
@@ -1643,10 +1400,6 @@ def test_cost_ledger_and_trim(tmp):
     days = json.loads((Path(tmp) / "usage_stats.json")
                       .read_text(encoding="utf-8"))["days"]
     check("ledger retention", len(days) == 3)
-    # /api/status exposes usage_today.
-    handler = make_feedback_api_handler(
-        Path(tmp), token="t", enabled=True)
-    check("api handler builds with usage", handler is not None)
     # Trimming: cap + explicit note, short text untouched.
     check("trim short passthrough", trim_tool_result("短", 100) == "短")
     trimmed = trim_tool_result("字" * 5000, 4000)
@@ -1702,9 +1455,6 @@ def test_cost_ledger_and_trim(tmp):
     check("cost max_tokens wired", 'body["max_tokens"]' in daemon_src)
     check("cost merge wired", "merge_superseded(" in daemon_src
           and "burst merge" in daemon_src)
-    app_src = (root / "app.py").read_text(encoding="utf-8")
-    check("cost status usage wired",
-          "usage_enabled=_usage_enabled" in app_src)
 
 
 def test_voice_card(tmp):
@@ -3249,8 +2999,8 @@ def test_tool_table():
     from features import Tool, ToolContext, ToolTable
     reg = build_tool_table()
     names = set(reg.tools)
-    check("tool table all tools", len(names) == 17
-          and {"web_search", "memory_save", "feature_feedback",
+    check("tool table all tools", len(names) == 16
+          and {"web_search", "memory_save",
                "send_sticker", "see_image", "list_members",
                "set_reminder"} <= names)
     member = [d["function"]["name"] for d in
@@ -3287,7 +3037,7 @@ def test_monolith_wiring(tmp):
     # pre-judge sequence are fixed in code.
     from features import build_tool_table, run_pre_judges, tool_table
     reg = build_tool_table()
-    check("built-in tool table complete", len(reg.tools) == 17
+    check("built-in tool table complete", len(reg.tools) == 16
           and set(reg.tools) == set(tool_table().tools))
     check("tool table has no registration API",
           not hasattr(reg, "register"))
@@ -3410,48 +3160,6 @@ def test_entry_and_backend(tmp):
           "QQBOT_APP_SECRET=" not in proc.stdout)
 
 
-def test_feedback_concurrency(tmp):
-    from features import FeedbackStore
-    store = FeedbackStore(Path(tmp) / "feedback_concurrency")
-    status, seed = store.add("bug", "seed concurrent title", "detail",
-                             "reason", max_per_hour=0)
-    check("feedback concurrency seed", status == "recorded")
-    start = threading.Event()
-    errors = []
-
-    def adder(tid):
-        try:
-            start.wait()
-            for i in range(150):
-                st, _entry = store.add(
-                    "bug", f"conc-{tid}-{uuid.uuid4().hex}",
-                    "detail", "reason", max_per_hour=0)
-                if st != "recorded":
-                    errors.append((tid, i, st))
-        except Exception as exc:
-            errors.append(repr(exc))
-
-    def acker():
-        try:
-            start.wait()
-            for i in range(1000):
-                store.ack([seed["id"]], "done" if i % 2 else "seen")
-        except Exception as exc:
-            errors.append(repr(exc))
-
-    threads = [threading.Thread(target=adder, args=(t,))
-               for t in range(2)]
-    threads.append(threading.Thread(target=acker))
-    for t in threads:
-        t.start()
-    start.set()
-    for t in threads:
-        t.join(timeout=120)
-    entries = store.entries()
-    check("feedback concurrent add/ack 1000 rounds zero loss",
-          not errors and not any(t.is_alive() for t in threads)
-          and len(entries) == 1 + 2 * 150)
-
 
 def main():
     with tempfile.TemporaryDirectory() as tmp:
@@ -3461,8 +3169,6 @@ def main():
         test_silence(tmp)
         test_timezone(tmp)
         test_aliases(tmp)
-        test_feedback(tmp)
-        test_feedback_concurrency(tmp)
         test_stickers(tmp)
         test_cost_ledger_and_trim(tmp)
         test_voice_card(tmp)

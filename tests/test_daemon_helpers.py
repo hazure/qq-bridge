@@ -40,7 +40,7 @@ class TestExplicitLookup(unittest.IsolatedAsyncioTestCase):
         bridge.silence = Mock()
         bridge.silence.remaining.return_value = 0
         bridge.timezones = {}
-        bridge.memories = bridge.feedback = bridge.stickers = bridge.reminders = None
+        bridge.memories = bridge.stickers = bridge.reminders = None
         self.record = dict(scene='group', chat_id='room', group_openid='room',
                            user_openid='member', msg_id='source',
                            content='<@BOT> /tool web_search {"query":"原始 关键词"}')
@@ -594,8 +594,7 @@ class TestDaemonHelpers(unittest.TestCase):
                          'public_transport.py'):
                 shutil.copy(ROOT/name, root/name)
             env = dict(os.environ, BRIDGE_DIR=tmp, QQ_BRIDGE_HOME=tmp,
-                       QQBOT_APP_ID='', QQBOT_APP_SECRET='', DEEPSEEK_API_KEY='',
-                       FEEDBACK_API_TOKEN='short-fixture')
+                       QQBOT_APP_ID='', QQBOT_APP_SECRET='', DEEPSEEK_API_KEY='')
             def run(command):
                 return subprocess.run(command, cwd=root, env=env, capture_output=True,
                                       text=True, timeout=5)
@@ -611,7 +610,6 @@ class TestDaemonHelpers(unittest.TestCase):
             for name in entries:
                 proc = run([sys.executable, name, '--check'])
                 self.assertEqual(proc.returncode, 0, proc.stderr)
-                self.assertIn('请重新生成', proc.stdout)
                 self.assertIn('offline_safe', proc.stdout)
 
     def test_summary_and_explicit_baseline(self):

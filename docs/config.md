@@ -124,12 +124,6 @@
 - `deepseek_model` = `"deepseek-chat"`
 - `deepseek_system_prompt` = `"你叫诺喵莉，是群里的普通群友，有点雌小鬼的得意劲，聪明好胜，喜欢逗熟人，嘴硬也会认栽。你不是客服，也不是AI助手。闲聊顺着群里的节奏，能几个字接住就停。认真提问、写代码或邀请展…`
 
-### feedback_*
-
-- `feedback_api_enabled` = `true`
-- `feedback_max_per_hour` = `5`
-- `feedback_tool_enabled` = `true`
-
 ### gateway_*
 
 - `gateway_recover_seconds` = `20`
@@ -342,7 +336,7 @@
 
 ### web_*
 
-- 仓库配置各工具组 `enabled=true`、`allowFrom=["*"]`（feedback 除外，默认关闭），群聊与私聊所有用户都可触发对应工具。限定账号时把 `*` 替换为具体发送者 OpenID，紧急停用设 `enabled=false`。已有部署使用共享 `config.json`，升级代码不会覆盖这份文件。
+- 仓库配置各工具组 `enabled=true`、`allowFrom=["*"]`，群聊与私聊所有用户都可触发对应工具。限定账号时把 `*` 替换为具体发送者 OpenID，紧急停用设 `enabled=false`。已有部署使用共享 `config.json`，升级代码不会覆盖这份文件。
 - Web 的 `allowed_senders` 与 `allowFrom` 同义，同时设置时优先使用 `allowed_senders`。`/tool web_search {"query":"DeepSeek"}` 优先请求 DuckDuckGo Lite，空页、挑战或异常时最多回退一次 HTML 端点，无需 API Key。打开结果须另发命令。
 - `web_search_allowed_hosts` 默认含 `lite.duckduckgo.com`、`html.duckduckgo.com`。`web_fetch_allowed_hosts` 是已知站点名单，兼容 `web_allowed_hosts`。新键优先。
 - `web_fetch_initial_allow_any_public=true` 允许直接指定公网域名和公网 IP。关闭时首个请求查抓取名单。`web_search_follow_result_redirects=true` 允许用户选择 DuckDuckGo 包装链接。`web_follow_unknown_after_trusted` 默认为 `verify`，未知站外跳转先检查仿冒域名。`block` 禁止未知跳转，`allow` 允许并保留告警。任何模式都校验协议与地址。
@@ -384,9 +378,7 @@
 - `web_fetch_max_redirects=10` 允许跟随十次跳转。后续公网域名可跨名单，每跳仍校验 HTTP(S)、域名和全部解析结果。超限告警并返回 `too_many_redirects`。设为 0 禁止跟随。
 - 默认 `decisions_log_max_bytes=5000000`、`decisions_log_backups=2`。写入整批会超限时先轮转，再将整批写入新文件。如果单条本身就超过上限，该批直接追加并记录大小告警，下一批正常写入时再判断轮转。`.1` 和 `.2` 权限为 0600，按代数覆盖，无固定天数。
 - 在线心跳的 `decision_write_latency.p50_ms`、`p99_ms` 统计当前进程最近 256 次决策日志写盘耗时，含等待文件锁和轮转。单次达到 50 ms 时记录警告，不含 JSON 序列化和强制磁盘同步。
-- `FEEDBACK_API_TOKEN` 去掉首尾空白后至少 16 字符。升级前可在可信终端用 `openssl rand -hex 16` 生成并同步更新服务端和调用方。过短会禁用全部 `/api/*` 并提示重新生成，根路径和 `/health` 仍可访问。机器人在线模式由另外三项必需凭据决定。
 - 记忆注入统计事件只在有记忆召回/注入时写入 `decisions.jsonl`；`decisions.jsonl` 按 `decisions_log_max_bytes` 自动轮转。
-- `/api/status` 在 offline_safe 下保持本地只读可访问并返回 `status=degraded`，`/api/feedback` 读写均 403。
 
 ## M2 撤回数据约定
 

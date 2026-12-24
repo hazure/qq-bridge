@@ -119,10 +119,6 @@ def load_environment() -> dict:
     register_secret_values(
         value for key, value in os.environ.items()
         if any(m in key.upper() for m in SENSITIVE_MARKERS))
-    token = os.environ.get("FEEDBACK_API_TOKEN", "")
-    if token and len(token.strip()) < 16:
-        _log("FEEDBACK_API_TOKEN 长度不足 16 字符，/api/* 接口已禁用，请重新生成")
-        os.environ["FEEDBACK_API_TOKEN"] = ""
     _log(f"已加载 {loaded} 个变量，其中 {sensitive} 个为敏感项")
     return {"source": source, "loaded": loaded, "sensitive": sensitive}
 

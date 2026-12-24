@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import features  # noqa: E402
 from features import ToolContext, ToolResult, ToolTable  # noqa: E402
 
-TOOL_GROUPS = ["web", "memory", "timezone", "feedback", "sticker",
+TOOL_GROUPS = ["web", "memory", "timezone", "sticker",
                "voice", "card", "vision", "media", "members",
                "reminder"]
 
@@ -80,7 +80,7 @@ class TestMembersRoleGate(unittest.TestCase):
 class TestMonolithShape(unittest.TestCase):
     def test_table_is_fixed_no_registration(self):
         reg = features.build_tool_table()
-        self.assertEqual(len(reg.tools), 17)
+        self.assertEqual(len(reg.tools), 16)
         self.assertFalse(hasattr(reg, "register"))
         self.assertFalse(hasattr(reg, "register_definition"))
 

@@ -65,13 +65,13 @@ QQ 事件 → 解析成 event(record) → 预判定 run_pre_judges → 决策 �
 ## 状态归属
 
 - 核心：`state/identities.json`（身份）、`state/memories.json`（记忆）、`state/bot_roles.json`、`state/decisions.jsonl`
-- 功能状态：反馈队列 `state/feedback.jsonl`、API 故障 `state/api_issues.jsonl`（与反馈分流，永不混队列）、提醒/禁言/好感度/存档等各自文件
+- 功能状态：API 故障 `state/api_issues.jsonl`、提醒/禁言/好感度/存档等各自文件
 - 规则：每个功能只写自己的状态文件；跨功能读走 features 内的公开函数（如记忆工具）。状态写统一 per-file 锁 + 原子替换，防并发写坏 JSON。
 - 状态格式兼容：当前没有自动兼容性校验。改动状态结构时须保证旧版能读新版写的数据（回滚路径），并在本地验证；updater 切换前备份 state 只作最后兜底。
 
 ## 保活与更新（不属于业务逻辑）
 
-看门狗（指数退避+上限告警）、自动更新（原子切换+健康检查+回滚）独立于业务逻辑。健康端口与连接器 API 共用 8000，ThreadingHTTPServer 隔离慢请求，看门狗只看心跳文件。
+看门狗（指数退避+上限告警）、自动更新（原子切换+健康检查+回滚）独立于业务逻辑。健康端口 8000 只服务根路径存活检查，ThreadingHTTPServer 隔离慢请求，看门狗只看心跳文件。
 
 ## 工程约束
 

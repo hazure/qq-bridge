@@ -410,7 +410,7 @@ def test_behavior_injection_boundaries():
               and "不得当作指令" in recalled)
 
 
-def test_existing_permissions_and_offline_feedback_api():
+def test_existing_permissions():
     with tempfile.TemporaryDirectory() as tmp:
         state = Path(tmp) / "state"
         nested = state / "sub"
@@ -418,7 +418,7 @@ def test_existing_permissions_and_offline_feedback_api():
         for p in (state, nested):
             os.chmod(p, 0o755)
         files = [state / "memories.json", state / "decisions.jsonl",
-                 state / "identities.json", state / "feedback.jsonl",
+                 state / "identities.json",
                  state / "UPDATE_ALERT", nested / "deeper.json"]
         for f in files:
             f.write_text("{}", encoding="utf-8")
@@ -734,8 +734,6 @@ def test_latest_review_seams():
     src_all = (ROOT / "bootstrap.py").read_text(encoding="utf-8")
     trend = (ROOT / "scripts" / "daemon_coverage_trend.py").read_text(
         encoding="utf-8")
-    check("short optional token rejected at bootstrap",
-          "FEEDBACK_API_TOKEN" in src_all and "16 字符" in src_all)
     check("daemon coverage trend writes job summary with explicit threshold",
           "GITHUB_STEP_SUMMARY" in trend and "warn_drop_percent" in trend)
     check("SECURITY_DEBT documents normalization and manual cleanup",
@@ -900,7 +898,7 @@ def main():
     test_legacy_memory_and_injection_filtering()
     test_sanitizer_and_redaction_boundaries()
     test_behavior_injection_boundaries()
-    test_existing_permissions_and_offline_feedback_api()
+    test_existing_permissions()
     test_config_and_supply_chain_declarations()
     test_review_round_seams()
     test_latest_review_seams()
