@@ -5805,6 +5805,8 @@ def run_media_tool(name: str, args: dict, cfg: dict,
                 source, Path(context.get("state_dir") or ".")
                 / "media", cfg, kind)
         except Exception as exc:
+            logger.warning('media download failed kind=%s err=%s',
+                           kind, str(exc)[:160])
             return (f"下载失败（{str(exc)[:120]}），没发成。"
                     f"把链接直接发给对方：{source}")
         path = str(dest)
@@ -5832,6 +5834,7 @@ def run_media_tool(name: str, args: dict, cfg: dict,
         fallback = caption or f"[{kind}文件发送失败]"
     pending.append({"kind": kind, "path": path, "text": caption,
                     "fallback_text": fallback})
+    logger.info('media queued kind=%s path=%s', kind, path)
     limiter.record(str(context.get("chat_id") or ""))
     return (f"已排队发送{kind}，会随你这条回复发出去。"
             "回复正文简短配一句就行，别重复贴链接。")
