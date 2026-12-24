@@ -2167,8 +2167,11 @@ class Bridge(OutboundSender):
                     diagnose_web_fetch, diagnostic[1], self.cfg, sender,
                     record['sender_member_role'])
             _write_json_atomic(
-                OUTBOX / f"{msg_id}.json", {"replies": [quick_text]}
-            )
+                OUTBOX / f"{msg_id}.json",
+                {"replies": [quick_text],
+                 "markdown": bool(
+                     self.cfg.get("markdown_reply_enabled", True)
+                     and looks_like_markdown(quick_text))})
             logger.info("quick command answered by daemon for %s", msg_id)
             return
         if event.chat_scope == "c2c" and self.cfg["typing"]:
