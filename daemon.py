@@ -4574,10 +4574,14 @@ class Bridge(OutboundSender):
                     allowed = tool_policy(self.cfg, 'memory').get('allowFrom')
                     if (self._memory_scopes(record) and record.get('user_openid')
                             and isinstance(allowed, list) and ('*' in allowed or record['user_openid'] in allowed)
-                            and not re.search('别记|不要记|不许记|别存|忘掉', _lookup_text(record))):
+                            and not re.search('别记|不要记|不许记|别存', _lookup_text(record))):
                         offered.add('memory_recall')
                         offered |= {'memory_update', 'memory_forget'}
-                        if self.cfg.get('memory_model_write_enabled') is True and msg_id:
+                        # An explicit forget request must reach
+                        # memory_forget, but must not invite a fresh save
+                        # of the thing being forgotten.
+                        if (self.cfg.get('memory_model_write_enabled') is True and msg_id
+                                and not re.search('忘掉|忘记|删掉|删除', _lookup_text(record))):
                             offered.add('memory_save')
                     if _lookup_text(record) and not re.search(r'https?://', _lookup_text(record), re.I):
                         offered.add('web_search')
