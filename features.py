@@ -5725,7 +5725,11 @@ def download_public_file(url: str, dest_dir: Path, cfg: dict,
     every redirect hop (same rules as web_fetch), size cap."""
     max_bytes = int(cfg.get("media_max_bytes") or 20 * 1024 * 1024)
     timeout = float(cfg.get("media_download_timeout_seconds") or 30)
-    allowed = cfg.get('media_allowed_hosts') or []
+    # send_media downloads: empty media_send_allowed_hosts means any
+    # public host (validate_public_url still blocks private/reserved
+    # addresses); a non-empty list restricts to those domains. The
+    # archive allowlist (media_allowed_hosts, QQ CDN) is separate.
+    allowed = cfg.get('media_send_allowed_hosts') or None
     current = validate_public_url(url, allowed_hosts=allowed)
     opener = public_transport.opener(_NoRedirect())
     data = b""

@@ -619,6 +619,7 @@ DEFAULT_CONFIG: dict = {
     "media_tool_enabled": True,
     "media_max_per_hour": 4,
     "media_allowed_hosts": ["qpic.cn", "multimedia.nt.qq.com", "multimedia.nt.qq.com.cn"],
+    "media_send_allowed_hosts": [],
     "media_min_interval_s": 180,
     "media_max_bytes": 20971520,
     "media_download_timeout_seconds": 30,
@@ -749,7 +750,7 @@ _LIST_KEYS = ("allow_openids", "allow_group_member_openids", "block_openids",
               "api_issue_email_recipients",
               "api_issue_email_whitelist_extra",
               "web_allowed_hosts", "web_fetch_allowed_hosts", "web_search_allowed_hosts",
-              "media_allowed_hosts", "action_allowlist")
+              "media_allowed_hosts", "media_send_allowed_hosts", "action_allowlist")
 _BOOL_KEYS = ("allow_all_c2c", "typing", "group_full_messages", "actions_enabled",
               "proactive_enabled", "voice_asr", "quick_commands",
               "local_decision_enabled", "mentions_others_block",

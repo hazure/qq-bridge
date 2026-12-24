@@ -234,6 +234,7 @@
   },
   "action_allowlist": [],
   "media_allowed_hosts": ["qpic.cn", "multimedia.nt.qq.com", "multimedia.nt.qq.com.cn"],
+  "media_send_allowed_hosts": [],
   "web_search_allowed_hosts": [
     "lite.duckduckgo.com",
     "html.duckduckgo.com"
