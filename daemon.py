@@ -4614,7 +4614,7 @@ class Bridge(OutboundSender):
                     offered = set()
                     allowed = tool_policy(self.cfg, 'memory').get('allowFrom')
                     if (self._memory_scopes(record) and record.get('user_openid')
-                            and isinstance(allowed, list) and record['user_openid'] in allowed
+                            and isinstance(allowed, list) and ('*' in allowed or record['user_openid'] in allowed)
                             and not re.search('别记|不要记|不许记|别存|忘掉', _lookup_text(record))):
                         offered.add('memory_recall')
                         if self.cfg.get('memory_model_write_enabled') is True and msg_id:

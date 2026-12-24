@@ -39,7 +39,8 @@ class WebFetch(unittest.TestCase):
 
     def test_gate(self):
         with patch('socket.getaddrinfo') as dns:
-            self.assertIn('无权限', self.fetch('private'))
+            self.assertNotIn('无权限', self.fetch('private'))  # wildcard covers private too
+            dns.reset_mock()
             self.assertIn('未启用', self.fetch(sender=''))
             policy = self.cfg['tools']['web']
             policy['allowFrom'] = ['other']

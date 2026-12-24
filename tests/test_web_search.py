@@ -160,7 +160,7 @@ class WebSearch(unittest.TestCase):
         self.assertLessEqual(len(raw), 1000)
 
     def test_registry_denials_are_blocked_before_search(self):
-        for options in (dict(scene='private'), dict(sender=''), dict(enabled=False),
+        for options in (dict(sender=''), dict(enabled=False),
                         dict(allowed=('other',)), dict(allowed=()), dict(approved=False)):
             with self.subTest(options=options), patch.object(features, 'web_search') as search:
                 raw = self.run_search(**options)

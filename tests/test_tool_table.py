@@ -99,6 +99,18 @@ class TestMonolithShape(unittest.TestCase):
         self.assertNotIn("web_search", names)
 
 
+class TestWildcardAllowFrom(unittest.TestCase):
+    def test_wildcard_matches_private_sender(self):
+        reg = features.build_tool_table()
+        cfg = {"web_tools_enabled": True,
+               "tools": {"web": {"enabled": True, "allowFrom": ["*"]}}}
+        ctx = ToolContext(cfg=cfg, scene="private", sender="anyone",
+                          approval=("web_search", {"query": "x"}))
+        # Gate must pass (handler may fail upstream, but not on permission).
+        result = reg.run("web_search", {"query": "x"}, ctx)
+        self.assertNotIn("无权限", str(result))
+
+
 class TestPreJudges(unittest.TestCase):
     def test_fixed_sequence(self):
         # moderation signal surfaces, never blocks alone

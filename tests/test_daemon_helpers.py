@@ -349,13 +349,11 @@ class TestExplicitLookup(unittest.IsolatedAsyncioTestCase):
         search.assert_called_once()
         self.assertIn('Python Docs', (daemon.OUTBOX / 'source.json').read_text())
 
-    async def test_private_wildcard_is_not_authorization(self):
+    async def test_private_wildcard_is_authorization(self):
         self.record.update(scene='c2c', group_openid='')
-        with patch.object(features, 'web_search') as search:
+        with patch.object(features, 'web_search', return_value='{}') as search:
             await self.bridge._deepseek_reply_locked(self.record)
-        search.assert_not_called()
-        self.bridge._deepseek_chat.assert_not_awaited()
-        self.assertIn('未获得该工具的使用权限', (daemon.OUTBOX / 'source.json').read_text())
+        search.assert_called()
 
     async def test_invalid_index_never_sends_first_image(self):
         self.record.update(content='/tool see_image {"question":"OCR","image_indexes":[2]}',

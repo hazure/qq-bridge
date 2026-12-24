@@ -342,7 +342,7 @@
 
 ### web_*
 
-- 仓库配置 `tools.web.enabled=true`、`tools.vision.enabled=true`、`allowFrom=["*"]` 只在群聊对有平台身份的用户开放 `web_fetch` / `web_search`、`see_image`。限定账号时把 `*` 替换为具体发送者 OpenID，紧急停用设 `enabled=false`。已有部署使用共享 `config.json`，升级代码不会覆盖这份文件。
+- 仓库配置各工具组 `enabled=true`、`allowFrom=["*"]`（feedback 除外，默认关闭），群聊与私聊所有用户都可触发对应工具。限定账号时把 `*` 替换为具体发送者 OpenID，紧急停用设 `enabled=false`。已有部署使用共享 `config.json`，升级代码不会覆盖这份文件。
 - Web 的 `allowed_senders` 与 `allowFrom` 同义，同时设置时优先使用 `allowed_senders`。`/tool web_search {"query":"DeepSeek"}` 优先请求 DuckDuckGo Lite，空页、挑战或异常时最多回退一次 HTML 端点，无需 API Key。打开结果须另发命令。
 - `web_search_allowed_hosts` 默认含 `lite.duckduckgo.com`、`html.duckduckgo.com`。`web_fetch_allowed_hosts` 是已知站点名单，兼容 `web_allowed_hosts`。新键优先。
 - `web_fetch_initial_allow_any_public=true` 允许直接指定公网域名和公网 IP。关闭时首个请求查抓取名单。`web_search_follow_result_redirects=true` 允许用户选择 DuckDuckGo 包装链接。`web_follow_unknown_after_trusted` 默认为 `verify`，未知站外跳转先检查仿冒域名。`block` 禁止未知跳转，`allow` 允许并保留告警。任何模式都校验协议与地址。
@@ -368,7 +368,7 @@
 
 ## 安全相关开关（新增）
 
-工具需要启用对应功能开关和工具组，例如 `"tools":{"web":{"enabled":true,"allowFrom":["具体发送者 OpenID"]},"vision":{"enabled":true,"allowFrom":["具体发送者 OpenID"]}}`。`allowFrom=["*"]` 仅对群聊的 `web_fetch`/`web_search`/`see_image` 生效，私聊仍须列具体发送者 OpenID。每轮至多查询一次，工具返回不能触发其他调用。其他工具仍要求明确授权。缺失或空名单时拒绝，紧急关闭用 `tools: {}`。旧配置的 `plugins` 段仍可读。
+工具需要启用对应功能开关和工具组，例如 `"tools":{"web":{"enabled":true,"allowFrom":["具体发送者 OpenID"]},"vision":{"enabled":true,"allowFrom":["具体发送者 OpenID"]}}`。`allowFrom=["*"]` 表示该组工具对所有发送者开放（群聊与私聊）；限定账号时把 `*` 替换为具体发送者 OpenID。每轮至多查询一次，工具返回不能触发其他调用。其他工具仍要求明确授权。缺失或空名单时拒绝，紧急关闭用 `tools: {}`。旧配置的 `plugins` 段仍可读。
 
 `media_allowed_hosts` 独立限制图片、语音及文件下载（默认含 `qpic.cn`、`multimedia.nt.qq.com`、`multimedia.nt.qq.com.cn`），空名单时禁用下载；语音和图片共用归档大小、超时上限且拒绝跳转。语音下载失败仍可使用 QQ 事件自带的识别文字。`action_allowlist` 只授权可信本机动作队列中的明确动作名，缺失或空数组时拒绝。不要对群成员开放队列写权限。模型不能通过 `send_media` 读取 state 中的业务数据。
 

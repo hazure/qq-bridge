@@ -6821,9 +6821,10 @@ def make_feedback_api_handler(state_dir: Path, token: str = "",
 # re-checked here before any handler runs.
 
 ROLE_RANK = {"member": 0, "admin": 1, "owner": 2}
-# Groups whose tools may use allowFrom=["*"] in group chat only.
-GROUP_WILDCARD_TOOLS = {"web": frozenset({"web_fetch", "web_search"}),
-                        "vision": frozenset({"see_image"})}
+# allowFrom=["*"] in a tool group's policy means any sender may use
+# that group's tools, in group chat and in private chat alike. The
+# wildcard is opt-in per group via config; groups without it still
+# require the sender's openid to be listed explicitly.
 # Tool groups doing network/QQ outbound I/O must not even appear in
 # the model tool list while offline_safe is active.
 OFFLINE_BLOCKED_GROUPS = frozenset({
@@ -7004,9 +7005,7 @@ class ToolTable:
             return ToolResult(f"工具调用失败：{name} 未启用。",
                               ok=False, tool=name)
         allowed = tool_policy(ctx.cfg, tool.group)['allowFrom']
-        group_wildcard = (ctx.scene == 'group' and '*' in allowed
-                          and name in GROUP_WILDCARD_TOOLS.get(tool.group, ()))
-        if not group_wildcard and ctx.sender not in allowed:
+        if '*' not in allowed and ctx.sender not in allowed:
             return ToolResult(f"工具调用失败：{name} 无权限。", ok=False, tool=name)
         if (not valid_arguments(args, tool.parameters) or ctx.approval != (name, args)
                 or not valid_arguments(ctx.approval[1], tool.parameters)):
