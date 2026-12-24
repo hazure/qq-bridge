@@ -91,4 +91,3 @@ assert hb.get("runtime_mode") == "offline_safe", hb
 assert hb.get("decision_backend") == "rules_only", hb
 PYCHK
 echo "lifecycle offline smoke PASS"
-
