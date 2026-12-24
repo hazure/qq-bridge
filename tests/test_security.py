@@ -826,7 +826,9 @@ def test_cve_network():
     for fn in (lambda: features.web_fetch(url, allowed_hosts=[], initial_allow_any_public=False),
                lambda: features._raw_fetch(url, allowed_hosts=[]),
                lambda: features.download_image_bytes(url, {}),
-               lambda: features.download_public_file(url, ROOT, {}, 'file')):
+               lambda: features.download_public_file(
+                   url, ROOT, {'media_send_allowed_hosts': ['other.example']},
+                   'file')):
         with patch('socket.getaddrinfo') as dns, case.assertRaisesRegex(features.FetchError, 'allowlist'):
             fn()
         dns.assert_not_called()
