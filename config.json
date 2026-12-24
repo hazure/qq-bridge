@@ -108,7 +108,7 @@
   "decision_silence_streak_penalty": 0.1,
   "decision_silence_streak_reset_seconds": 600,
   "bot_alias_dynamic_enabled": true,
-  "feedback_tool_enabled": false,
+  "feedback_tool_enabled": true,
   "feedback_max_per_hour": 5,
   "feedback_api_enabled": true,
   "sticker_tool_enabled": true,
