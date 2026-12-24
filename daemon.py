@@ -1154,6 +1154,10 @@ def _strip_internal_markers(text: str) -> str:
     # Bare 【昵称】 target markers leaked before (【小昭】); the only
     # bracket marker allowed through is 【补充】, split later.
     text = re.sub(r"【(?!补充】)[^】]{1,20}】", "", text)
+    # Model sometimes prefixes a bare null/None token (tool-result
+    # leakage); never let it reach the group.
+    text = re.sub(r"^(?:null|None|undefined)\s*(?=[^\s])", "",
+                  text.strip(), flags=re.I)
     return text.strip()
 
 
