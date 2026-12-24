@@ -5068,9 +5068,9 @@ class Bridge(OutboundSender):
 
 
     def _status_report(self, uptime: str) -> str:
-        """Full status for /status: bridge, gateway, decision
-        backend, last DeepSeek call usage and today's totals.
-        Answered by the daemon directly, never via the model."""
+        """Full status for /status, compact: QQ markdown body
+        font is client-fixed and large, so keep lines few and
+        dense instead of one field per line."""
         gateway = "正常" if self.bot_openids else "未就绪"
         backend = getattr(self.decision_backend, "name", "unknown")
         pending = sum(
@@ -5078,12 +5078,10 @@ class Bridge(OutboundSender):
             if not p.name.startswith("."))
         lines = [
             "**诺喵莉状态**",
-            f"- 已运行：{uptime}",
-            f"- 网关：{gateway}",
-            f"- 决策后端：{backend}",
-            f"- 模型：{self.cfg.get('deepseek_model')}",
-            f"- 待回复：{pending} 条",
-            f"- 私聊：{'所有人可聊' if self.cfg.get('allow_all_c2c') else '白名单'}"
+            f"运行 {uptime} · 网关{gateway} · {backend} · "
+            f"{self.cfg.get('deepseek_model')}",
+            f"待回复 {pending} 条 · 私聊"
+            f"{'所有人可聊' if self.cfg.get('allow_all_c2c') else '白名单'}"
             f"（白名单 {len(self.cfg.get('allow_openids', []))} 人）",
         ]
         last = self._last_usage
@@ -5092,31 +5090,29 @@ class Bridge(OutboundSender):
             rate = c.get("cache_hit_rate")
             ago = _fmt_uptime(time.time() - last["at"])
             lines += [
-                "**上一条用量**",
-                f"- 场景：{last['scene']}（{ago}前）",
-                f"- 输入：{u.get('prompt_tokens', '?')} tokens"
-                f"（缓存命中 {c.get('cache_hit_tokens', '?')}"
-                f" / 未命中 {c.get('cache_miss_tokens', '?')}）",
-                f"- 输出：{u.get('completion_tokens', '?')} tokens",
-                f"- 总计：{u.get('total_tokens', '?')} tokens",
-                f"- 缓存命中率："
+                f"**上一条**（{last['scene']} · {ago}前）",
+                f"输入 {u.get('prompt_tokens', '?')}"
+                f"（命中 {c.get('cache_hit_tokens', '?')}"
+                f"/未命中 {c.get('cache_miss_tokens', '?')}）"
+                f" · 输出 {u.get('completion_tokens', '?')}"
+                f" · 总计 {u.get('total_tokens', '?')}",
+                "缓存命中率 "
                 + (f"{rate:.1%}" if rate is not None else "无数据"),
             ]
         else:
-            lines += ["**上一条用量**", "- 本次启动后还没调用过模型"]
+            lines += ["**上一条** 本次启动后还没调用过模型"]
         try:
             today = self.usage_ledger.today(
                 tz_spec=str(self.cfg.get("timezone_default")
                             or "Asia/Shanghai"))
             rate = today.get("cache_hit_rate")
             lines += [
-                "**今日累计**",
-                f"- 调用：{today.get('calls', 0)} 次",
-                f"- 输入：{today.get('input_tokens', 0)} tokens"
+                f"**今日** 调用 {today.get('calls', 0)} 次",
+                f"输入 {today.get('input_tokens', 0)}"
                 f"（命中 {today.get('cache_hit_tokens', 0)}"
-                f" / 未命中 {today.get('cache_miss_tokens', 0)}）",
-                f"- 输出：{today.get('output_tokens', 0)} tokens",
-                f"- 缓存命中率："
+                f"/未命中 {today.get('cache_miss_tokens', 0)}）"
+                f" · 输出 {today.get('output_tokens', 0)}",
+                "缓存命中率 "
                 + (f"{rate:.1%}" if rate is not None else "无数据"),
             ]
         except Exception:
