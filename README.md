@@ -20,7 +20,7 @@
 
 ## 配置在哪
 
-- 密钥只在 `.env`（不进仓库）；其余参数全在 `config.json`，每个参数都真实生效；工具插件开关在 `plugins.<名字>.enabled` 热生效，判定插件开关在各自 `plugins/<名字>/plugin.json` 的 `config.enabled`（重启生效）
+- 密钥只在 `.env`（不进仓库）；其余参数全在 `config.json`，每个参数都真实生效；内置工具组开关在 `tools.<组>.enabled` 热生效（旧配置的 `plugins.<组>` 仍可读）。本项目是整机式设计，没有插件/扩展机制，全部能力内置
 - 细节见 [docs/config.md](docs/config.md)
 
 ## 常见问题
@@ -33,7 +33,7 @@
 
 ## 测试
 
-- `bash test.sh`：离线全量（features 检查 + 插件/集成 unittest + 回放门禁），CI 同款
+- `bash test.sh`：离线全量（features 检查 + 工具表/集成 unittest + 回放门禁），CI 同款
 - `bash test.sh replay`：回放指标（默认 backend=rules_only；带权重的机器手动 `python3 tests/replay.py --backend torch`）
 - `bash tests/lifecycle_offline.sh`：空密钥启动 → degraded 健康页 → SIGTERM → `clean_exit` 回归
 - `bash tests/test_updater_verify.sh`：模拟签名提交、缺失公钥、未签名提交三种情况，断言 updater 验签分类为 `ok`/`missing_public_key`/`invalid_signature`
@@ -41,7 +41,7 @@
 
 ## 文档
 
-- [架构](docs/architecture.md) · [配置](docs/config.md) · [插件](docs/plugins.md)
+- [架构](docs/architecture.md) · [配置](docs/config.md)
 - [记忆](docs/memory.md) · [反馈与 API 故障](docs/feedback.md) · [功能细节](docs/features.md)
 
 ## 入口与降级
@@ -65,5 +65,5 @@
 - 健康/API 端口默认仅监听 `127.0.0.1`；外部映射请用可信反向代理并设置 `QQ_BRIDGE_BIND_HOST`
 - 撤回联动只对新格式条目（带 `(source_chat_id, source_msg_id)`）自动生效；缺 `source_chat_id` 的旧条目不会按消息 ID 自动删除，可用 `scripts/clean_legacy_memory.py list/clean`（先备份再原子删除，见 docs/memory.md）清理（宁可漏删避免跨群误删）
 - `FEEDBACK_API_TOKEN` 至少 16 字符；`decisions.jsonl` 超过 `decisions_log_max_bytes` 自动轮转；覆盖率基线文件由 PR 手动提交更新（CI 不回写），daemon 趋势告警阈值 0.1pp 并写入 GitHub Actions job summary
-- `daemon.py` 单独统计 `tests.test_daemon_helpers` 覆盖率。下降至少 0.1 个百分点时，CI 在作业摘要显示告警和相对变化。下载本次 `daemon-coverage.json` 后，可用 `python scripts/daemon_coverage_trend.py --update-baseline daemon-coverage.json tests/fixtures/daemon_coverage_baseline.json` 手动更新，检查差异后随 PR 提交。插件门禁另用 `tests/fixtures/coverage_baseline.json`，CI 不回写两份基线。
+- `daemon.py` 单独统计 `tests.test_daemon_helpers` 覆盖率。下降至少 0.1 个百分点时，CI 在作业摘要显示告警和相对变化。下载本次 `daemon-coverage.json` 后，可用 `python scripts/daemon_coverage_trend.py --update-baseline daemon-coverage.json tests/fixtures/daemon_coverage_baseline.json` 手动更新，检查差异后随 PR 提交。features 覆盖率门禁另用 `tests/fixtures/coverage_baseline.json`，CI 不回写两份基线。
 - 已知未覆盖项与接受风险见 [SECURITY_DEBT.md](SECURITY_DEBT.md)；安全回归测试见 `tests/test_security.py`

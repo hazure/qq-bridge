@@ -140,9 +140,9 @@ from features import (
     SecretRedactionFilter, redact_secrets,
     secure_state_permissions, strip_platform_tags,
     tag_untrusted, limit_memory_injection, memory_injection_stats,
+    approved_call, run_pre_judges, tool_policy,
 )
 from decision_backend import RulesBackend, record_backend, select_backend
-from plugin_core import approved_call, plugin_config
 from retract_handler import PendingCleanup, RetractHandler, UncertainRecall
 
 BASE = Path(os.environ.get("QQ_BRIDGE_HOME", Path(__file__).resolve().parent))
@@ -493,7 +493,7 @@ DEFAULT_CONFIG: dict = {
     "decision_cache_ttl_seconds": 120,
     "decisions_log_max_bytes": 5000000,
     "decisions_log_backups": 2,
-    "plugins": {},
+    "tools": {},
     # Context timestamps ([YYYY-MM-DD HH:MM] per message + current
     # time at the end of the dynamic context, never in the fixed
     # system prompt, so prefix cache survives).  Explicit zone,
@@ -873,7 +873,7 @@ _INT_KEYS = (
     "api_issue_email_dedupe_minutes",
     "bot_role_probe_ttl_seconds", "decision_cache_ttl_seconds",
 )
-_DICT_KEYS = ("plugins",)
+_DICT_KEYS = ("tools",)
 _STR_KEYS = ("agent_name", "reply_backend", "deepseek_model",
              "web_follow_unknown_after_trusted", "web_untrusted_marker",
              "deepseek_system_prompt", "owner_name", "bot_name",
@@ -894,6 +894,10 @@ def sanitize_config(raw: dict, base: Optional[dict] = None) -> tuple:
     for key, value in _web_config(raw).items():
         if key == 'web_hook_similar_domain_guard':
             continue
+        if key == 'plugins':
+            # Pre-monolith tool policy section; renamed to tools.
+            # Existing deployment configs keep working.
+            key = 'tools'
         if key == 'web_follow_unknown_after_trusted' and value not in ('verify', 'block', 'allow'):
             errors.append('web_follow_unknown_after_trusted must be verify, block or allow')
             continue
@@ -3660,23 +3664,18 @@ class Bridge(OutboundSender):
         threshold = effective_threshold(
             float(self.cfg.get("local_decision_threshold", 0.6)),
             _social, self.cfg)
-        # Judge chain (plugins): moderation signal, @-others
-        # block, already-answered, silence streak — priority
-        # ordered PreJudges, first BLOCK wins, deltas accumulate.
-        from plugin_core import Decision as _Decision, JudgeContext
-        from plugins import judge_chain as _judge_chain
-        _verdict = _judge_chain().run("pre", JudgeContext(
-            record=record, cfg=self.cfg, recent=_recent_flat,
-            extras={
-                "mentions_others_blocked":
-                    self._mentions_others_blocked(
-                        record, _textual_at_bot),
-                "silence_streak": self._silence_streak,
-                "chat_key": _chat_key,
-                "directed": _social["social"] == "directed",
-                "recv_ts": _t0,
-                "moderation_hit": record.get("moderation_hit"),
-            }))
+        # Pre-judges (fixed sequence): moderation signal,
+        # @-others block, already-answered, silence streak —
+        # first block wins, threshold deltas accumulate.
+        _verdict = run_pre_judges(
+            record, self.cfg, _recent_flat,
+            mentions_others_blocked=self._mentions_others_blocked(
+                record, _textual_at_bot),
+            silence_streak=self._silence_streak,
+            chat_key=_chat_key,
+            directed=_social["social"] == "directed",
+            recv_ts=_t0,
+            moderation_hit=record.get("moderation_hit"))
         _streak_pen = float(
             (_verdict.data.get("silence_streak") or {})
             .get("penalty") or 0)
@@ -3685,7 +3684,7 @@ class Bridge(OutboundSender):
         if _verdict.data.get("already_answered"):
             log["already_answered"] = \
                 _verdict.data["already_answered"]
-        if _verdict.decision is _Decision.BLOCK:
+        if _verdict.blocked:
             if _verdict.data.get("rule"):
                 log["rule"] = _verdict.data["rule"]
             if _verdict.path:
@@ -4608,7 +4607,7 @@ class Bridge(OutboundSender):
                     "web_tool_max_rounds", 3)))
                 if natural and not lookup and _max_rounds:
                     offered = set()
-                    allowed = plugin_config(self.cfg, 'memory').get('allowFrom')
+                    allowed = tool_policy(self.cfg, 'memory').get('allowFrom')
                     if (self._memory_scopes(record) and record.get('user_openid')
                             and isinstance(allowed, list) and record['user_openid'] in allowed
                             and not re.search('别记|不要记|不许记|别存|忘掉', _lookup_text(record))):

@@ -77,8 +77,10 @@ import base64
 import hashlib
 import hmac
 import html
+import inspect
 import ipaddress
 import logging
+import math
 import json
 import os
 import re
@@ -91,13 +93,13 @@ import urllib.request
 import uuid
 import unicodedata
 from http.server import BaseHTTPRequestHandler
-from plugin_core import Tool, ToolContext, ToolRegistry
 import public_transport
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 logger = logging.getLogger("qq-bridge")
 
@@ -3936,7 +3938,7 @@ def diagnose_web_fetch(url, cfg, sender, member_role):
     ctx = ToolContext(cfg=cfg, scene='group', sender=sender, member_role=member_role,
                       approval=('web_fetch', args),
                       extras={'_tool_name': 'web_fetch', 'web_trace': trace})
-    result = tool_registry().run('web_fetch', args, ctx)
+    result = tool_table().run('web_fetch', args, ctx)
     if not result.ok:
         return str(result)
     reason = {
@@ -6810,17 +6812,234 @@ def make_feedback_api_handler(state_dir: Path, token: str = "",
     return FeedbackAPIHandler
 
 
-# ── unified tool registry ───────────────────────────────────────
-# Every model tool registers once with name/description/parameters/
-# requires_role/run; definitions are generated dynamically and the
-# role gate runs before dispatch.  plugins/ (step 2) registers the
-# same tools through register(registry); this builder is the
-# built-in fallback so features.py alone stays fully functional.
+# ── built-in tool dispatch (monolith: fixed table, no plugins) ─────
+# Every capability ships in this file and is wired directly into
+# _tool_handlers() below.  There is no registration API, no loader
+# and no extension point: adding a tool means editing this codebase.
+# Permission still lives in dispatch, not the prompt: the model can
+# hallucinate a call, so role/enabled/allowFrom/approval are all
+# re-checked here before any handler runs.
+
+ROLE_RANK = {"member": 0, "admin": 1, "owner": 2}
+# Groups whose tools may use allowFrom=["*"] in group chat only.
+GROUP_WILDCARD_TOOLS = {"web": frozenset({"web_fetch", "web_search"}),
+                        "vision": frozenset({"see_image"})}
+# Tool groups doing network/QQ outbound I/O must not even appear in
+# the model tool list while offline_safe is active.
+OFFLINE_BLOCKED_GROUPS = frozenset({
+    "web", "vision", "voice", "media", "members",
+})
+
+_LEADING_QQ_MENTION = re.compile(r"^\s*(?:<@!?[0-9A-Za-z]+>\s*)+")
+
+
+def approved_call(text):
+    """Parse only the original sender's complete, explicit request."""
+    text = _LEADING_QQ_MENTION.sub("", str(text or ""), count=1)
+    parts = text.split(maxsplit=2)
+    if len(parts) != 3 or parts[0] != '/tool':
+        return None
+    try:
+        args = json.loads(parts[2])
+    except (ValueError, RecursionError):
+        return None
+    return (parts[1], args) if isinstance(args, dict) else None
+
+
+def valid_arguments(value, schema):
+    kind = schema.get('type', 'object')
+    if kind == 'object':
+        props = schema.get('properties', {})
+        return (isinstance(value, dict) and value.keys() <= props.keys()
+                and set(schema.get('required', ())) <= value.keys()
+                and all(valid_arguments(v, props[k]) for k, v in value.items()))
+    if kind == 'array':
+        return isinstance(value, list) and all(valid_arguments(v, schema['items']) for v in value)
+    if kind in ('number', 'integer'):
+        if type(value) is not int and not (kind == 'number' and type(value) is float and math.isfinite(value)):
+            return False
+        if not schema.get('minimum', value) <= value <= schema.get('maximum', value):
+            return False
+    elif kind == 'string':
+        if not isinstance(value, str) or not schema.get('minLength', 0) <= len(value) <= schema.get('maxLength', len(value)):
+            return False
+    elif kind != 'boolean' or type(value) is not bool:
+        return False
+    return 'enum' not in schema or value in schema['enum']
+
+
+def offline_safe_mode(cfg: dict = None) -> bool:
+    if os.environ.get("QQ_BRIDGE_OFFLINE_SAFE") == "1":
+        return True
+    cfg = cfg or {}
+    return (str(cfg.get("runtime_mode") or cfg.get("mode") or "")
+            == "offline_safe") or cfg.get("offline_safe") is True
+
+
+class ToolResult(str):
+    """Tool output.  Str subclass so legacy callers that treat the
+    result as reply text keep working; ``ok``/``tool`` let dispatch
+    tell a refusal apart from content without parsing Chinese."""
+
+    ok: bool
+    tool: str
+
+    def __new__(cls, text: str, ok: bool = True, tool: str = ""):
+        obj = super().__new__(cls, text)
+        obj.ok, obj.tool = ok, tool
+        return obj
+
+
+@dataclass
+class ToolContext:
+    """Everything a tool run may need, injected by dispatch.
+
+    The model only supplies ``args``; identity, scene, stores and
+    the bot's group role come from here and cannot be forged.
+    """
+    cfg: dict = field(default_factory=dict)
+    scene: str = "private"          # group | private
+    chat_id: str = ""
+    bot_role: str = "unknown"       # member|admin|owner|unknown
+    trace_id: str = ""              # QQ msg_id, joins DS/QQ ids
+    sender: str = ''
+    member_role: str = 'unknown'
+    approval: Optional[tuple] = None
+    extras: dict = field(default_factory=dict)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.extras.get(key, default)
+
+
+@dataclass
+class Tool:
+    name: str
+    description: str
+    parameters: dict                # JSON Schema
+    run: Callable                   # (args, ctx) -> str | awaitable
+    requires_role: Optional[str] = None   # None | admin | owner
+    group: str = ""                 # built-in group, config policy key
+    config_keys: tuple = ()         # cfg switches, all must pass
+    group_only: bool = False
+
+    def definition(self) -> dict:
+        return {"type": "function", "function": {
+            "name": self.name, "description": self.description,
+            "parameters": self.parameters}}
+
+    def role_allowed(self, bot_role: str) -> bool:
+        if not self.requires_role:
+            return True
+        if bot_role not in ROLE_RANK or self.requires_role not in ROLE_RANK:
+            return False
+        return ROLE_RANK[bot_role] >= ROLE_RANK[self.requires_role]
+
+
+def tool_policy(cfg: dict, group: str) -> dict:
+    """Per-group tool policy from config ``tools.<group>``.
+
+    The pre-monolith ``plugins.<group>`` key is still read as a
+    fallback so an existing deployment config keeps working after
+    the upgrade; new configs only write ``tools``.
+    """
+    cfg = cfg or {}
+    for section in ("tools", "plugins"):
+        groups = cfg.get(section)
+        if isinstance(groups, dict):
+            sub = groups.get(group)
+            if isinstance(sub, dict):
+                if group == 'web' and 'allowed_senders' in sub:
+                    return dict(sub, allowFrom=sub['allowed_senders'])
+                return sub
+    return {}
+
+
+class ToolTable:
+    """The fixed set of built-in tools, built once at import of the
+    dispatch path.  Construction takes the complete tuple; there is
+    deliberately no register() — the table cannot grow at runtime.
+    """
+
+    def __init__(self, tools=()):
+        self.tools: dict[str, Tool] = {}
+        for tool in tools:
+            if tool.name in self.tools:
+                raise ValueError(f"duplicate tool: {tool.name}")
+            self.tools[tool.name] = tool
+
+    def get(self, name: str) -> Optional[Tool]:
+        return self.tools.get(name)
+
+    def _enabled(self, tool: Tool, cfg: dict) -> bool:
+        if offline_safe_mode(cfg) and tool.group in OFFLINE_BLOCKED_GROUPS:
+            return False
+        policy = tool_policy(cfg, tool.group)
+        if policy.get('enabled') is not True or not isinstance(policy.get('allowFrom'), list) or not policy['allowFrom']:
+            return False
+        return all(cfg.get(k) is True for k in tool.config_keys)
+
+    def available(self, cfg: dict, bot_role: str = "unknown",
+                  scene: str = "private") -> list:
+        return [t for t in self.tools.values()
+                if self._enabled(t, cfg or {})
+                and t.role_allowed(bot_role)
+                and not (t.group_only and scene != "group")]
+
+    def definitions(self, cfg: dict, bot_role: str = "unknown",
+                    scene: str = "private") -> list:
+        return [t.definition()
+                for t in self.available(cfg, bot_role, scene)]
+
+    def _gate(self, name: str, args: dict, ctx: ToolContext) -> Optional[ToolResult]:
+        tool = self.tools.get(name)
+        if tool is None:
+            return ToolResult(f"未知工具：{name}", ok=False, tool=name)
+        if not tool.role_allowed(ctx.bot_role) or not tool.role_allowed(ctx.member_role):
+            return ToolResult(
+                f"没调：{name} 需要{tool.requires_role}权限，"
+                "我在这个群只是普通成员，做不了。",
+                ok=False, tool=name)
+        if (not self._enabled(tool, ctx.cfg or {}) or not ctx.sender
+                or (tool.group_only and ctx.scene != 'group')):
+            return ToolResult(f"工具调用失败：{name} 未启用。",
+                              ok=False, tool=name)
+        allowed = tool_policy(ctx.cfg, tool.group)['allowFrom']
+        group_wildcard = (ctx.scene == 'group' and '*' in allowed
+                          and name in GROUP_WILDCARD_TOOLS.get(tool.group, ()))
+        if not group_wildcard and ctx.sender not in allowed:
+            return ToolResult(f"工具调用失败：{name} 无权限。", ok=False, tool=name)
+        if (not valid_arguments(args, tool.parameters) or ctx.approval != (name, args)
+                or not valid_arguments(ctx.approval[1], tool.parameters)):
+            return ToolResult('工具参数或本轮授权不匹配。', ok=False, tool=name)
+        ctx.approval = None
+        return None
+
+    def run(self, name: str, args: dict, ctx: ToolContext) -> ToolResult:
+        blocked = self._gate(name, args, ctx)
+        if blocked is not None:
+            return blocked
+        result = self.tools[name].run(args or {}, ctx)
+        if inspect.isawaitable(result):
+            raise TypeError(f"tool {name} is async; use run_async")
+        return ToolResult(str(result), tool=name)
+
+    async def run_async(self, name: str, args: dict,
+                        ctx: ToolContext) -> ToolResult:
+        blocked = self._gate(name, args, ctx)
+        if blocked is not None:
+            return blocked
+        result = self.tools[name].run(args or {}, ctx)
+        if inspect.isawaitable(result):
+            result = await result
+        return ToolResult(str(result), tool=name)
+
+
 
 def _tool_handlers():
-    """name -> (definitions, handler(args, ctx), plugin, cfg_keys,
-    requires_role, group_only).  Handlers adapt the legacy run_*
-    signatures onto ToolContext.extras."""
+    """(definitions, handler(args, ctx), group, cfg_keys,
+    requires_role, group_only) for every built-in tool group.
+    Handlers adapt the legacy run_* signatures onto
+    ToolContext.extras."""
     def web(args, ctx):
         return run_web_tool(ctx.get("_tool_name", ""), args, ctx.cfg,
                             trace=ctx.get('web_trace'))
@@ -6883,36 +7102,34 @@ def _tool_handlers():
     ]
 
 
-def build_tool_registry() -> ToolRegistry:
-    registry = ToolRegistry()
-    for defs, handler, plugin, keys, role, group_only in \
+def build_tool_table() -> ToolTable:
+    tools = []
+    for defs, handler, group, keys, role, group_only in \
             _tool_handlers():
         for definition in defs:
-            registry.register_definition(
-                definition, handler, plugin=plugin,
-                config_keys=keys, requires_role=role,
-                group_only=group_only)
-    return registry
+            fn = definition["function"]
+            tools.append(Tool(
+                name=fn["name"],
+                description=fn.get("description", ""),
+                parameters=fn.get("parameters") or {},
+                run=handler, group=group, config_keys=keys,
+                requires_role=role, group_only=group_only))
+    return ToolTable(tools)
 
 
-_TOOL_REGISTRY = None
+_TOOL_TABLE = None
 
 
-def tool_registry() -> ToolRegistry:
-    global _TOOL_REGISTRY
-    if _TOOL_REGISTRY is None:
-        try:
-            from plugins import load_plugins
-            _TOOL_REGISTRY = load_plugins()
-        except Exception:
-            logger.exception("plugin load failed; built-ins only")
-            _TOOL_REGISTRY = build_tool_registry()
-    return _TOOL_REGISTRY
+def tool_table() -> ToolTable:
+    global _TOOL_TABLE
+    if _TOOL_TABLE is None:
+        _TOOL_TABLE = build_tool_table()
+    return _TOOL_TABLE
 
 
 def tool_definitions(cfg: dict, bot_role: str = "unknown",
                      scene: str = "private") -> list:
-    return tool_registry().definitions(cfg or {}, bot_role, scene)
+    return tool_table().definitions(cfg or {}, bot_role, scene)
 
 
 def run_tool(name: str, arguments: dict, cfg: dict,
@@ -6944,7 +7161,7 @@ def run_tool(name: str, arguments: dict, cfg: dict,
                 "media_context": media_context,
                 "members_context": members_context,
                 "reminder_context": reminder_context})
-    result = tool_registry().run(name, arguments, ctx)
+    result = tool_table().run(name, arguments, ctx)
     if name == 'web_search':
         if result.ok:
             return str(result)
@@ -7734,3 +7951,60 @@ def retract_turn(state_dir: Path, scopes: Optional[list], *, chat_id: str = "",
                                       reason=reason, msg_id=msg_id,
                                       chat_id=chat_id)
     return {"decisions": decisions, "memories": memories}
+
+# ── pre-judges (monolith: fixed sequence, no judge plugins) ────────
+# The four rule checks that run before the probabilistic decision,
+# in this exact order.  First block wins; threshold deltas from the
+# non-blocking checks accumulate.  Adding a check means editing
+# run_pre_judges() — there is no registration or priority system.
+
+@dataclass
+class PreJudgeVerdict:
+    blocked: bool = False
+    reason: str = ""
+    path: str = ""              # decision_path for the log
+    threshold_delta: float = 0.0
+    data: dict = field(default_factory=dict)
+
+
+def run_pre_judges(record: dict, cfg: dict, recent: list, *,
+                   mentions_others_blocked: bool = False,
+                   silence_streak=None, chat_key: str = "",
+                   directed: bool = False, recv_ts=None,
+                   moderation_hit=None) -> PreJudgeVerdict:
+    # 1. Moderation signal: daemon runs the recall/remind flow
+    #    before judging; here we only surface the hit so later
+    #    checks/logs can see it.  Never blocks by itself.
+    data = {"moderation_hit": bool(moderation_hit)}
+    # 2. @-others anti-interrupt: never answer a message aimed at
+    #    someone else.
+    if mentions_others_blocked:
+        data["rule"] = "mentions_others"
+        return PreJudgeVerdict(
+            blocked=True, reason="mentions_others_not_bot",
+            path="rule_skip", data=data)
+    delta = 0.0
+    # 3. Already answered by a group member: strong match blocks,
+    #    weak match only raises the reply threshold.
+    rec = dict(record)
+    rec["_recv_ts"] = recv_ts
+    answered = already_answered(rec, recent, cfg)
+    if answered:
+        data["already_answered"] = answered
+        if answered.get("strength") == "strong":
+            return PreJudgeVerdict(
+                blocked=True, reason="already_answered",
+                path="already_answered",
+                threshold_delta=delta, data=data)
+        delta += float(cfg.get(
+            "decision_already_answered_penalty", 0.25))
+    # 4. Silence streak: consecutive skips raise the bar so the
+    #    conversation can fade naturally.
+    if silence_streak is not None:
+        penalty = silence_streak.penalty(
+            chat_key, cfg, directed=directed, now=recv_ts)
+        delta += penalty
+        data["silence_streak"] = {
+            "count": silence_streak.count(chat_key),
+            "penalty": penalty}
+    return PreJudgeVerdict(threshold_delta=delta, data=data)

@@ -1,8 +1,0 @@
-{
-  "name": "vision",
-  "priority": 80,
-  "bridge_version": ">=1.0",
-  "config": {
-    "enabled": true
-  }
-}

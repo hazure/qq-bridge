@@ -28,7 +28,7 @@ class WebFetch(unittest.TestCase):
     def setUp(self):
         self.cfg = dict(web_tools_enabled=True, web_allow_proxy_fake_ip=True,
                         web_allowed_hosts=['example.com'],
-                        plugins={'web': {'enabled': True, 'allowFrom': ['*']}})
+                        tools={'web': {'enabled': True, 'allowFrom': ['*']}})
         self.url = 'https://example.com/path?private_sample'
 
     def fetch(self, scene='group', sender='user'):
@@ -41,7 +41,7 @@ class WebFetch(unittest.TestCase):
         with patch('socket.getaddrinfo') as dns:
             self.assertIn('无权限', self.fetch('private'))
             self.assertIn('未启用', self.fetch(sender=''))
-            policy = self.cfg['plugins']['web']
+            policy = self.cfg['tools']['web']
             policy['allowFrom'] = ['other']
             self.assertIn('无权限', self.fetch())
             policy.update(allowFrom=['user'], enabled=False)

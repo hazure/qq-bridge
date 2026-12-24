@@ -1,6 +1,6 @@
 # 配置
 
-密钥只在 `.env`（见 `.env.example`）；其余全在 `config.json`，每个参数都真实生效。工具插件级开关 `plugins.<名字>.enabled` 热生效（判定插件开关在各自 `plugins/<名字>/plugin.json` 的 `config.enabled`，重启生效），其余改完重启生效。运维常改的（阈值/频率/开关/别名/敏感词/提示词）都在这里，代码里只有默认值兜底。
+密钥只在 `.env`（见 `.env.example`）；其余全在 `config.json`，每个参数都真实生效。内置工具组开关 `tools.<组>.enabled` 热生效（旧配置的 `plugins.<组>` 仍可读、自动迁移），其余改完重启生效。本项目整机式设计，没有插件机制。运维常改的（阈值/频率/开关/别名/敏感词/提示词）都在这里，代码里只有默认值兜底。
 
 ## 视觉
 
@@ -201,7 +201,7 @@
 - `memory_inject_limit` = `4`，每轮仅取当前群或当前私聊的记忆。已有配置显式指定的数量优先。
 - `memory_inject_recent` = `1`，给最近的记忆预留一个位置。
 - `memory_group_style_enabled` = `true`，当前发言与最近 12 条上下文中另一名群友重复使用带语气特征的中文短语时，提取 3 至 8 字的片段作为低信任记忆。每轮最多一条，每群最多八条，容量不足时优先淘汰用语。关闭后停止新增，已有条目仍按记忆规则召回。
-- 普通对话可按需补查一次 `memory_recall`。需启用 `plugins.memory` 并将发送者明确列入 `allowFrom`。另开启 `memory_model_write_enabled` 才向模型提供 `memory_save`。未配置插件时仍自动选取记忆和学习群内用语。
+- 普通对话可按需补查一次 `memory_recall`。需启用 `tools.memory` 并将发送者明确列入 `allowFrom`。另开启 `memory_model_write_enabled` 才向模型提供 `memory_save`。未配置工具组时仍自动选取记忆和学习群内用语。
 - `memory_inject_low_trust_max` = `2`（单次注入低信任记忆上限）
 - `memory_inject_low_trust_when_trusted` = `false`（默认有高信任命中时不注入低信任；仅当本轮无高信任命中时最多注入 N 条）
 - `memory_max_items` = `200`
@@ -234,9 +234,9 @@
 
 - `owner_name` = `"星野梓の猫喵"`
 
-### plugins_*
+### tools_*
 
-- `plugins` = `{}`
+- `tools` = `{}`（内置工具组策略：`tools.<组>.enabled` / `allowFrom`，热生效；旧键 `plugins` 仍可读并自动迁移到 `tools`）
 
 ### proactive_*
 
@@ -341,7 +341,7 @@
 
 ### web_*
 
-- 仓库配置 `plugins.web.enabled=true`、`plugins.vision.enabled=true`、`allowFrom=["*"]` 只在群聊对有平台身份的用户开放 `web_fetch` / `web_search`、`see_image`。限定账号时把 `*` 替换为具体发送者 OpenID，紧急停用设 `enabled=false`。已有部署使用共享 `config.json`，升级代码不会覆盖这份文件。
+- 仓库配置 `tools.web.enabled=true`、`tools.vision.enabled=true`、`allowFrom=["*"]` 只在群聊对有平台身份的用户开放 `web_fetch` / `web_search`、`see_image`。限定账号时把 `*` 替换为具体发送者 OpenID，紧急停用设 `enabled=false`。已有部署使用共享 `config.json`，升级代码不会覆盖这份文件。
 - Web 的 `allowed_senders` 与 `allowFrom` 同义，同时设置时优先使用 `allowed_senders`。`/tool web_search {"query":"DeepSeek"}` 优先请求 DuckDuckGo Lite，空页、挑战或异常时最多回退一次 HTML 端点，无需 API Key。打开结果须另发命令。
 - `web_search_allowed_hosts` 默认含 `lite.duckduckgo.com`、`html.duckduckgo.com`。`web_fetch_allowed_hosts` 是已知站点名单，兼容 `web_allowed_hosts`。新键优先。
 - `web_fetch_initial_allow_any_public=true` 允许直接指定公网域名和公网 IP。关闭时首个请求查抓取名单。`web_search_follow_result_redirects=true` 允许用户选择 DuckDuckGo 包装链接。`web_follow_unknown_after_trusted` 默认为 `verify`，未知站外跳转先检查仿冒域名。`block` 禁止未知跳转，`allow` 允许并保留告警。任何模式都校验协议与地址。
@@ -353,7 +353,7 @@
 
 也可发送 `/tool web_search {"query":"Python 文档"}` 或 `/tool see_image {"question":"图里写了什么？","image_indexes":[1]}`。此时序号从 1 开始，按当前附件、引用、同会话最近图片排序，省略时取第一张。总结服务不可用时返回搜索标题或识图摘要。
 - `web_similar_domain_guard=true`（兼容 `web_hook_similar_domain_guard=true`），可疑最终域名在正文前告警。`web_untrusted_marker="[UNTRUSTED:web]"` 标明外部文本。
-- 群主可 @机器人发送 `诊断 web_fetch https://example.com`。仍走插件授权，执行 GET 到响应头，返回拒绝分类、跳转次数和 HTTP 状态，不转发正文或原始 URL。不要在群里发送带凭据的地址。
+- 群主可 @机器人发送 `诊断 web_fetch https://example.com`。仍走工具授权，执行 GET 到响应头，返回拒绝分类、跳转次数和 HTTP 状态，不转发正文或原始 URL。不要在群里发送带凭据的地址。
 - 搜索结果 URL 不会自动抓取。另发抓取命令时按用户输入处理。搜索状态为 `ok`、`empty`、`blocked`、`rate_limited`、`parse_error` 或 `network_error`。
 - `web_fetch_max_bytes` = `512000`
 - `web_fetch_max_chars` = `4000`
@@ -367,7 +367,7 @@
 
 ## 安全相关开关（新增）
 
-工具需要启用对应功能开关和插件，例如 `"plugins":{"web":{"enabled":true,"allowFrom":["具体发送者 OpenID"]},"vision":{"enabled":true,"allowFrom":["具体发送者 OpenID"]}}`。`allowFrom=["*"]` 仅对群聊的 `web_fetch`/`web_search`/`see_image` 生效，私聊仍须列具体发送者 OpenID。每轮至多查询一次，工具返回不能触发其他调用。其他工具仍要求明确授权。缺失或空名单时拒绝，紧急关闭用 `plugins: {}`。
+工具需要启用对应功能开关和工具组，例如 `"tools":{"web":{"enabled":true,"allowFrom":["具体发送者 OpenID"]},"vision":{"enabled":true,"allowFrom":["具体发送者 OpenID"]}}`。`allowFrom=["*"]` 仅对群聊的 `web_fetch`/`web_search`/`see_image` 生效，私聊仍须列具体发送者 OpenID。每轮至多查询一次，工具返回不能触发其他调用。其他工具仍要求明确授权。缺失或空名单时拒绝，紧急关闭用 `tools: {}`。旧配置的 `plugins` 段仍可读。
 
 `media_allowed_hosts` 独立限制图片、语音及文件下载（默认含 `qpic.cn`、`multimedia.nt.qq.com`、`multimedia.nt.qq.com.cn`），空名单时禁用下载；语音和图片共用归档大小、超时上限且拒绝跳转。语音下载失败仍可使用 QQ 事件自带的识别文字。`action_allowlist` 只授权可信本机动作队列中的明确动作名，缺失或空数组时拒绝。不要对群成员开放队列写权限。模型不能通过 `send_media` 读取 state 中的业务数据。
 

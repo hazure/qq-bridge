@@ -30,7 +30,7 @@ class TestExplicitLookup(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.dict(os.environ, QQ_BRIDGE_OFFLINE_SAFE='0'))
         bridge = self.bridge = object.__new__(daemon.Bridge)
         bridge.cfg = dict(daemon.DEFAULT_CONFIG, bot_role_check_enabled=False,
-                          plugins={p: {'enabled': True, 'allowFrom': ['*']}
+                          tools={p: {'enabled': True, 'allowFrom': ['*']}
                                    for p in ('web', 'vision')})
         bridge._recent = []
         bridge._pending_replies = []
@@ -87,7 +87,7 @@ class TestExplicitLookup(unittest.IsolatedAsyncioTestCase):
 
     async def test_scoped_recall_once_no_marker_writeback(self):
         bridge = self.context_bridge()
-        bridge.cfg['plugins']['memory'] = {'enabled': True, 'allowFrom': ['member']}
+        bridge.cfg['tools']['memory'] = {'enabled': True, 'allowFrom': ['member']}
         bridge.cfg['memory_model_write_enabled'] = True
         bridge.memories.add('group:room', '周末团建', source='command')
         bridge.memories.add('user:member', '周末私聊', source='command')
@@ -126,7 +126,7 @@ class TestExplicitLookup(unittest.IsolatedAsyncioTestCase):
 
     async def test_allowed_memory_save_binds_current_group(self):
         bridge = self.context_bridge()
-        bridge.cfg['plugins']['memory'] = {'enabled': True, 'allowFrom': ['member']}
+        bridge.cfg['tools']['memory'] = {'enabled': True, 'allowFrom': ['member']}
         bridge.cfg['memory_model_write_enabled'] = True
         self.record['content'] = '我平时爱喝乌龙茶'
         bridge._deepseek_chat.side_effect = [
@@ -177,7 +177,7 @@ class TestExplicitLookup(unittest.IsolatedAsyncioTestCase):
     async def test_unlisted_sender_cannot_write_via_marker(self):
         bridge = self.context_bridge()
         bridge.cfg['memory_model_write_enabled'] = True
-        bridge.cfg['plugins']['memory'] = {'enabled': True, 'allowFrom': ['other']}
+        bridge.cfg['tools']['memory'] = {'enabled': True, 'allowFrom': ['other']}
         bridge._deepseek_chat.return_value = {'content': '行啊\n[记住:不应写入]'}
         await bridge._deepseek_reply_locked(self.record)
         self.assertFalse(bridge.memories.relevant_entries(['group:room'], ''))
@@ -341,7 +341,7 @@ class TestExplicitLookup(unittest.IsolatedAsyncioTestCase):
 
     async def test_private_search_survives_summary_timeout(self):
         self.record.update(scene='c2c', group_openid='')
-        self.bridge.cfg['plugins']['web']['allowFrom'] = ['member']
+        self.bridge.cfg['tools']['web']['allowFrom'] = ['member']
         self.bridge._deepseek_chat.side_effect = asyncio.TimeoutError()
         with patch.object(features, 'web_search', return_value=json.dumps(
                 {'status': 'ok', 'results': [{'title': 'Python Docs'}]})) as search:
@@ -429,15 +429,21 @@ class TestDaemonHelpers(unittest.TestCase):
         self.assertIn("multimedia.nt.qq.com.cn",
                       daemon.DEFAULT_CONFIG["media_allowed_hosts"])
 
-    def test_plugin_config_is_an_object_and_survives_sanitize(self):
-        plugins = {'web': {'enabled': True, 'allowFrom': ['*']}}
+    def test_tool_policy_is_an_object_and_survives_sanitize(self):
+        tools = {'web': {'enabled': True, 'allowFrom': ['*']}}
         cfg, errors = daemon.sanitize_config(
-            {'plugins': plugins}, daemon.DEFAULT_CONFIG)
+            {'tools': tools}, daemon.DEFAULT_CONFIG)
         self.assertEqual(errors, [])
-        self.assertEqual(cfg['plugins'], plugins)
+        self.assertEqual(cfg['tools'], tools)
         _, errors = daemon.sanitize_config(
-            {'plugins': 'disabled'}, daemon.DEFAULT_CONFIG)
-        self.assertIn('plugins must be an object', errors)
+            {'tools': 'disabled'}, daemon.DEFAULT_CONFIG)
+        self.assertIn('tools must be an object', errors)
+        # pre-monolith configs used the plugins section; it migrates
+        cfg, errors = daemon.sanitize_config(
+            {'plugins': tools}, daemon.DEFAULT_CONFIG)
+        self.assertEqual(errors, [])
+        self.assertEqual(cfg['tools'], tools)
+        self.assertNotIn('plugins', cfg)
 
     def test_stream_prefix_strips_cross_chunk_tag(self):
         full = "ok<qqbot-at-everyone />done"
@@ -586,7 +592,7 @@ class TestDaemonHelpers(unittest.TestCase):
             state = root/'state'
             state.mkdir()
             entries = ('bootstrap.py', 'main.py', 'daemon.py', 'app.py')
-            for name in (*entries, 'features.py', 'plugin_core.py', 'decision_backend.py',
+            for name in (*entries, 'features.py', 'decision_backend.py',
                          'public_transport.py'):
                 shutil.copy(ROOT/name, root/name)
             env = dict(os.environ, BRIDGE_DIR=tmp, QQ_BRIDGE_HOME=tmp,

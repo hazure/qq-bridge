@@ -3,13 +3,13 @@
 ## 一条群消息的流程
 
 ```
-QQ 事件 → 解析成 event(record) → 判定链 pre_judge → 决策 → 生成 → 发送/后处理
+QQ 事件 → 解析成 event(record) → 预判定 run_pre_judges → 决策 → 生成 → 发送/后处理
 ```
 
 1. **事件解析**（daemon `on_message_event`）：SDK 事件归一成 record dict：scene/content/mentions/author.member_role/引用关系。输入是原始事件，输出 record；bot 自己发的、重复 msg_id、非白名单私聊在这里丢弃。
-2. **判定链 pre_judge**（`plugin_core.JudgeChain`，priority 升序）：群管信号(10) → @别人防抢答(20) → 已有人接(30) → 连续沉默(40)。每环返回 `JudgeVerdict`：PASS 继续、BLOCK 沉默（带 decision_path 写日志）、DEFER 交给概率判断。阈值增量累加。
-3. **决策**：@她/喊别名/指向性疑问直接回；其余走本地 Laya 三阶段概率判断，与分桶阈值（directed/question/generic/chat/rhetorical）+ 社交属性 + 判定链增量比较，不确定带默认沉默。决策写 `state/decisions.jsonl`（decision_path/scenario/threshold）。
-4. **生成**：DeepSeek function calling，工具列表由注册表按场景/角色/开关动态生成；固定前缀保缓存，动态后缀放身份卡/记忆/当前消息/时间。
+2. **预判定**（`features.run_pre_judges`，整机式固定顺序，无判定插件/优先级系统）：群管信号 → @别人防抢答 → 已有人接 → 连续沉默。返回 `PreJudgeVerdict`：blocked 沉默（带 decision_path 写日志），否则把阈值增量交给概率判断累加。
+3. **决策**：@她/喊别名/指向性疑问直接回；其余走本地 Laya 三阶段概率判断，与分桶阈值（directed/question/generic/chat/rhetorical）+ 社交属性 + 预判定增量比较，不确定带默认沉默。决策写 `state/decisions.jsonl`（decision_path/scenario/threshold）。
+4. **生成**：DeepSeek function calling，工具列表由内置固定工具表（`features.ToolTable`，17 个工具全部写死在代码里）按场景/角色/开关裁剪生成；固定前缀保缓存，动态后缀放身份卡/记忆/当前消息/时间。
 5. **发送/后处理**。`daemon.Bridge` 管理队列、配额、重试与归档。`outbound_sender.OutboundSender` 统一处理文本、引用、Markdown 降级、流式、媒体、卡片、提醒和主动消息的 QQ 请求。动作队列也经该模块调度。上传文件名用文件内容 SHA-256 加安全扩展名，本地文件保留原名。当前没有发送后钩子。
 
 ## Web 出站策略
@@ -47,38 +47,36 @@ QQ 事件 → 解析成 event(record) → 判定链 pre_judge → 决策 → 生
 
 扫描 `daemon.py` 和 `outbound_sender.py`：禁止直接调用或取出 QQ 的四个 `recall_*` 方法（含别名、`getattr`）、自行发撤回 DELETE、直接读写追踪文件或调用 `retract_turn` 等联动原语；禁止构造 `decisions.jsonl` 写入路径、创建其 writer 或直接追加、轮转、改写。允许白名单字符串、薄委托和统计读取。`qqapi.py` 保留底层接口定义。动态动作另用 mock 验证四种撤回均经过 handler、无法落入通用 `getattr`。数据与恢复约定见 [配置说明](config.md#m2-撤回数据约定)。
 
-## 钩子：能挂哪、不能挂哪
+## 整机式：没有扩展点
 
-当前真正接入调度的挂点只有以下两个：
+本项目是整机式设计，不提供可扩展化架构：没有插件加载器、没有工具/判定注册 API、没有钩子（pre/post judge、post_send 都不存在）。全部能力都是内置的、写死在代码里的：
 
-| 钩子 | 位置 | 用途 |
+| 能力 | 位置 | 说明 |
 |---|---|---|
-| `pre_judge` | 判定链，Laya 之前 | 规则拦截、阈值调整（Judge 子类，声明 priority） |
-| `tool` | ToolRegistry | 模型可调用能力（Tool：name/description/parameters/requires_role/run） |
+| 预判定 | `features.run_pre_judges` | 固定四步顺序，改顺序/加检查直接改这个函数 |
+| 模型工具 | `features.ToolTable` + `_tool_handlers()` | 17 个内置工具的固定表，运行时不可增删 |
 
-预留但未接入：`post_judge` 只有 `Judge.stage = "post"` 的数据结构和 `JudgeChain.run(stage)` 接口，daemon 当前从不调用 `run("post")`，也没有内置实现。`post_send` 尚未实现，代码里没有发送后钩子；统计/存档等副作用请走现有主流程，不要假装能挂插件。新增挂点前先改本文档再改代码。
-
-不支持：改事件解析、绕过判定链直接发消息、插件间直接调用对方内部状态。
+加功能 = 改这个仓库的代码并跑全量测试，不存在第三方扩展、热加载或版本兼容协商。工具开关只剩配置层：`config.json` 的 `tools.<组>.enabled` / `allowFrom`（旧 `plugins.<组>` 仍可读，见配置文档）。
 
 ## 权限在调度层，不在 prompt
 
-工具的 `requires_role` 由 `ToolRegistry._gate` 在调用前拦，`definitions()` 生成时也按角色/场景裁剪——普通成员时群管工具根本不出现在工具列表里。prompt 里写「只有管理员才能…」只是说明，不是防线；模型幻觉出调用也会被调度层拒绝。机器人角色来自事件 `member_role` + 成员接口探测缓存（`state/bot_roles.json`），unknown 时不宣称管理员。
+工具的 `requires_role` 由 `ToolTable._gate` 在调用前拦，`definitions()` 生成时也按角色/场景裁剪——普通成员时群管工具根本不出现在工具列表里。prompt 里写「只有管理员才能…」只是说明，不是防线；模型幻觉出调用也会被调度层拒绝。机器人角色来自事件 `member_role` + 成员接口探测缓存（`state/bot_roles.json`），unknown 时不宣称管理员。
 
 ## 状态归属
 
 - 核心：`state/identities.json`（身份）、`state/memories.json`（记忆）、`state/bot_roles.json`、`state/decisions.jsonl`
-- 插件：反馈队列 `state/feedback.jsonl`、API 故障 `state/api_issues.jsonl`（与反馈分流，永不混队列）、提醒/禁言/好感度/存档等各自文件
-- 规则：插件只写自己的状态；跨插件读走公开接口（如记忆工具）。状态写统一 per-file 锁 + 原子替换，防并发写坏 JSON。
+- 功能状态：反馈队列 `state/feedback.jsonl`、API 故障 `state/api_issues.jsonl`（与反馈分流，永不混队列）、提醒/禁言/好感度/存档等各自文件
+- 规则：每个功能只写自己的状态文件；跨功能读走 features 内的公开函数（如记忆工具）。状态写统一 per-file 锁 + 原子替换，防并发写坏 JSON。
 - 状态格式兼容：当前没有自动兼容性校验。改动状态结构时须保证旧版能读新版写的数据（回滚路径），并在本地验证；updater 切换前备份 state 只作最后兜底。
 
 ## 保活与更新（不属于业务逻辑）
 
-看门狗（指数退避+上限告警）、自动更新（原子切换+健康检查+回滚）独立于插件系统，插件不得依赖或干预。健康端口与连接器 API 共用 8000，ThreadingHTTPServer 隔离慢请求，看门狗只看心跳文件。
+看门狗（指数退避+上限告警）、自动更新（原子切换+健康检查+回滚）独立于业务逻辑。健康端口与连接器 API 共用 8000，ThreadingHTTPServer 隔离慢请求，看门狗只看心跳文件。
 
 ## 工程约束
 
-- 注释写为什么，不写是什么；命名统一 event/ctx/ToolResult；公开边界（插件/工具/API）带类型注解
+- 注释写为什么，不写是什么；命名统一 event/ctx/ToolResult；公开边界（工具/API）带类型注解
 - 运维会改的阈值/频率/开关/别名/敏感词/提示词进 config，代码只留默认值；只出现一次的常量不抽配置
-- 插件失败隔离：加载/调用异常记日志降级跳过，不拖垮回复链
+- 工具失败隔离：调用异常由调度层记日志并返回失败文本，不拖垮回复链
 - 改判定/工具先跑 `bash test.sh` 与回放（tests/replay.py），误触发率不涨才合并
 - 回放基线按 backend 分键（`tests/fixtures/replay_baseline.json` 的 `backends`）：CI 门禁覆盖 `rules_only`；`torch` 后端回放需在带 Laya 权重的环境手动执行 `python3 tests/replay.py --backend torch` 并单独维护基线，未接入 CI

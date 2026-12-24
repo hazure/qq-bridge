@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # One-click tests.  Usage:
 #   bash test.sh            # all offline layers
-#   bash test.sh web        # one plugin (unittest -k)
-#   bash test.sh decision   # judge chain + fake events
+#   bash test.sh web        # one tool group (unittest -k)
+#   bash test.sh decision   # pre-judges + fake events
 #   bash test.sh replay     # replay metrics (--sweep to scan)
 # Runs in a temp copy with the sanitized repo config so the live
 # config/state/.env are never touched.
@@ -34,16 +34,16 @@ case "${1:-all}" in
     run tests/test_features.py
     run tests/test_security.py
     run -m unittest tests.test_web_fetch tests.test_web_search tests.test_web_security
-    run -m unittest tests.test_plugins tests.test_integration tests.test_tool_policy tests.test_daemon_helpers tests.test_outbound tests.test_retract_handler tests.test_cve_watch
+    run -m unittest tests.test_tool_table tests.test_integration tests.test_tool_policy tests.test_daemon_helpers tests.test_outbound tests.test_retract_handler tests.test_cve_watch
     run tests/replay.py
     ;;
   decision)
     run -m unittest tests.test_integration
-    run -m unittest -k Judge tests.test_plugins
+    run -m unittest -k PreJudges tests.test_tool_table
     ;;
   *)
-    run -m unittest -k "$1" tests.test_plugins tests.test_integration
+    run -m unittest -k "$1" tests.test_tool_table tests.test_integration
     ;;
 esac
-[ "$fail" = 0 ] && echo "ALL PASS" || echo "FAILURES above (plugin/path in test names)"
+[ "$fail" = 0 ] && echo "ALL PASS" || echo "FAILURES above (group/path in test names)"
 exit "$fail"

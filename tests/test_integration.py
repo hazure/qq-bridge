@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""L3: fake QQ events through the judge chain + tool dispatch.
+"""L3: fake QQ events through the pre-judges + tool dispatch.
 
 No SDK, no network: events are plain record dicts, the Laya prob is
 injected, generation is asserted as call/no-call.  This is the
@@ -12,8 +12,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import features  # noqa: E402
-from plugin_core import JudgeContext, Decision  # noqa: E402
-from plugins import judge_chain, load_plugins  # noqa: E402
 
 CFG = {"local_decision_threshold": 0.3,
        "decision_already_answered_penalty": 0.25}
@@ -29,21 +27,19 @@ def event(content, **kw):
 
 
 def chain_verdict(ev, recent=None, **extras):
-    ctx = JudgeContext(record=ev, cfg=CFG, recent=recent or [],
-                       extras=extras)
-    return judge_chain().run("pre", ctx)
+    return features.run_pre_judges(ev, CFG, recent or [], **extras)
 
 
 class TestFakeEvents(unittest.TestCase):
     def test_mentions_others_blocked(self):
         v = chain_verdict(event("@u2 你看", mentions_others=True),
                           mentions_others_blocked=True)
-        self.assertEqual(v.decision, Decision.BLOCK)
+        self.assertTrue(v.blocked)
         self.assertEqual(v.path, "rule_skip")
 
-    def test_plain_chat_passes_chain_to_prob_judge(self):
+    def test_plain_chat_passes_pre_judges_to_prob_judge(self):
         v = chain_verdict(event("今天火锅好吃"))
-        self.assertEqual(v.decision, Decision.PASS)
+        self.assertFalse(v.blocked)
 
     def test_prob_decision_by_scenario(self):
         # Same prob, different bucket: directed replies, generic skips.
@@ -59,8 +55,8 @@ class TestFakeEvents(unittest.TestCase):
                              (text, social, threshold))
 
     def test_tool_dispatch_role_gate(self):
-        from plugin_core import ToolContext
-        reg = load_plugins(force=True)
+        from features import ToolContext, build_tool_table
+        reg = build_tool_table()
         ctx = ToolContext(cfg={}, scene="group", bot_role="member")
         result = reg.run("list_members", {}, ctx)
         self.assertFalse(result.ok)

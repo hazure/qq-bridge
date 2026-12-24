@@ -45,7 +45,9 @@ jobs:
       - name: Unit tests with coverage no-drop gate
         run: |
           coverage erase
-          coverage run --source=plugin_core,plugins -m unittest tests.test_plugins tests.test_integration tests.test_tool_policy
+          coverage run --source=features tests/test_features.py
+          coverage run -a --source=features tests/test_security.py
+          coverage run -a --source=features -m unittest tests.test_tool_table tests.test_integration tests.test_tool_policy tests.test_web_fetch tests.test_web_search tests.test_web_security
           coverage json -o coverage.json
           python scripts/coverage_gate.py coverage.json tests/fixtures/coverage_baseline.json
       - name: Report importable daemon.py coverage + trend warning (non-gating)

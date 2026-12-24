@@ -7,8 +7,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from weakref import WeakValueDictionary
 
-from features import AsyncJsonlWriter, _state_lock, _write_json_atomic, retract_turn
-from plugin_core import offline_safe_mode
+from features import (AsyncJsonlWriter, _state_lock, _write_json_atomic,
+                      offline_safe_mode, retract_turn)
 
 logger = logging.getLogger('qq-bridge')
 _CHAT_KEYS = {'group': 'group_openid', 'c2c': 'openid',

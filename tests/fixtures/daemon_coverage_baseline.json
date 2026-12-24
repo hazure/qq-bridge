@@ -2,6 +2,6 @@
   "percent": 12.96,
   "modules": {"retract_handler.py": 60, "outbound_sender.py": 68},
   "scope": "daemon.py importable/offline helpers",
-  "note": "M1 offline measurement; module targets are warnings, not permission to lower the plugin gate",
+  "note": "M1 offline measurement; module targets are warnings, not permission to lower the features gate",
   "warn_drop_percent": 0.1
 }

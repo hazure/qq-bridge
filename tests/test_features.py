@@ -70,10 +70,10 @@ PASS = 0
 
 
 def authorized_config():
-    from features import build_tool_registry
-    cfg = {'plugins': {}}
-    for tool in build_tool_registry().tools.values():
-        cfg['plugins'][tool.plugin] = {'enabled': True, 'allowFrom': ['tester']}
+    from features import build_tool_table
+    cfg = {'tools': {}}
+    for tool in build_tool_table().tools.values():
+        cfg['tools'][tool.group] = {'enabled': True, 'allowFrom': ['tester']}
         cfg.update(dict.fromkeys(tool.config_keys, True))
     return cfg
 
@@ -612,14 +612,13 @@ def test_moderation():
     check("tinybert below threshold", det2.check("擦边") is None)
     daemon_src = (Path(__file__).parent.parent / "daemon.py").read_text(
         encoding="utf-8")
-    check("moderation_hit written before judge chain",
+    check("moderation_hit written before pre-judges",
           'record["moderation_hit"] = bool(_hit)' in daemon_src)
-    from plugins.judges_impl import ModerationJudge
-    from plugin_core import JudgeContext
-    verdict = ModerationJudge().judge(JudgeContext(
-        record={}, cfg={}, extras={"moderation_hit": True}))
-    check("moderation judge surfaces hit signal",
-          verdict.data.get("moderation_hit") is True)
+    from features import run_pre_judges
+    verdict = run_pre_judges({}, {}, [], moderation_hit=True)
+    check("pre-judges surface moderation hit signal",
+          verdict.data.get("moderation_hit") is True
+          and not verdict.blocked)
 
 
 def test_daemon_wiring():
@@ -2235,7 +2234,7 @@ def test_vision_media_members(tmp):
     check("batch2 media host allowlist includes qq cn",
           "multimedia.nt.qq.com.cn" in cfg_file["media_allowed_hosts"])
     check("batch2 vision wildcard config",
-          cfg_file["plugins"]["vision"] == {"enabled": True, "allowFrom": ["*"]}
+          cfg_file["tools"]["vision"] == {"enabled": True, "allowFrom": ["*"]}
           and cfg_file["vision_model"] == "Qwen/Qwen3.8-Flash-Next")
     check("batch2 tools wired",
           "VISION_TOOLS" in daemon_src
@@ -3245,12 +3244,12 @@ def test_bot_role(tmp):
               "deepseek_system_prompt", ""))
 
 
-def test_tool_registry():
-    from features import build_tool_registry, tool_definitions
-    from plugin_core import Tool, ToolContext, ToolRegistry
-    reg = build_tool_registry()
+def test_tool_table():
+    from features import build_tool_table, tool_definitions
+    from features import Tool, ToolContext, ToolTable
+    reg = build_tool_table()
     names = set(reg.tools)
-    check("registry all tools", len(names) == 17
+    check("tool table all tools", len(names) == 17
           and {"web_search", "memory_save", "feature_feedback",
                "send_sticker", "see_image", "list_members",
                "set_reminder"} <= names)
@@ -3270,41 +3269,37 @@ def test_tool_registry():
               "list_members", {},
               ToolContext(cfg={}, bot_role="member",
                           scene="group")))
-    check("plugin config disables",
+    check("tool policy disables",
           "web_search" not in [d["function"]["name"] for d in
               tool_definitions(
-                  {"plugins": {"web": {"enabled": False}}},
+                  {"tools": {"web": {"enabled": False}}},
                   "admin", "group")])
-    custom = ToolRegistry()
-    custom.register(Tool(
+    custom = ToolTable([Tool(
         name="ping_tool", description="d",
         parameters={"type": "object", "properties": {}},
-        run=lambda a, c: "pong"))
-    check("custom tool registers",
+        run=lambda a, c: "pong")])
+    check("fixed tool table dispatch",
           custom.run("ping_tool", {}, ToolContext(sender='tester', approval=('ping_tool', {}),
-                     cfg={'plugins': {'': {'enabled': True, 'allowFrom': ['tester']}}})) == "pong")
+                     cfg={'tools': {'': {'enabled': True, 'allowFrom': ['tester']}}})) == "pong")
 
-def test_plugins_and_judges(tmp):
-    from plugins import discover, judge_chain, load_plugins, \
-        load_report
-    from plugin_core import Decision, JudgeContext
-    metas = discover()
-    check("plugins discovered", len(metas) == 13
-          and metas[0]["priority"] <= metas[-1]["priority"])
-    reg = load_plugins(force=True)
-    check("plugins load ok", len(reg.tools) == 17
-          and all(s == "ok" for _n, s in load_report()))
-    chain = judge_chain()
-    check("judge chain order",
-          [j.name for j in chain.judges] ==
-          ["moderation", "mentions_others", "already_answered",
-           "silence_streak"])
-    verdict = chain.run("pre", JudgeContext(
-        record={}, cfg={}, recent=[],
-        extras={"mentions_others_blocked": True}))
-    check("judge block mentions others",
-          verdict.decision is Decision.BLOCK
-          and verdict.reason == "mentions_others_not_bot")
+def test_monolith_wiring(tmp):
+    # No plugin loader, no registration API: the tool table and the
+    # pre-judge sequence are fixed in code.
+    from features import build_tool_table, run_pre_judges, tool_table
+    reg = build_tool_table()
+    check("built-in tool table complete", len(reg.tools) == 17
+          and set(reg.tools) == set(tool_table().tools))
+    check("tool table has no registration API",
+          not hasattr(reg, "register"))
+    verdict = run_pre_judges(
+        {}, {}, [], mentions_others_blocked=True)
+    check("pre-judges block mentions others",
+          verdict.blocked
+          and verdict.reason == "mentions_others_not_bot"
+          and verdict.path == "rule_skip")
+    verdict = run_pre_judges({}, {}, [])
+    check("pre-judges pass plain chat",
+          not verdict.blocked and verdict.threshold_delta == 0)
     from features import AsyncJsonlWriter, _write_json_atomic
     writer = AsyncJsonlWriter(Path(tmp) / "log.jsonl", batch=2)
     writer.write({"a": 1}); writer.write({"b": 2})
@@ -3478,7 +3473,7 @@ def main():
         test_media_archive(tmp)
         test_affection(tmp)
         test_bot_role(tmp)
-        test_plugins_and_judges(tmp)
+        test_monolith_wiring(tmp)
         test_queue_and_locks(tmp)
         test_entry_and_backend(tmp)
     test_markers_and_commands()
@@ -3490,7 +3485,7 @@ def main():
     test_decision()
     test_capability()
     test_markdown_and_cache()
-    test_tool_registry()
+    test_tool_table()
     print(f"\nALL {PASS} CHECKS PASSED")
 
 
