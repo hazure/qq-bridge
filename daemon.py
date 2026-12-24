@@ -1463,6 +1463,7 @@ class Bridge(OutboundSender):
         self._detector_key = None
         self.qq = QQApi(api, on_error=self._record_qq_error)
         self.started_at = time.time()
+        self._last_usage = None
         try:
             self._cfg_mtime = CONFIG_FILE.stat().st_mtime
         except OSError:
@@ -4035,6 +4036,8 @@ class Bridge(OutboundSender):
             raise RuntimeError(f"deepseek http {_resp.status_code}")
         _usage = _data.get("usage", {}) or {}
         _cache = cache_usage_summary(_usage)
+        self._last_usage = {"scene": scene, "usage": dict(_usage),
+                            "cache": dict(_cache), "at": time.time()}
         logger.info(
             "deepseek usage scene=%s: %s cache_hit_rate=%s "
             "cache_hit_tokens=%s cache_miss_tokens=%s",
@@ -4159,6 +4162,10 @@ class Bridge(OutboundSender):
                 scene, 0, f"{type(exc).__name__}: {exc}",
                 trigger_context=self._trigger_summary(messages))
             raise
+        if usage:
+            self._last_usage = {
+                "scene": scene, "usage": dict(usage),
+                "cache": cache_usage_summary(usage), "at": time.time()}
         if usage and self.cfg.get("usage_ledger_enabled", True):
             try:
                 self.usage_ledger.record(
@@ -5030,16 +5037,76 @@ class Bridge(OutboundSender):
                 f"回复窗口 {int(self.cfg.get('reply_window_seconds', 600))}s"
                 f" · 正在输入 {typing} · 快捷命令 开"
             )
+        if low == "/status":
+            return self._status_report(uptime)
         if text in ("帮助", "命令") or low in ("help", "commands"):
             name = str(self.cfg.get("agent_name") or "Muse")
             return (
                 f"这几个词桥本身秒回，不用等 {name} 醒：\n"
                 "ping — 看桥活没活\n"
                 "状态 — 桥的运行状态\n"
+                "/status — 完整状态+上一条token用量+缓存命中率\n"
                 "帮助 — 这条说明\n"
                 f"其余消息都原样转给 {name} 本人。"
             )
         return None
+
+
+    def _status_report(self, uptime: str) -> str:
+        """Full status for /status: bridge, gateway, decision
+        backend, last DeepSeek call usage and today's totals.
+        Answered by the daemon directly, never via the model."""
+        gateway = "正常" if self.bot_openids else "未就绪"
+        backend = getattr(self.decision_backend, "name", "unknown")
+        pending = sum(
+            1 for p in INBOX.glob("*.json")
+            if not p.name.startswith("."))
+        lines = [
+            "**诺喵莉状态**",
+            f"- 已运行：{uptime}",
+            f"- 网关：{gateway}",
+            f"- 决策后端：{backend}",
+            f"- 模型：{self.cfg.get('deepseek_model')}",
+            f"- 待回复：{pending} 条",
+            f"- 私聊：{'所有人可聊' if self.cfg.get('allow_all_c2c') else '白名单'}"
+            f"（白名单 {len(self.cfg.get('allow_openids', []))} 人）",
+        ]
+        last = self._last_usage
+        if last:
+            u, c = last["usage"], last["cache"]
+            rate = c.get("cache_hit_rate")
+            ago = _fmt_uptime(time.time() - last["at"])
+            lines += [
+                "**上一条用量**",
+                f"- 场景：{last['scene']}（{ago}前）",
+                f"- 输入：{u.get('prompt_tokens', '?')} tokens"
+                f"（缓存命中 {c.get('cache_hit_tokens', '?')}"
+                f" / 未命中 {c.get('cache_miss_tokens', '?')}）",
+                f"- 输出：{u.get('completion_tokens', '?')} tokens",
+                f"- 总计：{u.get('total_tokens', '?')} tokens",
+                f"- 缓存命中率："
+                + (f"{rate:.1%}" if rate is not None else "无数据"),
+            ]
+        else:
+            lines += ["**上一条用量**", "- 本次启动后还没调用过模型"]
+        try:
+            today = self.usage_ledger.today(
+                tz_spec=str(self.cfg.get("timezone_default")
+                            or "Asia/Shanghai"))
+            rate = today.get("cache_hit_rate")
+            lines += [
+                "**今日累计**",
+                f"- 调用：{today.get('calls', 0)} 次",
+                f"- 输入：{today.get('input_tokens', 0)} tokens"
+                f"（命中 {today.get('cache_hit_tokens', 0)}"
+                f" / 未命中 {today.get('cache_miss_tokens', 0)}）",
+                f"- 输出：{today.get('output_tokens', 0)} tokens",
+                f"- 缓存命中率："
+                + (f"{rate:.1%}" if rate is not None else "无数据"),
+            ]
+        except Exception:
+            logger.debug("status today usage failed", exc_info=True)
+        return "\n".join(lines)
 
     async def _recall_last_own(self, record: dict) -> str:
         """Recall the bot's own most recent message in this chat.
