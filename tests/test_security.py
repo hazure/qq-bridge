@@ -822,7 +822,7 @@ def test_cve_network():
     import public_transport
     case = unittest.TestCase()
     url = 'https://media.example/file'
-    cfg = {'media_allowed_hosts':['media.example']}
+    cfg = {'media_allowed_hosts':['media.example'], 'media_send_allowed_hosts':['media.example']}
     for fn in (lambda: features.web_fetch(url, allowed_hosts=[], initial_allow_any_public=False),
                lambda: features._raw_fetch(url, allowed_hosts=[]),
                lambda: features.download_image_bytes(url, {}),
