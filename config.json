@@ -4,6 +4,7 @@
   "agent_name": "Muse",
   "allow_group_member_openids": [],
   "allow_openids": [],
+  "allow_all_c2c": true,
   "block_openids": [],
   "gateway_recover_seconds": 20,
   "group_full_messages": true,

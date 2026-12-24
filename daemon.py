@@ -301,6 +301,9 @@ def _record_disconnect(kind: str, detail: str = "") -> None:
 DEFAULT_CONFIG: dict = {
     # C2C senders allowed to reach the agent. Empty = binding mode.
     "allow_openids": [],
+    # True = any C2C sender may chat (block_openids still applies);
+    # allow_openids then only marks the owner (quick commands etc.).
+    "allow_all_c2c": False,
     # Group senders (member_openid) allowed to reach the agent.
     # Empty = every member of a group the bot sits in may talk to it.
     "allow_group_member_openids": [],
@@ -759,7 +762,7 @@ _LIST_KEYS = ("allow_openids", "allow_group_member_openids", "block_openids",
               "api_issue_email_whitelist_extra",
               "web_allowed_hosts", "web_fetch_allowed_hosts", "web_search_allowed_hosts",
               "media_allowed_hosts", "action_allowlist")
-_BOOL_KEYS = ("typing", "group_full_messages", "actions_enabled",
+_BOOL_KEYS = ("allow_all_c2c", "typing", "group_full_messages", "actions_enabled",
               "proactive_enabled", "voice_asr", "quick_commands",
               "local_decision_enabled", "mentions_others_block",
               "memory_enabled", "memory_tools_enabled", "memory_group_style_enabled",
@@ -1770,12 +1773,13 @@ class Bridge(OutboundSender):
                 logger.info("c2c sender %s... is blocked; dropped", sender[:8])
                 return
             allow = [str(x) for x in self.cfg.get("allow_openids", [])]
-            if not allow:
-                await self._handle_unbound(sender, msg_id, content)
-                return
-            if sender not in allow:
-                logger.info("c2c sender %s... not in allowlist; dropped", sender[:8])
-                return
+            if not self.cfg.get("allow_all_c2c", False):
+                if not allow:
+                    await self._handle_unbound(sender, msg_id, content)
+                    return
+                if sender not in allow:
+                    logger.info("c2c sender %s... not in allowlist; dropped", sender[:8])
+                    return
         elif event.chat_scope == "group":
             allow_g = [str(x) for x in self.cfg.get("allow_group_member_openids", [])]
             if allow_g and sender not in allow_g:
@@ -1789,6 +1793,7 @@ class Bridge(OutboundSender):
             event.chat_scope == "c2c"
             and not attachments
             and self.cfg.get("quick_commands", True)
+            and sender in [str(x) for x in self.cfg.get("allow_openids", [])]
         ):
             quick_text = self._quick_command_reply(content)
 

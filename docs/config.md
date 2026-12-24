@@ -54,6 +54,7 @@
 ### allow_*
 
 - `allow_group_member_openids` = `[]`
+- `allow_all_c2c` = `true`（所有用户可私聊；`block_openids` 仍拦截，`allow_openids` 只标记主人/快捷命令）
 - `allow_openids` = `[]`
 
 ### api_*
