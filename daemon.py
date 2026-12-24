@@ -1788,6 +1788,18 @@ class Bridge(OutboundSender):
             and sender in [str(x) for x in self.cfg.get("allow_openids", [])]
         ):
             quick_text = self._quick_command_reply(content)
+        # /status also works in group for owner/admin, and in C2C
+        # for allowlisted senders (repo config may have empty
+        # allow_openids under allow_all_c2c).
+        if (quick_text is None and not attachments
+                and content.strip().lower() == "/status"
+                and self.cfg.get("quick_commands", True)
+                and (sender in [str(x) for x in
+                                self.cfg.get("allow_openids", [])]
+                     or normalize_member_role(
+                         author.get("member_role"))
+                     in ("owner", "admin"))):
+            quick_text = self._quick_command_reply(content)
 
         target = INBOX / f"{msg_id}.json"
         diagnostic = None
