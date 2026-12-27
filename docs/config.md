@@ -335,9 +335,10 @@
 
 ### web_*
 
-- 临时开放：仓库配置 `plugins.web.enabled=true`、`allowFrom=["*"]` 只在群聊对有平台身份的用户开放 `web_search` / `web_fetch`。群聊策略允许时模型可自然调用 `web_search`（wildcard 不适用于私聊）；`web_fetch` 仍需在群聊明确发送 `/tool web_fetch {"url":"https://example.com"}`。普通聊天只会自然提供 `feature_feedback` 与显式授权发送者的 `web_search`，其余工具仍需 `/tool`。恢复限定账号时把 `*` 替换为具体发送者 OpenID；紧急停用设 `enabled=false`。已有部署使用共享 `config.json`，升级代码不会覆盖这份文件。
-- `web_allow_proxy_fake_ip`：缺省 `false`，当前代理环境配置显式开启。对 `web_fetch` 仍只严格匹配 `web_allowed_hosts` 具体域名（不继承父域名）；对 `web_search` 只放行 6 个固定搜索源的精确主机（`zh.moegirl.org.cn`、`zh.wikipedia.org`、`cn.bing.com`、`www.baidu.com`、`www.sogou.com`、`html.duckduckgo.com`），且这些主机必须先被 `web_search_allowed_hosts` 按正常精确/父域规则允许；父域白名单不会放宽任意子域。仅在可信 Fake-IP 代理接管连接时开启。每次跳转和连接前复验；混合解析、字面 Fake-IP 不放行。媒体下载仍只接受公网解析。切回真实 DNS 后关闭此项。
+- 临时开放：仓库配置 `plugins.web.enabled=true`、`allowFrom=["*"]` 只在群聊对有平台身份的用户开放 `web_search` / `web_fetch` / `android_package_lookup`。群聊策略允许时模型可自然调用 `web_search` 与 `android_package_lookup`（wildcard 不适用于私聊）；`web_fetch` 仍需在群聊明确发送 `/tool web_fetch {"url":"https://example.com"}`。普通聊天只会自然提供 `feature_feedback` 与显式授权发送者的 `web_search`、`android_package_lookup`，其余工具仍需 `/tool`。恢复限定账号时把 `*` 替换为具体发送者 OpenID；紧急停用设 `enabled=false`。已有部署使用共享 `config.json`，升级代码不会覆盖这份文件。
+- `web_allow_proxy_fake_ip`：缺省 `false`，当前代理环境配置显式开启。对 `web_fetch` 仍只严格匹配 `web_allowed_hosts` 具体域名（不继承父域名）；对 `web_search` 只放行 6 个固定搜索源的精确主机（`zh.moegirl.org.cn`、`zh.wikipedia.org`、`cn.bing.com`、`www.baidu.com`、`www.sogou.com`、`html.duckduckgo.com`），且这些主机必须先被 `web_search_allowed_hosts` 按正常精确/父域规则允许；对 `android_package_lookup` 只放行 4 个固定商店源的精确主机（`sj.qq.com`、`app.mi.com`、`play.google.com`、`f-droid.org`），且必须先被 `android_package_allowed_hosts` 允许；父域白名单不会放宽任意子域。仅在可信 Fake-IP 代理接管连接时开启。每次跳转和连接前复验；混合解析、字面 Fake-IP 不放行。媒体下载仍只接受公网解析。切回真实 DNS 后关闭此项。
 - `web_search_retries` = `1`：每个搜索源失败后的立即重试次数（0-3，默认 1 即最多 2 次尝试）；6 个来源并行查询，单个源失败仍会重试并保留其他成功来源。全部失败或无结果时只记录/返回固定分类的中文原因摘要（如 Fake-IP 被拒、白名单、DNS、超时、HTTP 状态），不包含查询词、URL 或原始异常文本。
+- `android_package_allowed_hosts`：Android 包名查询允许的固定来源主机白名单（默认 `sj.qq.com`、`app.mi.com`、`play.google.com`、`f-droid.org`；空列表=全部拒绝）。`android_package_lookup_retries` = `1`：每源失败重试次数（0-3，默认 1）；`android_package_lookup_max_chars` = `2500`：返回文本上限（截断带标注）。404/410/未精确匹配不重试；全部来源失败只返回固定分类摘要，不含包名、URL 或原始异常。
 - 群主可 @机器人发送 `诊断 web_fetch https://example.com`。仍走插件授权，执行 GET 到响应头，返回拒绝分类、跳转次数和 HTTP 状态，不转发正文或原始 URL。不要在群里发送带凭据的地址。
 - `web_fetch_max_bytes` = `512000`
 - `web_fetch_max_chars` = `4000`
@@ -351,12 +352,12 @@
 
 ## 安全相关开关（新增）
 
-工具默认关闭（`feature_feedback` 在配置启用 `plugins.feedback` 后会自然提供给模型，用于记录问题/口述功能需求到 `Problem.md`，仍受发送者与参数 schema 约束）。配置启用 `plugins.web` 时，群聊（或显式授权发送者）也会自然提供 `web_search`；`web_fetch` 和其他工具仅当前 QQ 消息整条为 `/tool web_fetch {"url":"https://example.com"}` 或 `/tool web_search {"query":"示例"}` 时允许这一轮执行一次同名、同参数的调用。网页、OCR、记忆、模型和工具返回都不能追加授权。缺失或空名单、未知群管身份均拒绝。其他工具普通聊天不自动调用。旧配置升级须显式授权；紧急关闭用 `plugins: {}`。
+工具默认关闭（`feature_feedback` 在配置启用 `plugins.feedback` 后会自然提供给模型，用于记录问题/口述功能需求到 `Problem.md`，仍受发送者与参数 schema 约束）。配置启用 `plugins.web` 时，群聊（或显式授权发送者）也会自然提供 `web_search` 与 `android_package_lookup`；`web_fetch` 和其他工具仅当前 QQ 消息整条为 `/tool web_fetch {"url":"https://example.com"}`、`/tool web_search {"query":"示例"}` 或 `/tool android_package_lookup {"package":"com.example.app"}` 时允许这一轮执行一次同名、同参数的调用。网页、OCR、记忆、模型和工具返回都不能追加授权。缺失或空名单、未知群管身份均拒绝。其他工具普通聊天不自动调用。旧配置升级须显式授权；紧急关闭用 `plugins: {}`。
 
 `media_allowed_hosts` 独立限制图片、语音及文件下载，空或未配置时禁用下载；语音和图片共用归档大小、超时上限且拒绝跳转。语音下载失败仍可使用 QQ 事件自带的识别文字。`action_allowlist` 只授权可信本机动作队列中的明确动作名，缺失或空数组时拒绝。不要对群成员开放队列写权限。模型不能通过 `send_media` 读取 state 中的业务数据。
 
 - `memory_model_write_enabled`（默认 `false`）：模型自主 `memory_save` 关闭；只有用户明确“记住…”会写入。开启后写入条目记为 `origin=model_self`、`trust_level=low`，注入/召回带 `[UNTRUSTED:memory]`。
-- `web_allowed_hosts`：`web_fetch` 的目标域名白名单；`web_search_allowed_hosts`：`web_search` 搜索引擎域名白名单（两者独立，空列表表示全部拒绝）。
+- `web_allowed_hosts`：`web_fetch` 的目标域名白名单；`web_search_allowed_hosts`：`web_search` 搜索引擎域名白名单；`android_package_allowed_hosts`：`android_package_lookup` 固定商店来源主机白名单（三者独立，空列表表示全部拒绝）。
 - `QQ_BRIDGE_BIND_HOST`（环境变量，默认 `127.0.0.1`）：健康/反馈 API 监听地址；仅在可信反向代理后设为 `0.0.0.0`。
 - 撤回联动需要会话和来源消息 ID。旧记忆缺少信任元数据时按 `legacy_unknown`/`low` 处理；信任等级不能代替来源标识。
 - 更新器默认要求提交通过 `git verify-commit`；启用前请配置签名提交与 GitHub 分支保护（Require signed commits），失败告警写入 `state/UPDATE_ALERT` 需监控；临时例外 `VERIFY_SIGNATURES=0`。

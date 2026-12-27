@@ -1469,6 +1469,7 @@ def test_capability():
                    "不是见词就撤的硬规则", "任何人@你说撤回",
                    "不能踢人", "不能禁言别人", "给自己禁言",
                    "长期记忆", "web_search/web_fetch",
+                   "android_package_lookup",
                    "事实类问题", "知识里没有", "先查证再答",
                    "不凭印象编", "换关键词或换站点重试",
                    "学术问题认真答",
@@ -1486,7 +1487,8 @@ def test_capability():
         "recall_own_enabled": False,
         "timezone_tool_enabled": False})
     for absent in ("管理全群", "send_sticker", "feature_feedback",
-                   "web_search", "长期记忆", "给自己禁言",
+                   "web_search", "android_package_lookup", "长期记忆",
+                   "给自己禁言",
                    "任何人@你说撤回", "set_timezone"):
         check(f"capability off hides {absent}", absent not in off)
     check("capability off keeps no-kick", "不能踢人" in off)
@@ -1709,7 +1711,10 @@ def test_cost_ledger_and_trim(tmp):
                 "web_search_max_chars", "memory_recall_max_chars",
                 "tool_result_max_chars", "deepseek_max_tokens_chat",
                 "deepseek_max_tokens_tool", "message_merge_enabled",
-                "message_merge_window_seconds"):
+                "message_merge_window_seconds",
+                "android_package_allowed_hosts",
+                "android_package_lookup_retries",
+                "android_package_lookup_max_chars"):
         check(f"cost config {key}", key in cfg_file
               and f'"{key}"' in daemon_src)
     check("cost fetch cap 4000",
@@ -3262,8 +3267,9 @@ def test_tool_registry():
     from plugin_core import Tool, ToolContext, ToolRegistry
     reg = build_tool_registry()
     names = set(reg.tools)
-    check("registry all tools", len(names) == 17
-          and {"web_search", "memory_save", "feature_feedback",
+    check("registry all tools", len(names) == 18
+          and {"web_search", "android_package_lookup",
+               "memory_save", "feature_feedback",
                "send_sticker", "see_image", "list_members",
                "set_reminder"} <= names)
     member = [d["function"]["name"] for d in
@@ -3304,7 +3310,7 @@ def test_plugins_and_judges(tmp):
     check("plugins discovered", len(metas) == 13
           and metas[0]["priority"] <= metas[-1]["priority"])
     reg = load_plugins(force=True)
-    check("plugins load ok", len(reg.tools) == 17
+    check("plugins load ok", len(reg.tools) == 18
           and all(s == "ok" for _n, s in load_report()))
     chain = judge_chain()
     check("judge chain order",
@@ -3390,7 +3396,8 @@ def test_entry_and_backend(tmp):
         d["function"]["name"]
         for d in tool_definitions(authorized_config(), "admin", "group")}
     check("normal tools include web",
-          "web_search" in normal_tools and "web_fetch" in normal_tools)
+          "web_search" in normal_tools and "web_fetch" in normal_tools
+          and "android_package_lookup" in normal_tools)
     old_offline = os.environ.get("QQ_BRIDGE_OFFLINE_SAFE")
     os.environ["QQ_BRIDGE_OFFLINE_SAFE"] = "1"
     try:
@@ -3405,6 +3412,7 @@ def test_entry_and_backend(tmp):
     check("offline tools exclude outbound web",
           "web_search" not in offline_tools
           and "web_fetch" not in offline_tools
+          and "android_package_lookup" not in offline_tools
           and "memory_save" in offline_tools)
     check("offline deepseek guard present",
           "offline_safe_active()" in (root / "daemon.py").read_text(
@@ -3564,7 +3572,8 @@ def test_problem_md_feedback(tmp):
         for d in natural_tool_definitions(
             web_both_cfg, "member", "group", "any-user")}
     check("natural web_search offered in group with wildcard web plugin",
-          group_names == {"feature_feedback", "web_search"})
+          group_names == {"feature_feedback", "web_search",
+                          "android_package_lookup"})
     private_names = {
         d["function"]["name"]
         for d in natural_tool_definitions(
@@ -3588,7 +3597,8 @@ def test_problem_md_feedback(tmp):
         for d in natural_tool_definitions(
             web_explicit_cfg, "member", "private", "denied")}
     check("natural web_search allows explicit sender in private",
-          explicit_names == {"feature_feedback", "web_search"})
+          explicit_names == {"feature_feedback", "web_search",
+                             "android_package_lookup"})
     check("natural web_search hides denied sender",
           denied_names == {"feature_feedback"})
     # Wildcard allowFrom authorizes natural dispatch through the real gate.

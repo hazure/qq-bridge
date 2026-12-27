@@ -55,6 +55,14 @@
   "silence_max_minutes": 120,
   "web_tools_enabled": true,
   "web_allow_proxy_fake_ip": true,
+  "android_package_allowed_hosts": [
+    "sj.qq.com",
+    "app.mi.com",
+    "play.google.com",
+    "f-droid.org"
+  ],
+  "android_package_lookup_retries": 1,
+  "android_package_lookup_max_chars": 2500,
   "web_allowed_hosts": [
     "moegirl.org.cn",
     "wikipedia.org",
