@@ -184,6 +184,10 @@
 - `media_min_interval_s` = `180`
 - `media_tool_enabled` = `true`
 
+### member_info_*
+
+- `member_info_backoff_seconds` = `3600`（群成员昵称回填失败后按群/成员在内存中退避该秒数，期间不重复请求成员信息；`0` 关闭退避；不写入任何用户标识或状态文件）
+
 ### members_*
 
 - `members_list_max` = `100`

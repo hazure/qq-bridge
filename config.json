@@ -98,6 +98,7 @@
   "identity_tracking_enabled": true,
   "identity_card_enabled": true,
   "identity_nickname_history_max": 8,
+  "member_info_backoff_seconds": 3600,
   "decision_offset_directed": -0.1,
   "decision_offset_question": 0.0,
   "decision_offset_generic": 0.25,

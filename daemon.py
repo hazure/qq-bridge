@@ -466,6 +466,11 @@ DEFAULT_CONFIG: dict = {
     "identity_tracking_enabled": True,
     "identity_card_enabled": True,
     "identity_nickname_history_max": 8,
+    # Member-info nickname backfill failures are cached in memory per
+    # group/member for this TTL so a member without a readable nickname
+    # does not trigger a platform request on every message. 0 disables
+    # the backoff.
+    "member_info_backoff_seconds": 3600,
     # Self-silence: model [禁言:N] marker or member command; complete
     # silence in that chat (even @) until expiry or owner lifts it.
     "silence_enabled": True,
@@ -801,7 +806,7 @@ _INT_KEYS = (
     "decision_silence_streak_reset_seconds",
     "memory_max_items", "memory_ttl_days", "memory_inject_limit",
     "memory_inject_recent", "memory_inject_low_trust_max",
-    "identity_nickname_history_max",
+    "identity_nickname_history_max", "member_info_backoff_seconds",
     "silence_default_minutes", "silence_max_minutes",
     "web_tool_max_rounds", "web_tool_timeout_seconds",
     "web_fetch_max_bytes", "web_fetch_max_chars",
@@ -969,6 +974,29 @@ def _id_digest(value: Any) -> str:
     if not text:
         return "-"
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
+
+
+def _monotonic_now() -> float:
+    """Clock indirection so backoff tests do not freeze asyncio's clock."""
+    return time.monotonic()
+
+
+def _member_info_error_kind(exc: BaseException) -> str:
+    """Coarse fixed category for member-info lookup failures (no raw text)."""
+    name = type(exc).__name__.lower()
+    if "timeout" in name:
+        return "timeout"
+    if isinstance(exc, ConnectionError) or "connect" in name:
+        return "connection"
+    try:
+        detail = str(exc)
+    except Exception:
+        detail = ""
+    if "11253" in detail or "无接口访问权限" in detail:
+        return "permission_denied"
+    if any(code in detail for code in ("400", "403", "404")):
+        return "http_4xx"
+    return "other"
 
 
 def _dsml_tool_names(calls) -> list:
@@ -1303,6 +1331,7 @@ class Bridge(OutboundSender):
         self.api_errors = ApiIssueLog(STATE)
         self.api_issue_email = ApiIssueEmailReporter(STATE)
         self._pending_replies: list = []  # burst-merge registry
+        self._member_info_backoff: dict = {}  # hashed key -> retry_at
         self._moderation_hits: dict = {}  # openid -> [timestamps]
         self._silence_streak = SilenceStreak()  # per-chat skip run
         self._alias_cache: tuple = (0.0, [], [])  # (mem mtime, s, w)
@@ -3241,6 +3270,21 @@ class Bridge(OutboundSender):
         registry = self._identity_registry()
         if registry.get(key) and not registry[key].startswith("群成员("):
             return
+        failures = getattr(self, "_member_info_backoff", None)
+        if failures is None:
+            failures = self._member_info_backoff = {}
+        try:
+            ttl = float(self.cfg.get("member_info_backoff_seconds", 3600))
+        except (TypeError, ValueError):
+            ttl = 3600.0
+        cache_key = hashlib.sha256(
+            f"{group_openid}\x00{member_openid}".encode("utf-8")
+        ).hexdigest()
+        now = _monotonic_now()
+        if ttl > 0:
+            retry_at = float(failures.get(cache_key, 0) or 0)
+            if retry_at > now:
+                return
         try:
             data = await self.qq._req(
                 "GET", f"/v2/groups/{group_openid}/members/{member_openid}")
@@ -3270,17 +3314,26 @@ class Bridge(OutboundSender):
                         entry["sender_label"] = name
                         entry["sender_label_clean"] = name
                 self._save_identity_registry(registry)
+                failures.pop(cache_key, None)
                 logger.info(
                     "learned member name group_len=%d group_fp=%s "
                     "member_len=%d member_fp=%s",
                     len(group_openid), _id_digest(group_openid),
                     len(member_openid), _id_digest(member_openid))
-        except Exception:
+        except Exception as exc:
+            if ttl > 0:
+                for stale_key in [
+                        k for k, v in failures.items()
+                        if float(v or 0) <= now]:
+                    failures.pop(stale_key, None)
+                failures[cache_key] = now + ttl
+            error_kind = _member_info_error_kind(exc)
             logger.debug(
                 "member info lookup failed group_len=%d group_fp=%s "
-                "member_len=%d member_fp=%s",
+                "member_len=%d member_fp=%s error_kind=%s",
                 len(group_openid), _id_digest(group_openid),
-                len(member_openid), _id_digest(member_openid))
+                len(member_openid), _id_digest(member_openid),
+                error_kind)
 
     async def _resume_recall(self, path, record):
         if record.get('recall_authorized') is not True or not self.cfg.get('recall_own_enabled', True):
