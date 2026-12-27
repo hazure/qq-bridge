@@ -61,6 +61,7 @@ class DeployOpsTests(unittest.TestCase):
         git("config", "user.name", "tester", cwd=self.project)
         git("config", "user.email", "tester@example.com", cwd=self.project)
         self.state_dir = root / "state"
+        self.ops_dir = root / "ops-install"
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -75,11 +76,35 @@ class DeployOpsTests(unittest.TestCase):
         git("push", "origin", "production", cwd=self.src)
         return self.head(self.src)
 
+    def _ops_text(self, version):
+        return {
+            "deploy.py": f"# deploy v{version}\nVERSION = {version!r}\n",
+            "self_heal.py": f"# heal v{version}\nVERSION = {version!r}\n",
+            "autonomy_check.py": (
+                f"# check v{version}\nVERSION = {version!r}\n"),
+            "autonomy_dispatch.py": (
+                f"# dispatch v{version}\nVERSION = {version!r}\n"),
+        }
+
+    def write_ops(self, project, version):
+        ops_dir = Path(project) / "ops"
+        ops_dir.mkdir(parents=True, exist_ok=True)
+        for name, text in self._ops_text(version).items():
+            (ops_dir / name).write_text(text, encoding="utf-8")
+
+    def push_ops(self, version):
+        self.write_ops(self.src, version)
+        git("add", "ops", cwd=self.src)
+        git("commit", "-m", f"ops {version}", cwd=self.src)
+        git("push", "origin", "production", cwd=self.src)
+        return self.head(self.src)
+
     def deploy(self, ops=None):
         return deploy_mod.deploy_once(
             self.project, remote="origin", branch="production",
             state_dir=self.state_dir, ops=ops or FakeOps(),
-            fetch_timeout=20, poll_seconds=0.01, wait_seconds=1)
+            fetch_timeout=20, poll_seconds=0.01, wait_seconds=1,
+            ops_install_dir=self.ops_dir)
 
     def test_initial_baseline_sync_does_not_restart(self):
         ops = FakeOps([True])
@@ -240,6 +265,95 @@ class DeployOpsTests(unittest.TestCase):
         self.assertEqual(fresh["fetch_alert"]["state"], "watching")
         self.assertIsNone(fresh["fetch_alert"]["alerted_at"])
         self.assertEqual(ops.restarts, [])
+
+    def test_deploy_syncs_ops_runtime_and_records_digest(self):
+        self.push_ops("1")
+        state = self.deploy(FakeOps([True]))
+        self.assertEqual(state["last_result"], "deployed")
+        sync = state["ops_sync"]
+        self.assertEqual(sync["state"], "updated")
+        self.assertEqual(sync["files"], 4)
+        self.assertEqual(sync["changed"], 4)
+        self.assertTrue(sync["drift_detected"])
+        self.assertEqual(sync["source_digest"], sync["installed_digest"])
+        self.assertTrue(sync["source_digest"])
+        self.assertEqual(sync["error"], "")
+        for name, text in self._ops_text("1").items():
+            self.assertEqual((self.ops_dir / name).read_text(
+                encoding="utf-8"), text)
+            self.assertTrue((self.ops_dir / name).stat().st_mode & 0o100)
+        state_text = (self.state_dir / "deploy_state.json").read_text(
+            encoding="utf-8")
+        self.assertNotIn("# deploy v1", state_text)
+        self.assertNotIn(str(self.ops_dir), state_text)
+        history = (self.state_dir / "deploy_history.jsonl").read_text(
+            encoding="utf-8").strip().splitlines()
+        self.assertEqual(json.loads(history[-1])["ops_sync"], "updated")
+        # Idle check with matching copies is a no-op.
+        idle = self.deploy(FakeOps([True]))
+        self.assertEqual(idle["last_result"], "idle")
+        self.assertEqual(idle["ops_sync"]["state"], "synced")
+        self.assertEqual(idle["ops_sync"]["changed"], 0)
+        self.assertFalse(idle["ops_sync"]["drift_detected"])
+
+    def test_ops_drift_is_repaired_on_idle_check(self):
+        self.push_ops("1")
+        self.deploy(FakeOps([True]))
+        drifted = self.ops_dir / "self_heal.py"
+        drifted.write_text("# stale copy\n", encoding="utf-8")
+        state = self.deploy(FakeOps([True]))
+        self.assertEqual(state["last_result"], "idle")
+        self.assertEqual(state["ops_sync"]["state"], "updated")
+        self.assertTrue(state["ops_sync"]["drift_detected"])
+        self.assertEqual(state["ops_sync"]["changed"], 1)
+        self.assertEqual(drifted.read_text(encoding="utf-8"),
+                         self._ops_text("1")["self_heal.py"])
+
+    def test_ops_sync_missing_source_does_not_touch_install_dir(self):
+        self.deploy(FakeOps([True]))
+        state = self.deploy(FakeOps([True]))
+        self.assertEqual(state["last_result"], "idle")
+        self.assertEqual(state["ops_sync"]["state"], "missing_source")
+        self.assertEqual(state["ops_sync"]["error"], "source_missing")
+        self.assertFalse(self.ops_dir.exists())
+
+    def test_ops_sync_failure_rolls_back_and_keeps_deployment(self):
+        self.push_ops("1")
+        self.deploy(FakeOps([True]))
+        self.push_ops("2")
+        staged = Path(self.tmp.name) / "ops-v2"
+        self.write_ops(staged, "2")
+        real_replace = deploy_mod.os.replace
+        calls = {"n": 0}
+
+        def flaky_replace(src, dst):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("injected write failure")
+            return real_replace(src, dst)
+
+        with mock.patch.object(deploy_mod.os, "replace",
+                               side_effect=flaky_replace):
+            result = deploy_mod.sync_ops_runtime(
+                staged, self.ops_dir, now=123.0)
+        self.assertEqual(result["state"], "rolled_back")
+        self.assertEqual(result["error"], "write_failed")
+        self.assertTrue(result["drift_detected"])
+        for name, text in self._ops_text("1").items():
+            self.assertEqual((self.ops_dir / name).read_text(
+                encoding="utf-8"), text)
+        self.assertEqual(list(self.ops_dir.glob(".*")), [])
+        # A failing sync never downgrades a successful business deploy.
+        with mock.patch.object(deploy_mod, "sync_ops_runtime",
+                               return_value={
+                                   "state": "failed", "changed": 0,
+                                   "files": 4, "drift_detected": False,
+                                   "source_digest": "", "installed_digest": "",
+                                   "error": "write_failed"}):
+            state = self.deploy(FakeOps([True]))
+        self.assertEqual(state["last_result"], "deployed")
+        self.assertEqual(state["ops_sync"]["state"], "failed")
+        self.assertEqual(state["ops_sync"]["error"], "write_failed")
 
 
 if __name__ == "__main__":

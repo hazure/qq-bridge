@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import fcntl
+import hashlib
 import ipaddress
 import json
 import os
@@ -35,6 +36,13 @@ from pathlib import Path
 
 DEFAULT_PROJECT = Path("/home/hazure/qq-bridge")
 DEFAULT_STATE_DIR = Path("/home/hazure/.local/state/qq-bridge-ops")
+DEFAULT_OPS_INSTALL_DIR = Path("/home/hazure/.local/lib/qq-bridge-ops")
+OPS_SYNC_FILES = (
+    "deploy.py",
+    "self_heal.py",
+    "autonomy_check.py",
+    "autonomy_dispatch.py",
+)
 DEFAULT_REMOTE = "origin"
 DEFAULT_BRANCH = "production"
 DEFAULT_HEALTH_URL = "http://127.0.0.1:8000/"
@@ -327,6 +335,175 @@ def _record_fetch_failure(state: dict, kind: str, now: float) -> dict:
     return alert
 
 
+def _ops_digest(files: dict[str, bytes]) -> str:
+    digest = hashlib.sha256()
+    for name in sorted(files):
+        digest.update(name.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(hashlib.sha256(files[name]).digest())
+    return digest.hexdigest()[:16]
+
+
+def _read_ops_sources(source_dir: Path) -> dict[str, bytes]:
+    files: dict[str, bytes] = {}
+    for name in OPS_SYNC_FILES:
+        data = (source_dir / name).read_bytes()
+        if not data:
+            raise ValueError("empty_source")
+        if name.endswith(".py"):
+            compile(data, name, "exec")
+        files[name] = data
+    return files
+
+
+def _read_installed_ops(install_dir: Path) -> dict[str, bytes]:
+    existing: dict[str, bytes] = {}
+    for name in OPS_SYNC_FILES:
+        try:
+            existing[name] = (install_dir / name).read_bytes()
+        except FileNotFoundError:
+            continue
+    return existing
+
+
+def sync_ops_runtime(project: Path, install_dir: Path | None = None,
+                     now: float | None = None) -> dict:
+    """Mirror the deployed repo's ``ops/*.py`` into the systemd install dir.
+
+    The timer units execute copies under ``~/.local/lib/qq-bridge-ops`` so a
+    production fast-forward alone leaves them stale.  This copies validated
+    sources atomically, verifies the installed bytes, rolls back on failure,
+    and records only fixed states/digests (never file contents).
+    """
+    stamp_now = time.time() if now is None else float(now)
+    install = (Path(install_dir) if install_dir is not None
+               else DEFAULT_OPS_INSTALL_DIR)
+    result = {
+        "state": "failed",
+        "at": stamp_now,
+        "files": len(OPS_SYNC_FILES),
+        "changed": 0,
+        "drift_detected": False,
+        "source_digest": "",
+        "installed_digest": "",
+        "error": "",
+    }
+    try:
+        source_dir = Path(project) / "ops"
+        try:
+            source = _read_ops_sources(source_dir)
+        except FileNotFoundError:
+            result.update(state="missing_source", error="source_missing")
+            return result
+        except SyntaxError:
+            result.update(state="failed", error="compile_failed")
+            return result
+        except ValueError:
+            result.update(state="failed", error="empty_source")
+            return result
+        except OSError:
+            result.update(state="failed", error="read_failed")
+            return result
+        source_digest = _ops_digest(source)
+        result["source_digest"] = source_digest
+        try:
+            installed = _read_installed_ops(install)
+        except OSError:
+            result.update(state="failed", error="read_failed")
+            return result
+        changed = [name for name in OPS_SYNC_FILES
+                   if installed.get(name) != source[name]]
+        result["drift_detected"] = bool(changed)
+        if not changed:
+            result.update(state="synced", installed_digest=source_digest)
+            return result
+        try:
+            install.mkdir(parents=True, exist_ok=True, mode=0o755)
+        except OSError:
+            result.update(state="failed", error="install_dir_failed")
+            return result
+        backups = {name: installed.get(name) for name in OPS_SYNC_FILES}
+        try:
+            for name in changed:
+                target = install / name
+                tmp = install / f".{name}.{os.getpid()}.tmp"
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o755)
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(source[name])
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp, target)
+            after = _read_installed_ops(install)
+            if any(after.get(name) != source[name]
+                   for name in OPS_SYNC_FILES):
+                raise OSError("verify_failed")
+            result.update(state="updated", changed=len(changed),
+                          installed_digest=source_digest)
+            return result
+        except OSError as exc:
+            error_kind = ("verify_failed" if str(exc) == "verify_failed"
+                          else "write_failed")
+            for name in OPS_SYNC_FILES:
+                for suffix in (".tmp", ".rollback"):
+                    stale = install / f".{name}.{os.getpid()}{suffix}"
+                    try:
+                        stale.unlink()
+                    except OSError:
+                        pass
+            rollback_ok = True
+            for name in OPS_SYNC_FILES:
+                target = install / name
+                previous = backups.get(name)
+                try:
+                    if previous is None:
+                        try:
+                            target.unlink()
+                        except FileNotFoundError:
+                            pass
+                    else:
+                        tmp = install / f".{name}.{os.getpid()}.rollback"
+                        with open(tmp, "wb") as handle:
+                            handle.write(previous)
+                        os.chmod(tmp, 0o755)
+                        os.replace(tmp, target)
+                except OSError:
+                    rollback_ok = False
+            result.update(state="rolled_back" if rollback_ok else "failed",
+                          error=error_kind)
+            if rollback_ok:
+                result["installed_digest"] = _ops_digest(
+                    {name: data for name, data in backups.items()
+                     if data is not None})
+            return result
+    except Exception:
+        result.update(state="failed", error="sync_failed")
+        return result
+
+
+def sync_ops_only(project: Path, state_dir: Path,
+                  ops_install_dir: Path | None = None) -> dict:
+    """Bootstrap/verify the ops install copy without touching the service."""
+    project = Path(project)
+    state_dir = Path(state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    state_path = state_dir / "deploy_state.json"
+    lock_path = state_dir / "deploy.lock"
+    with lock_path.open("a+", encoding="utf-8") as lock_handle:
+        try:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"state": "busy", "changed": 0,
+                    "files": len(OPS_SYNC_FILES),
+                    "drift_detected": False, "error": "locked"}
+        state = read_json(state_path)
+        now = time.time()
+        result = sync_ops_runtime(project, ops_install_dir, now=now)
+        state["ops_sync"] = result
+        state["updated_at"] = now
+        atomic_write(state_path, state)
+        return result
+
+
 def rev_parse(project: Path, rev: str) -> str | None:
     try:
         result = git(project, ["rev-parse", "--verify", rev], timeout=8)
@@ -414,7 +591,7 @@ def deploy_once(project: Path, *, remote: str = DEFAULT_REMOTE,
                 branch: str = DEFAULT_BRANCH, state_dir: Path | None = None,
                 ops=None, fetch_timeout: float = 8.0,
                 poll_seconds: float = 0.05, wait_seconds: float = 1.0,
-                now_fn=time.time) -> dict:
+                now_fn=time.time, ops_install_dir: Path | None = None) -> dict:
     project = Path(project)
     state_dir = Path(state_dir) if state_dir is not None else DEFAULT_STATE_DIR
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -433,12 +610,24 @@ def deploy_once(project: Path, *, remote: str = DEFAULT_REMOTE,
         state = read_json(state_path)
         state.update({"version": 1, "updated_at": now, "last_check_at": now})
 
+        def sync_ops() -> None:
+            try:
+                state["ops_sync"] = sync_ops_runtime(
+                    project, ops_install_dir, now=float(now_fn()))
+            except Exception:
+                state["ops_sync"] = {
+                    "state": "failed", "at": float(now_fn()),
+                    "changed": 0, "files": len(OPS_SYNC_FILES),
+                    "drift_detected": False, "error": "sync_failed",
+                }
+
         def save(result: str, **fields) -> dict:
             state["last_result"] = result
             state["last_error"] = fields.get("last_error", "")
             state.update(fields)
             state["updated_at"] = float(now_fn())
             fetch_alert = state.get("fetch_alert")
+            ops_sync = state.get("ops_sync")
             atomic_write(state_path, state)
             append_history(history_path, {
                 "at": state["updated_at"], "result": result,
@@ -449,6 +638,8 @@ def deploy_once(project: Path, *, remote: str = DEFAULT_REMOTE,
                 "fetch_failures": int(state.get("consecutive_fetch_failures") or 0),
                 "fetch_alert": (fetch_alert.get("state")
                                 if isinstance(fetch_alert, dict) else None),
+                "ops_sync": (ops_sync.get("state")
+                             if isinstance(ops_sync, dict) else None),
             })
             return state
 
@@ -480,6 +671,7 @@ def deploy_once(project: Path, *, remote: str = DEFAULT_REMOTE,
 
         if target == head:
             if state.get("deployed_sha") == target:
+                sync_ops()
                 return save("idle")
             healthy = False
             try:
@@ -488,6 +680,7 @@ def deploy_once(project: Path, *, remote: str = DEFAULT_REMOTE,
                 state["last_error"] = type(exc).__name__
             if healthy:
                 state.pop("pending_sha", None)
+                sync_ops()
                 return save("baseline_synced", deployed_sha=target,
                             previous_sha=state.get("previous_sha", ""),
                             last_error="")
@@ -530,6 +723,7 @@ def deploy_once(project: Path, *, remote: str = DEFAULT_REMOTE,
             restart_error = type(exc).__name__
         if healthy:
             state.pop("pending_sha", None)
+            sync_ops()
             return save("deployed", deployed_sha=target, previous_sha=head,
                         deployed_at=float(now_fn()), last_error="",
                         blocked_sha=None)
@@ -570,6 +764,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--branch",
                         default=os.environ.get("QQ_BRIDGE_DEPLOY_BRANCH",
                                                DEFAULT_BRANCH))
+    parser.add_argument("--ops-install-dir",
+                        default=os.environ.get(
+                            "QQ_BRIDGE_OPS_INSTALL_DIR",
+                            str(DEFAULT_OPS_INSTALL_DIR)))
+    parser.add_argument("--sync-ops-only", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--fetch-timeout", type=float, default=8.0)
     parser.add_argument("--wait-seconds", type=float,
@@ -583,6 +782,19 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     project = Path(args.project_dir)
     state_dir = Path(args.state_dir)
+    ops_install_dir = Path(args.ops_install_dir)
+    if args.sync_ops_only:
+        result = sync_ops_only(project, state_dir, ops_install_dir)
+        print(json.dumps({
+            "state": result.get("state"),
+            "changed": result.get("changed", 0),
+            "files": result.get("files", len(OPS_SYNC_FILES)),
+            "drift_detected": bool(result.get("drift_detected")),
+            "source_digest": result.get("source_digest", ""),
+            "installed_digest": result.get("installed_digest", ""),
+            "error": result.get("error", ""),
+        }, ensure_ascii=False))
+        return 0 if result.get("state") in ("synced", "updated") else 1
     if args.dry_run:
         fetched, err = fetch_branch(project, args.remote, args.branch,
                                     args.fetch_timeout, state_dir=state_dir)
@@ -597,10 +809,12 @@ def main(argv: list[str] | None = None) -> int:
                         state_dir=state_dir, ops=ops,
                         fetch_timeout=args.fetch_timeout,
                         poll_seconds=args.poll_seconds,
-                        wait_seconds=args.wait_seconds)
+                        wait_seconds=args.wait_seconds,
+                        ops_install_dir=ops_install_dir)
     print("deploy:", state.get("last_result"),
           "sha=", str(state.get("deployed_sha") or "")[:12],
-          "error=", state.get("last_error", ""))
+          "error=", state.get("last_error", ""),
+          "ops_sync=", (state.get("ops_sync") or {}).get("state", ""))
     return 0
 
 
