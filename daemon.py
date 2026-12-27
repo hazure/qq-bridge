@@ -971,6 +971,28 @@ def _id_digest(value: Any) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
 
 
+def _dsml_tool_names(calls) -> list:
+    """Coarse tool-name classes for DSML leak diagnostics (never raw)."""
+    names = []
+    for call in calls or []:
+        fn = call.get("function") if isinstance(call, dict) else None
+        raw = str(fn.get("name") or "") if isinstance(fn, dict) else ""
+        if raw and len(raw) <= 32 and all(
+                ch.isalnum() or ch == "_" for ch in raw):
+            names.append(raw)
+        else:
+            names.append("other")
+    return names
+
+
+def _log_dsml_leak(msg_id, calls) -> None:
+    """Log a DSML parse event using only digest/length/call classes."""
+    names = _dsml_tool_names(calls)
+    logger.warning(
+        "dsml_leak msg_fp=%s msg_len=%d: parsed %d call(s) %s",
+        _id_digest(msg_id), len(str(msg_id or "")), len(names), names)
+
+
 def _strip_internal_markers(text: str) -> str:
     """Remove every internal 【…】 control marker from outbound text.
 
@@ -1169,7 +1191,7 @@ class BridgeWebSocket(QQWebSocket):
         if event_type == "GROUP_MESSAGE_CREATE":
             msg_id = str(data.get("id", ""))
             if msg_id and self._is_duplicate(msg_id):
-                logger.debug("duplicate group full message dropped: %s", msg_id)
+                logger.debug("duplicate group full message dropped: msg_fp=%s", _id_digest(msg_id))
                 return
             self._dispatch_to_main(self._cb.on_message_event(event_type, data))
             return
@@ -1455,8 +1477,8 @@ class Bridge(OutboundSender):
                 await self._ack_interaction(event.id)
             except Exception as exc:
                 log_exception_summary(
-                    logger, "failed to acknowledge interaction %s",
-                    exc, event.id)
+                    logger, "failed to acknowledge interaction fp=%s",
+                    exc, _id_digest(event.id))
         self._append_event({
             "type": event_type,
             "interaction_id": event.id,
@@ -1546,9 +1568,10 @@ class Bridge(OutboundSender):
                 self.on_message_event(event_type, raw), timeout=120)
         except asyncio.TimeoutError:
             self._msg_timeouts = getattr(self, "_msg_timeouts", 0) + 1
+            timeout_total = self._msg_timeouts
             logger.error("message handling timed out after 120s "
                          "(event=%s, total timeouts=%d); dropped",
-                         event_type, self._msg_timeouts)
+                         event_type, timeout_total)
         except Exception as exc:
             log_exception_summary(
                 logger, "message handling failed (event=%s)",
@@ -1978,10 +2001,10 @@ class Bridge(OutboundSender):
         )
         tmp.rename(target)
         logger.info(
-            "inbox: %s message %s sender_len=%d sender_fp=%s "
+            "inbox: %s msg_fp=%s sender_len=%d sender_fp=%s "
             "(%d chars, %d attachment(s))",
             record["scene"],
-            msg_id,
+            _id_digest(msg_id),
             len(sender),
             _id_digest(sender),
             len(content),
@@ -2004,7 +2027,8 @@ class Bridge(OutboundSender):
             _write_json_atomic(
                 OUTBOX / f"{msg_id}.json", {"replies": [quick_text]}
             )
-            logger.info("quick command answered by daemon for %s", msg_id)
+            logger.info("quick command answered by daemon for msg_fp=%s",
+                        _id_digest(msg_id))
             return
         if event.chat_scope == "c2c" and self.cfg["typing"]:
             asyncio.create_task(self._send_typing(sender, msg_id))
@@ -2207,7 +2231,8 @@ class Bridge(OutboundSender):
             ):
                 if getattr(self, "_judge_inflight", 0) >= int(
                         self.cfg.get("decision_max_inflight", 3)):
-                    logger.info("decision backpressure: skipping %s", msg_id)
+                    logger.info("decision backpressure: skipping msg_fp=%s",
+                                _id_digest(msg_id))
                     self._log_decision_skip(record, "backpressure",
                                             "backpressure_queue_full",
                                             "背压队列满，跳过判断", "backpressure_skip")
@@ -2505,8 +2530,8 @@ class Bridge(OutboundSender):
             recalled, error = True, 'pending_cleanup'
         except Exception as exc:  # no admin perm / too old / etc.
             error = type(exc).__name__
-            logger.warning("moderation recall failed for %s: %s",
-                           msg_id, error)
+            logger.warning("moderation recall failed for msg_fp=%s: %s",
+                           _id_digest(msg_id), error)
         try:
             with open(STATE / "moderation.jsonl", "a",
                       encoding="utf-8") as fh:
@@ -2521,9 +2546,9 @@ class Bridge(OutboundSender):
         except Exception:
             pass
         logger.info(
-            "moderation hit %s from sender_len=%d sender_fp=%s "
+            "moderation hit msg_fp=%s from sender_len=%d sender_fp=%s "
             "(%s), recalled=%s",
-            msg_id, len(sender), _id_digest(sender),
+            _id_digest(msg_id), len(sender), _id_digest(sender),
             hit.get("source"), recalled)
         if self.cfg.get("silence_enabled", True) \
                 and self.silence.remaining(group) > 0:
@@ -2826,7 +2851,8 @@ class Bridge(OutboundSender):
                 })
         except Exception as exc:
             log_exception_summary(logger, "decision skip write failed", exc)
-        logger.info("decision skip (%s) for %s", rule, record.get("msg_id"))
+        logger.info("decision skip (%s) for msg_fp=%s", rule,
+                    _id_digest(record.get("msg_id")))
 
     def _openid_for_label(self, label: str, group_openid: str = "") -> str:
         """Reverse lookup: clean nickname -> member openid in a group."""
@@ -3614,14 +3640,16 @@ class Bridge(OutboundSender):
                     {"stage": i + 1, "prob": round(prob, 3),
                      "ms": resp.get("ms")})
                 logger.info(
-                    "local decision stage %d/%d for %s: reply=%s prob=%.3f",
-                    i + 1, len(stages), msg_id, resp.get("reply"), prob)
+                    "local decision stage %d/%d for msg_fp=%s: "
+                    "reply_len=%d prob=%.3f",
+                    i + 1, len(stages), _id_digest(msg_id),
+                    len(str(resp.get("reply") or "")), prob)
                 if abs(prob - threshold) > band:
                     break
         except Exception as exc:
             log_exception_summary(
-                logger, "local decision judge failed for %s; "
-                "defaulting to silence", exc, msg_id)
+                logger, "local decision judge failed for msg_fp=%s; "
+                "defaulting to silence", exc, _id_digest(msg_id))
             log["rule"] = "judge_failed"; _finish("skip", "passive_failure"); return
         _prob = float(resp.get("prob") or 0.0) if resp else 0.0
         _action, _path, _reason = decide_prob(
@@ -4076,9 +4104,9 @@ class Bridge(OutboundSender):
                                 self._pending_replies,
                                 _merge_entry["msg_id"]):
                             logger.info(
-                                "burst merge: %s superseded by newer "
+                                "burst merge: msg_fp=%s superseded by newer "
                                 "same-sender message, skipping",
-                                _merge_entry["msg_id"])
+                                _id_digest(_merge_entry["msg_id"]))
                             return
                         _latest = max(
                             (e["arrived"] for e in
@@ -4481,11 +4509,7 @@ class Bridge(OutboundSender):
                     if "DSML" in _content.upper():
                         _clean, _dsml_calls = parse_dsml_tool_calls(
                             _content)
-                        logger.warning(
-                            "dsml_leak for %s: parsed %d call(s) %s",
-                            msg_id, len(_dsml_calls),
-                            [c["function"]["name"]
-                             for c in _dsml_calls])
+                        _log_dsml_leak(msg_id, _dsml_calls)
                         _message["content"] = _clean
                         if not _calls and _dsml_calls and \
                                 _round < _max_rounds:
@@ -4547,8 +4571,9 @@ class Bridge(OutboundSender):
             except Exception as _exc:
                 error_type, error_summary = safe_exception_summary(_exc)
                 logger.warning(
-                    "deepseek reply failed for %s: error_type=%s summary=%s",
-                    msg_id, error_type, error_summary)
+                    "deepseek reply failed for msg_fp=%s: "
+                    "error_type=%s summary=%s",
+                    _id_digest(msg_id), error_type, error_summary)
             # Memory / self-silence markers: apply, never send.
             reply, _new_memories, _silence_minutes = \
                 extract_markers(reply)
@@ -4618,7 +4643,8 @@ class Bridge(OutboundSender):
             if reply.strip().lower().startswith("<noreply>"):
                 if not (_sticker_pending or _voice_pending
                         or _card_pending or _media_pending):
-                    logger.info("deepseek chose silence for %s", msg_id)
+                    logger.info("deepseek chose silence for msg_fp=%s",
+                                _id_digest(msg_id))
                     return
                 reply = (_sticker_pending[0].get("caption") or ""
                          if _sticker_pending else "")
@@ -4653,8 +4679,8 @@ class Bridge(OutboundSender):
             parts = [p for p in parts if p]
             if not parts and not (_sticker_pending or _voice_pending
                                   or _card_pending or _media_pending):
-                logger.info("deepseek reply empty after polish for %s",
-                            msg_id)
+                logger.info("deepseek reply empty after polish for msg_fp=%s",
+                            _id_digest(msg_id))
                 return
             if record.get("scene") == "group" and _target \
                     and parts and "qqbot-at-user" not in parts[-1]:
@@ -4736,8 +4762,8 @@ class Bridge(OutboundSender):
                 else:
                     _payload["media"] = [{
                         "kind": "image", "path": _stk["path"]}]
-                    logger.info("sticker %s queued with reply %s",
-                                _stk["id"], msg_id)
+                    logger.info("sticker %s queued with reply msg_fp=%s",
+                                _stk["id"], _id_digest(msg_id))
                     parts = parts + [
                         f"[表情包:{_stk.get('desc') or _stk['id']}]"]
             if _voice_pending \
@@ -4753,7 +4779,8 @@ class Bridge(OutboundSender):
                 _payload.setdefault("media", []).append({
                     "kind": "voice", "path": _vc["path"],
                     "fallback_text": _vc.get("text") or ""})
-                logger.info("voice queued with reply %s", msg_id)
+                logger.info("voice queued with reply msg_fp=%s",
+                            _id_digest(msg_id))
                 parts = parts + [f"[语音:{_vc.get('text') or ''}]"]
             if _media_pending \
                     and self.silence.remaining(_chat) <= 0:
@@ -4762,14 +4789,15 @@ class Bridge(OutboundSender):
                     "kind": _md["kind"], "path": _md["path"],
                     "fallback_text": _md.get("fallback_text")
                     or ""})
-                logger.info("media %s queued with reply %s",
-                            _md["kind"], msg_id)
+                logger.info("media %s queued with reply msg_fp=%s",
+                            _md["kind"], _id_digest(msg_id))
                 parts = parts + [
                     f"[{_md['kind']}:{_md.get('text') or ''}]"]
             if _card_pending \
                     and self.silence.remaining(_chat) <= 0:
                 _payload["card"] = _card_pending[0]
-                logger.info("card queued with reply %s", msg_id)
+                logger.info("card queued with reply msg_fp=%s",
+                            _id_digest(msg_id))
                 parts = parts + [
                     f"[图文卡片:{_card_pending[0].get('title')}]"]
             if _aff_trigger:
@@ -4809,10 +4837,12 @@ class Bridge(OutboundSender):
                      "received_at": datetime.now(
                          timezone.utc).isoformat()},
                 ))
-            logger.info("deepseek reply queued for %s", msg_id)
+            logger.info("deepseek reply queued for msg_fp=%s",
+                        _id_digest(msg_id))
         except Exception as exc:
             log_exception_summary(
-                logger, "deepseek reply error for %s", exc, msg_id)
+                logger, "deepseek reply error for msg_fp=%s", exc,
+                _id_digest(msg_id))
 
     # -- owner quick commands & attachment pre-download -------------------
 
@@ -5069,8 +5099,9 @@ class Bridge(OutboundSender):
         inbox_file = INBOX / f"{msg_id}.json"
         if not inbox_file.exists():
             logger.warning(
-                "outbox %s has no matching inbox record; archiving as orphan",
-                msg_id,
+                "outbox msg_fp=%s has no matching inbox record; "
+                "archiving as orphan",
+                _id_digest(msg_id),
             )
             self._archive(msg_id, "ORPHAN")
             return
@@ -5079,8 +5110,9 @@ class Bridge(OutboundSender):
             now=time.time())
         if record is None:
             if not inbox_file.exists():
-                logger.warning("inbox record %s corrupt; archiving %s as INVALID",
-                               msg_id, msg_id)
+                logger.warning(
+                    "inbox record msg_fp=%s corrupt; archiving as INVALID",
+                    _id_digest(msg_id))
                 self._archive(msg_id, "INVALID",
                               note="inbox record corrupt")
             return
@@ -5097,20 +5129,23 @@ class Bridge(OutboundSender):
         if age > window:
             marker = "PARTIAL" if sent_parts else "EXPIRED"
             logger.warning(
-                "reply for %s closed (age %.0fs > %.0fs, %d part(s) sent); archiving %s",
-                msg_id, age, window, sent_parts, marker,
+                "reply for msg_fp=%s closed (age %.0fs > %.0fs, "
+                "%d part(s) sent); archiving %s",
+                _id_digest(msg_id), age, window, sent_parts, marker,
             )
             self._archive(msg_id, marker)
             return
 
         media = self._validated_media(payload)
         if media is None:
-            logger.warning("outbox %s has invalid media entries; archiving", msg_id)
+            logger.warning("outbox msg_fp=%s has invalid media entries; archiving",
+                           _id_digest(msg_id))
             self._archive(msg_id, "INVALID")
             return
         parts = self._build_parts(payload, media)
         if not parts:
-            logger.warning("outbox %s has an empty reply; archiving as invalid", msg_id)
+            logger.warning("outbox msg_fp=%s has an empty reply; archiving as invalid",
+                           _id_digest(msg_id))
             self._archive(msg_id, "INVALID")
             return
         scene = str(record.get("scene") or "c2c")
@@ -5147,8 +5182,9 @@ class Bridge(OutboundSender):
         while sent_parts < len(parts):
             if not self.ledger.claim_slot(msg_id):
                 logger.warning(
-                    "reply budget for %s exhausted at %d/%d parts; archiving PARTIAL",
-                    msg_id, sent_parts, len(parts),
+                    "reply budget for msg_fp=%s exhausted at %d/%d parts; "
+                    "archiving PARTIAL",
+                    _id_digest(msg_id), sent_parts, len(parts),
                 )
                 self._archive(msg_id, "PARTIAL", note="reply budget exhausted")
                 return
@@ -5170,21 +5206,24 @@ class Bridge(OutboundSender):
                         "40034005", "40034128", "40054005", "40034105",
                         "11253", "11265", "40062003", "40064004")):
                     logger.error(
-                        "fatal send error for %s part %d: error_type=%s summary=%s; archiving FAILED",
-                        msg_id, sent_parts, error_type, error_summary,
+                        "fatal send error for msg_fp=%s part %d: "
+                        "error_type=%s summary=%s; archiving FAILED",
+                        _id_digest(msg_id), sent_parts, error_type,
+                        error_summary,
                     )
                     self._archive(msg_id, "FAILED",
                                   note=f"{error_type}: {error_summary}")
                     return
                 log_exception_summary(
                     logger,
-                    "send failed for %s part %d; "
+                    "send failed for msg_fp=%s part %d; "
                     "will retry until the window closes",
-                    exc, msg_id, sent_parts)
+                    exc, _id_digest(msg_id), sent_parts)
                 return  # slot stays claimed: the platform may have recorded the seq
             sent_parts += 1
             self._set_progress(f"outbox:{msg_id}", {"sent_parts": sent_parts})
-        logger.info("sent reply for %s (%d part(s))", msg_id, len(parts))
+        logger.info("sent reply for msg_fp=%s (%d part(s))",
+                    _id_digest(msg_id), len(parts))
         _bot_label = f"{self.cfg.get('bot_name') or 'AyaSanKo'}(机器人自己)"
         # DeepSeek replies were already recorded at queue time for
         # context ordering; only record here when that did not happen

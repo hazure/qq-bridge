@@ -47,6 +47,7 @@ SENSITIVE_TOKENS = {
     "caption", "captions", "mood", "moods", "fact", "facts",
     "scope", "scopes", "speaker", "speakers", "key", "keys",
     "user", "raw", "body", "exc", "exception",
+    "msg", "message", "messages", "reply", "replies",
 }
 
 # Explicit structural whitelist: only these suffixes are trusted as
@@ -345,12 +346,50 @@ def scan_source(source, filename="<memory>"):
         if not isinstance(node, ast.Call):
             continue
         func = node.func
+        if isinstance(func, ast.Name) and func.id == "log_exception_summary":
+            _check_exception_helper_call(node, filename, violations,
+                                         exc_names)
+            continue
         if not isinstance(func, ast.Attribute) or func.attr not in LOG_METHODS:
             continue
         if not _is_logger_base(func.value):
             continue
         _check_log_call(node, filename, violations, exc_names)
     return violations
+
+
+def _check_exception_helper_call(call, filename, violations, exc_names):
+    """Check ``log_exception_summary(log, msg, exc, *args)`` extra args."""
+    line = getattr(call, "lineno", 0)
+    if len(call.args) > 1:
+        msg = call.args[1]
+        if isinstance(msg, ast.Constant) and isinstance(msg.value, str):
+            if _format_has_raw_repr(msg.value):
+                violations.append(
+                    f"{filename}:{line}: %r/%a raw repr is forbidden in "
+                    f"log_exception_summary message")
+        elif isinstance(msg, ast.JoinedStr):
+            for part in msg.values:
+                if isinstance(part, ast.FormattedValue) and (
+                        not _is_safe_expr(part)
+                        or _references_raw_exception(part, exc_names)):
+                    violations.append(
+                        f"{filename}:{line}: sensitive or raw exception "
+                        f"f-string in log_exception_summary message")
+                    break
+    extra = list(call.args[3:]) + [
+        kw.value for kw in call.keywords if kw.arg not in ("exc_info",)]
+    for expr in extra:
+        if not _is_safe_expr(expr):
+            violations.append(
+                f"{filename}:{line}: sensitive or raw expression in "
+                f"log_exception_summary argument")
+            break
+        if _references_raw_exception(expr, exc_names):
+            violations.append(
+                f"{filename}:{line}: raw exception value in "
+                f"log_exception_summary argument")
+            break
 
 
 class TestLogRedactionStaticGate(unittest.TestCase):
@@ -367,6 +406,9 @@ class TestLogRedactionStaticGate(unittest.TestCase):
             'logger.info(content)',
             'logger.warning("chat=%s", chat_id)',
             'logger.info("x=%s", snap["mood"])',
+            'logger.info("x=%s", msg_id)',
+            'logger.info("x=%s", record.get("msg_id"))',
+            'logger.info("x=%s", reply)',
             'logger.info(f"id={sender!r}")',
             'try:\n x()\nexcept Exception as exc:\n'
             ' logger.warning("failed: %s", exc)',
@@ -380,6 +422,11 @@ class TestLogRedactionStaticGate(unittest.TestCase):
             ' logger.warning("failed: %s", exc.args)',
             'try:\n x()\nexcept Exception as exc:\n'
             ' logger.exception("failed")',
+            'try:\n x()\nexcept Exception as exc:\n'
+            ' log_exception_summary(logger, "failed for %s", exc, msg_id)',
+            'try:\n x()\nexcept Exception as exc:\n'
+            ' log_exception_summary(logger, "failed for %s", exc,'
+            ' record.get("msg_id"))',
         ]
         for sample in bad_samples:
             with self.subTest(sample=sample):
@@ -410,6 +457,12 @@ class TestLogRedactionStaticGate(unittest.TestCase):
             ' logger.warning("failed %s", safe_exception_summary(exc))',
             'try:\n x()\nexcept Exception as exc:\n'
             ' log_exception_summary(logger, "failed %s", exc, "step")',
+            'logger.info("msg_fp=%s msg_len=%d", '
+            '_id_digest(msg_id), len(str(msg_id or "")))',
+            'logger.info("reply_len=%d", len(str(reply or "")))',
+            'try:\n x()\nexcept Exception as exc:\n'
+            ' log_exception_summary(logger, "failed for msg_fp=%s", exc,'
+            ' _id_digest(msg_id))',
         ]
         for sample in good_samples:
             with self.subTest(sample=sample):
@@ -503,6 +556,26 @@ class TestExceptionSummaryRuntime(unittest.TestCase):
         self.assertNotIn("RAWTOK", combined)
         self.assertNotIn("https://", combined)
         self.assertIn("<url>", combined)
+
+
+class TestMessageIdentifierLogRuntime(unittest.TestCase):
+    def test_dsml_leak_logs_digest_len_and_call_classes(self):
+        raw_id = "MSGID_" + "A" * 48
+        calls = [
+            {"function": {"name": "web_search"}},
+            {"function": {"name": "bad name " + raw_id}},
+        ]
+        with self.assertLogs(daemon.logger, level="WARNING") as logs:
+            daemon._log_dsml_leak(raw_id, calls)
+        out = "\n".join(logs.output)
+        self.assertNotIn(raw_id, out)
+        self.assertNotIn("MSGID_", out)
+        self.assertIn("msg_fp=" + daemon._id_digest(raw_id), out)
+        self.assertIn(f"msg_len={len(raw_id)}", out)
+        self.assertIn("parsed 2 call(s)", out)
+        self.assertIn("web_search", out)
+        self.assertIn("other", out)
+        self.assertEqual(len(daemon._id_digest(raw_id)), 8)
 
 
 if __name__ == "__main__":

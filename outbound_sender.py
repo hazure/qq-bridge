@@ -19,9 +19,9 @@ from qqbot_agent_sdk.dto import (
     MediaInfo,
     MessageToCreate,
 )
-from features import (build_card_payload, build_stream_chunk, card_fallback_markdown,
-                      markdown_to_plain, safe_exception_summary,
-                      strip_platform_tags)
+from features import (_id_digest, build_card_payload, build_stream_chunk,
+                      card_fallback_markdown, markdown_to_plain,
+                      safe_exception_summary, strip_platform_tags)
 from plugin_core import offline_safe_mode
 
 logger = logging.getLogger("qq-bridge")
@@ -126,7 +126,8 @@ class OutboundSender:
         try:
             await self.api.send_typing(user_openid, msg_id)
         except Exception:
-            logger.debug("send_typing failed for %s", msg_id, exc_info=True)
+            logger.debug("send_typing failed for msg_fp=%s",
+                         _id_digest(msg_id), exc_info=True)
 
 
     async def _post_raw_message(self, scene: str, chat_id: str,
