@@ -52,6 +52,22 @@ GATEWAY_DISCONNECT_RE = re.compile(
     re.I,
 )
 GATEWAY_RECOVERED_RE = re.compile(r"\bgateway connected\b", re.I)
+SEARCH_WINDOW_SECONDS = 900
+SEARCH_SOURCE_STREAK_THRESHOLD = 3
+SEARCH_SOURCES = ("moegirl", "wikipedia", "cnbing", "baidu", "sogou", "duckduckgo")
+_SEARCH_SOURCES = frozenset(SEARCH_SOURCES)
+_SEARCH_ERROR_RE = re.compile(
+    r"^(?:http_[1-5]\d\d|http_error|timeout|fake_ip_denied|allowlist|"
+    r"dns_resolve_failed|non_public|redirect_limit|connection_failed|"
+    r"parse_error|empty|other)$"
+)
+_SEARCH_PAIR_RE = re.compile(
+    r"(['\"])([a-z0-9_]+)\1\s*:\s*(?:(\d+)|(['\"])([a-z0-9_]+)\4)"
+)
+_SEARCH_INFO_RE = re.compile(r"\bweb_search sources=(\{[^{}]*\}) returned=(\d+)")
+_SEARCH_FAILED_RE = re.compile(
+    r"\bweb_search failed sources=(\{[^{}]*\}) reasons=(\{[^{}]*\})"
+)
 LOG_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 
 
@@ -262,6 +278,214 @@ def _update_gateway_window(state: dict, now: float) -> tuple[dict, bool]:
     return metrics, newly_alerted
 
 
+def _search_window(state: dict) -> dict:
+    window = state.get("search_window")
+    if not isinstance(window, dict):
+        window = {}
+        state["search_window"] = window
+    events = window.get("events")
+    if not isinstance(events, list):
+        events = []
+        window["events"] = events
+    alerted = window.get("alerted_sources")
+    if not isinstance(alerted, list):
+        alerted = []
+    window["alerted_sources"] = list(dict.fromkeys(
+        name for name in alerted if name in _SEARCH_SOURCES))
+    if not isinstance(window.get("full_alerted"), bool):
+        window["full_alerted"] = False
+    return window
+
+
+def _normalize_search_error(value: object) -> str:
+    code = str(value or "").strip().lower()
+    return code if _SEARCH_ERROR_RE.match(code) else "other"
+
+
+def _parse_search_counts(text: str) -> dict[str, int | str]:
+    result: dict[str, int | str] = {}
+    for match in _SEARCH_PAIR_RE.finditer(text):
+        name = match.group(2)
+        if name not in _SEARCH_SOURCES:
+            continue
+        if match.group(3) is not None:
+            try:
+                result[name] = int(match.group(3))
+            except ValueError:
+                continue
+        elif match.group(5) == "error":
+            result[name] = "error"
+    return result
+
+
+def _parse_search_reasons(text: str) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for match in _SEARCH_PAIR_RE.finditer(text):
+        name = match.group(2)
+        if name not in _SEARCH_SOURCES or match.group(3) is not None:
+            continue
+        result[name] = _normalize_search_error(match.group(5))
+    return result
+
+
+def _search_sources_from_counts(counts: dict[str, int | str]) -> dict[str, str]:
+    sources: dict[str, str] = {}
+    for name, value in counts.items():
+        if name not in _SEARCH_SOURCES:
+            continue
+        if isinstance(value, int) and value > 0:
+            sources[name] = "ok"
+        elif value == 0:
+            sources[name] = "empty"
+        else:
+            sources[name] = "other"
+    return sources
+
+
+def _search_failure_sources(counts: dict[str, int | str],
+                            reasons: dict[str, str]) -> dict[str, str]:
+    failures: dict[str, str] = {}
+    for name in sorted(set(counts) | set(reasons)):
+        if name not in _SEARCH_SOURCES:
+            continue
+        if name in reasons:
+            failures[name] = _normalize_search_error(reasons[name])
+            continue
+        value = counts.get(name)
+        if isinstance(value, int) and value > 0:
+            continue
+        failures[name] = "empty" if value == 0 else "other"
+    return failures
+
+
+def _normalize_search_event(item: object) -> dict | None:
+    if not isinstance(item, dict):
+        return None
+    at = item.get("at")
+    raw_sources = item.get("sources")
+    if not isinstance(at, (int, float)) or not isinstance(raw_sources, dict):
+        return None
+    sources: dict[str, str] = {}
+    for name, value in raw_sources.items():
+        if name not in _SEARCH_SOURCES:
+            continue
+        sources[name] = "ok" if value == "ok" else _normalize_search_error(value)
+    if not sources:
+        return None
+    return {"at": float(at), "sources": sources}
+
+
+def _record_search_line(state: dict, line: str, fallback_ts: float) -> None:
+    info = _SEARCH_INFO_RE.search(line)
+    failed = None if info else _SEARCH_FAILED_RE.search(line)
+    if not info and not failed:
+        return
+    ts = _line_timestamp(line, fallback_ts)
+    window = _search_window(state)
+    if info:
+        counts = _parse_search_counts(info.group(1))
+        sources = _search_sources_from_counts(counts)
+        if sources:
+            window["events"].append({"at": float(ts), "sources": sources})
+        return
+    counts = _parse_search_counts(failed.group(1))
+    reasons = _parse_search_reasons(failed.group(2))
+    failures = _search_failure_sources(counts, reasons)
+    if not failures:
+        return
+    events = window["events"]
+    last = events[-1] if events else None
+    if (isinstance(last, dict)
+            and isinstance(last.get("at"), (int, float))
+            and isinstance(last.get("sources"), dict)
+            and 0 <= float(ts) - float(last["at"]) <= 2):
+        last["sources"].update(failures)
+    else:
+        events.append({"at": float(ts), "sources": failures})
+
+
+def _update_search_window(state: dict, now: float) -> tuple[dict, list[dict]]:
+    window = _search_window(state)
+    cutoff = now - SEARCH_WINDOW_SECONDS
+    events = []
+    for item in window["events"]:
+        event = _normalize_search_event(item)
+        if event is not None and event["at"] >= cutoff:
+            events.append(event)
+    events.sort(key=lambda item: item["at"])
+    window["events"] = events
+    stats = {
+        name: {"ok": 0, "failed": 0, "consecutive_failures": 0, "last_error": None}
+        for name in SEARCH_SOURCES
+    }
+    for name in SEARCH_SOURCES:
+        entry = stats[name]
+        for event in events:
+            if name not in event["sources"]:
+                entry["consecutive_failures"] = 0
+                continue
+            status = event["sources"][name]
+            if status == "ok":
+                entry["ok"] += 1
+                entry["consecutive_failures"] = 0
+                entry["last_error"] = None
+            else:
+                entry["failed"] += 1
+                entry["consecutive_failures"] += 1
+                entry["last_error"] = status
+    failed_sources = [
+        name for name in SEARCH_SOURCES
+        if stats[name]["consecutive_failures"] >= SEARCH_SOURCE_STREAK_THRESHOLD
+    ]
+    full_flags = [
+        set(event["sources"]) == _SEARCH_SOURCES
+        and all(status != "ok" for status in event["sources"].values())
+        for event in events
+    ]
+    full_failures = sum(1 for flag in full_flags if flag)
+    full_active = bool(full_flags) and full_flags[-1]
+    previous_alerted = list(window["alerted_sources"])
+    notices: list[dict] = []
+    for name in failed_sources:
+        if name not in previous_alerted:
+            notices.append({
+                "type": "source_degraded",
+                "source": name,
+                "streak": stats[name]["consecutive_failures"],
+                "error": stats[name]["last_error"],
+            })
+    for name in previous_alerted:
+        if name not in failed_sources:
+            notices.append({"type": "source_recovered", "source": name})
+    window["alerted_sources"] = list(failed_sources)
+    full_alerted = bool(window["full_alerted"])
+    if full_active and not full_alerted:
+        notices.append({
+            "type": "all_sources_failed",
+            "sources": len(SEARCH_SOURCES),
+            "full_failures": full_failures,
+        })
+        full_alerted = True
+    elif not full_active and full_alerted:
+        notices.append({"type": "search_recovered"})
+        full_alerted = False
+    window["full_alerted"] = full_alerted
+    metrics = {
+        "window_seconds": SEARCH_WINDOW_SECONDS,
+        "calls": len(events),
+        "sources": stats,
+        "failed_sources": failed_sources,
+        "full_failures": full_failures,
+        "full_failure_active": full_active,
+        "alerted_sources": list(failed_sources),
+        "full_alerted": full_alerted,
+        "alerted": bool(failed_sources) or full_active,
+    }
+    window["metrics"] = metrics
+    window["updated_at"] = now
+    return metrics, notices
+
+
 def _scan_logs(project: Path, state: dict, now: float | None = None) -> tuple[dict, dict]:
     offsets = state.setdefault("log_offsets", {})
     counts = {key: 0 for key in LOG_PATTERNS}
@@ -303,6 +527,7 @@ def _scan_logs(project: Path, state: dict, now: float | None = None) -> tuple[di
                     counts[name] += 1
             if rel == "logs/daemon.log":
                 _record_gateway_line(state, line, fallback_ts)
+                _record_search_line(state, line, fallback_ts)
         offsets[rel] = {"inode": stat.st_ino, "offset": end}
     return counts, offsets
 
@@ -336,6 +561,7 @@ def _load_state(path: Path) -> dict:
     state.setdefault("log_offsets", {})
     state.setdefault("work_orders", {})
     state.setdefault("gateway_window", {"events": [], "pending_since": None, "alerted": False})
+    state.setdefault("search_window", {"events": [], "alerted_sources": [], "full_alerted": False})
     return state
 
 
@@ -452,6 +678,23 @@ def _observe(project: Path, state: dict, now: float) -> tuple[list[dict], dict, 
             f"{gateway_metrics['slow_recoveries']} 次慢恢复"
             f"（窗口 {GATEWAY_WINDOW_SECONDS // 60} 分钟）"
         )
+    search_metrics, search_notices = _update_search_window(state, now)
+    for notice in search_notices:
+        kind = notice.get("type")
+        if kind == "source_degraded":
+            warnings.append(
+                f"搜索源连续失败告警：{notice['source']} 连续 {notice['streak']} 次失败"
+                f"（最近错误码 {notice['error']}，窗口 {SEARCH_WINDOW_SECONDS // 60} 分钟）"
+            )
+        elif kind == "source_recovered":
+            warnings.append(f"搜索源已恢复：{notice['source']}")
+        elif kind == "all_sources_failed":
+            warnings.append(
+                f"联网搜索全源失败：最近一次调用全部源失败"
+                f"（窗口内 {notice['full_failures']} 次全源失败）"
+            )
+        elif kind == "search_recovered":
+            warnings.append("联网搜索已恢复：最近一次调用至少一个源成功")
     journal_counts = _scan_journal(now, state)
     severe_logs = log_counts["traceback"] + log_counts["critical"]
     if severe_logs:
@@ -477,7 +720,8 @@ def _observe(project: Path, state: dict, now: float) -> tuple[list[dict], dict, 
             "http_ok": bool(chamber_probe["ok"]), "http_attempts": chamber_probe.get("attempts", 0),
             "http_error": chamber_probe.get("error", ""),
         },
-        "logs": {"files": log_counts, "journal": journal_counts},
+        "logs": {"files": log_counts, "journal": journal_counts,
+                 "web_search": search_metrics},
     }
     return issues, observation, warnings
 

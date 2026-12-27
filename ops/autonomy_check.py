@@ -152,6 +152,7 @@ def health_summary(latest: dict) -> str:
     logs = obs.get("logs") if isinstance(obs.get("logs"), dict) else {}
     files = logs.get("files") if isinstance(logs.get("files"), dict) else {}
     journal = logs.get("journal") if isinstance(logs.get("journal"), dict) else {}
+    search = logs.get("web_search") if isinstance(logs.get("web_search"), dict) else {}
     issues = []
     for item in latest.get("issues") or []:
         if isinstance(item, dict):
@@ -174,6 +175,12 @@ def health_summary(latest: dict) -> str:
         "OpenChamber HTTP正常": bool(openchamber.get("http_ok")),
         "日志计数": {key: files.get(key) for key in sorted(files)},
         "journal计数": {key: journal.get(key) for key in sorted(journal)},
+        "搜索源窗口": {
+            "calls": search.get("calls", 0),
+            "failed_sources": search.get("failed_sources") or [],
+            "full_failures": search.get("full_failures", 0),
+            "alerted": bool(search.get("alerted")),
+        },
         "未闭环问题": issues,
         "警告": warnings,
         "本次自动修补数": actions,
