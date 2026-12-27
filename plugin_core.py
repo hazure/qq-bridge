@@ -193,13 +193,16 @@ class ToolRegistry:
                               ok=False, tool=name)
         allowed = plugin_config(ctx.cfg, tool.plugin)['allowFrom']
         # '*' is narrowly scoped: feedback may record local Problem.md notes
-        # from any sender, while web tools keep the existing group-only open
-        # mode.  Other plugins still require an explicit sender match.
+        # from any sender; web tools and vision keep the existing group-only
+        # open mode (vision still has its directed/relevance hard gate).
+        # Other plugins still require an explicit sender match.
         wildcard_ok = ('*' in allowed and (
             tool.plugin == 'feedback'
-            or (ctx.scene == 'group' and tool.plugin == 'web'
-                and name in ('web_fetch', 'web_search',
-                             'android_package_lookup'))))
+            or (ctx.scene == 'group' and (
+                (tool.plugin == 'web'
+                 and name in ('web_fetch', 'web_search',
+                              'android_package_lookup'))
+                or (tool.plugin == 'vision' and name == 'see_image')))))
         if not wildcard_ok and ctx.sender not in allowed:
             return ToolResult(f"工具调用失败：{name} 无权限。", ok=False, tool=name)
         if (not valid_arguments(args, tool.parameters) or ctx.approval != (name, args)

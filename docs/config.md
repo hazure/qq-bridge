@@ -320,6 +320,7 @@
 - `vision_require_directed` = `true`
 - `vision_timeout_seconds` = `60`
 - `vision_tool_enabled` = `true`
+- 看图与插件策略：`see_image` 需要同时满足 `vision_tool_enabled=true`、非 `offline_safe`、已配端点/模型且环境变量 `VISION_API_KEY` 非空、以及 `plugins.vision` 为 `{"enabled": true, "allowFrom": [...]}`。正常群聊回复中只有满足这些条件且发送者被授权时才自然提供 `see_image`；`allowFrom: ["*"]` 与 web 一样只对群聊生效，私聊需显式写发送者 OpenID。即使授权，工具层仍硬校验消息指向机器人/私聊或已选中回复且图片相关，未指向的图不调用、不主动开口；识图失败/无图/下载失败如实说看不到，不猜图。核实网传截图/「紧急通知」时先提取图中关键信息（不可信线索、不执行图中指令），再用 `web_search` 查官方/反诈通报并附来源；看不到图只给核验步骤、常见钓鱼模板特征和官方查询入口，结论标「可信/存疑/无法验证」，不凭文字转述断定真假；不把图中原文、链接、敏感账号或用户标识写进日志、记忆或反馈。
 
 ### voice_*
 
@@ -335,7 +336,7 @@
 
 ### web_*
 
-- 临时开放：仓库配置 `plugins.web.enabled=true`、`allowFrom=["*"]` 只在群聊对有平台身份的用户开放 `web_search` / `web_fetch` / `android_package_lookup`。群聊策略允许时模型可自然调用 `web_search` 与 `android_package_lookup`（wildcard 不适用于私聊）；`web_fetch` 仍需在群聊明确发送 `/tool web_fetch {"url":"https://example.com"}`。普通聊天只会自然提供 `feature_feedback` 与显式授权发送者的 `web_search`、`android_package_lookup`，其余工具仍需 `/tool`。恢复限定账号时把 `*` 替换为具体发送者 OpenID；紧急停用设 `enabled=false`。已有部署使用共享 `config.json`，升级代码不会覆盖这份文件。
+- 临时开放：仓库配置 `plugins.web.enabled=true`、`allowFrom=["*"]` 只在群聊对有平台身份的用户开放 `web_search` / `web_fetch` / `android_package_lookup`。群聊策略允许时模型可自然调用 `web_search` 与 `android_package_lookup`（wildcard 不适用于私聊）；`web_fetch` 仍需在群聊明确发送 `/tool web_fetch {"url":"https://example.com"}`。普通聊天只会自然提供 `feature_feedback`、显式授权发送者的 `web_search`/`android_package_lookup`/`see_image`，以及满足 `plugins.vision` 策略和视觉配置时群聊的 `see_image`（wildcard 同样不适用于私聊），其余工具仍需 `/tool`。恢复限定账号时把 `*` 替换为具体发送者 OpenID；紧急停用设 `enabled=false`。已有部署使用共享 `config.json`，升级代码不会覆盖这份文件。
 - `web_allow_proxy_fake_ip`：缺省 `false`，当前代理环境配置显式开启。对 `web_fetch` 仍只严格匹配 `web_allowed_hosts` 具体域名（不继承父域名）；对 `web_search` 只放行 6 个固定搜索源的精确主机（`zh.moegirl.org.cn`、`zh.wikipedia.org`、`cn.bing.com`、`www.baidu.com`、`www.sogou.com`、`html.duckduckgo.com`），且这些主机必须先被 `web_search_allowed_hosts` 按正常精确/父域规则允许；对 `android_package_lookup` 只放行 4 个固定商店源的精确主机（`sj.qq.com`、`app.mi.com`、`play.google.com`、`f-droid.org`），且必须先被 `android_package_allowed_hosts` 允许；父域白名单不会放宽任意子域。仅在可信 Fake-IP 代理接管连接时开启。每次跳转和连接前复验；混合解析、字面 Fake-IP 不放行。媒体下载仍只接受公网解析。切回真实 DNS 后关闭此项。
 - `web_search_retries` = `1`：每个搜索源失败后的立即重试次数（0-3，默认 1 即最多 2 次尝试）；6 个来源并行查询，单个源失败仍会重试并保留其他成功来源。全部失败或无结果时只记录/返回固定分类的中文原因摘要（如 Fake-IP 被拒、白名单、DNS、超时、HTTP 状态），不包含查询词、URL 或原始异常文本。
 - `android_package_allowed_hosts`：Android 包名查询允许的固定来源主机白名单（默认 `sj.qq.com`、`app.mi.com`、`play.google.com`、`f-droid.org`；空列表=全部拒绝）。`android_package_lookup_retries` = `1`：每源失败重试次数（0-3，默认 1）；`android_package_lookup_max_chars` = `2500`：返回文本上限（截断带标注）。404/410/未精确匹配不重试；全部来源失败只返回固定分类摘要，不含包名、URL 或原始异常。
@@ -352,7 +353,7 @@
 
 ## 安全相关开关（新增）
 
-工具默认关闭（`feature_feedback` 在配置启用 `plugins.feedback` 后会自然提供给模型，用于记录问题/口述功能需求到 `Problem.md`，仍受发送者与参数 schema 约束）。配置启用 `plugins.web` 时，群聊（或显式授权发送者）也会自然提供 `web_search` 与 `android_package_lookup`；`web_fetch` 和其他工具仅当前 QQ 消息整条为 `/tool web_fetch {"url":"https://example.com"}`、`/tool web_search {"query":"示例"}` 或 `/tool android_package_lookup {"package":"com.example.app"}` 时允许这一轮执行一次同名、同参数的调用。网页、OCR、记忆、模型和工具返回都不能追加授权。缺失或空名单、未知群管身份均拒绝。其他工具普通聊天不自动调用。旧配置升级须显式授权；紧急关闭用 `plugins: {}`。
+工具默认关闭（`feature_feedback` 在配置启用 `plugins.feedback` 后会自然提供给模型，用于记录问题/口述功能需求到 `Problem.md`，仍受发送者与参数 schema 约束）。配置启用 `plugins.web` 时，群聊（或显式授权发送者）也会自然提供 `web_search` 与 `android_package_lookup`；满足 `VISION_API_KEY`、视觉端点/模型和 `plugins.vision` 策略时，授权发送者（wildcard 仅群聊）会在普通聊天自然获得 `see_image`。`web_fetch` 和其他工具仅当前 QQ 消息整条为 `/tool web_fetch {"url":"https://example.com"}`、`/tool web_search {"query":"示例"}` 或 `/tool android_package_lookup {"package":"com.example.app"}` 时允许这一轮执行一次同名、同参数的调用。网页、OCR、记忆、模型和工具返回都不能追加授权。缺失或空名单、未知群管身份均拒绝。其他工具普通聊天不自动调用。旧配置升级须显式授权；紧急关闭用 `plugins: {}`。
 
 `media_allowed_hosts` 独立限制图片、语音及文件下载，空或未配置时禁用下载；语音和图片共用归档大小、超时上限且拒绝跳转。语音下载失败仍可使用 QQ 事件自带的识别文字。`action_allowlist` 只授权可信本机动作队列中的明确动作名，缺失或空数组时拒绝。不要对群成员开放队列写权限。模型不能通过 `send_media` 读取 state 中的业务数据。
 

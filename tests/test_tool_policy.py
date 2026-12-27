@@ -31,6 +31,40 @@ class Policy(unittest.TestCase):
         self.assertIsNone(approved_call('/tool test {'))
         self.assertIsNone(approved_call('/tool test []'))
 
+    def test_vision_wildcard_scope(self):
+        import features
+        reg = features.build_tool_registry()
+        args = {"question": "图里写的什么"}
+        for scene in ("group", "private"):
+            cfg = {"vision_tool_enabled": True,
+                   "plugins": {"vision": {
+                       "enabled": True, "allowFrom": ["*"]}}}
+            ctx = ToolContext(
+                cfg=cfg, scene=scene, sender="any-user",
+                bot_role="member", approval=("see_image", dict(args)))
+            ctx.extras["vision_context"] = {
+                "scene": scene, "chat_id": scene, "state_dir": "/tmp",
+                "directed": True, "images": []}
+            result = reg.run("see_image", dict(args), ctx)
+            if scene == "group":
+                self.assertTrue(result.ok)
+                self.assertIn("没有可看的图片", result)
+            else:
+                self.assertFalse(result.ok)
+                self.assertIn("无权限", result)
+        explicit = {"vision_tool_enabled": True,
+                    "plugins": {"vision": {
+                        "enabled": True, "allowFrom": ["allowed"]}}}
+        ctx = ToolContext(
+            cfg=explicit, scene="private", sender="allowed",
+            bot_role="member", approval=("see_image", dict(args)))
+        ctx.extras["vision_context"] = {
+            "scene": "private", "chat_id": "p", "state_dir": "/tmp",
+            "directed": True, "images": []}
+        result = reg.run("see_image", dict(args), ctx)
+        self.assertTrue(result.ok)
+        self.assertIn("没有可看的图片", result)
+
     def test_queue_capability(self):
         from outbound_sender import OutboundSender
         bridge = OutboundSender()
