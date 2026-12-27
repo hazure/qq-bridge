@@ -5,8 +5,9 @@ The bridge handles QQ openids, group ids, nicknames, message bodies,
 memory text, captions, titles and queries.  Logs are diagnostic only:
 they may carry counts, booleans, coarse kinds and irreversible short
 fingerprints, never raw identifiers or content.  This gate parses the
-production modules with ``ast`` and rejects logger interpolation that
-contains a sensitive expression or a lossy raw slice.
+production modules (root modules plus all plugin subpackages, including
+their ``__init__.py`` implementations) with ``ast`` and rejects logger
+interpolation that contains a sensitive expression or a lossy raw slice.
 
 Whitelisted structural forms (kept deliberately small):
   * names ending in ``_len`` / ``_present`` / ``_count`` / ``_fp`` /
@@ -23,6 +24,7 @@ comment explaining why the value is safe; do not echo raw content.
 import ast
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -31,6 +33,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import daemon  # noqa: E402
 import features  # noqa: E402
+import plugins  # noqa: E402
 
 LOG_METHODS = {
     "debug", "info", "warning", "warn", "error", "exception", "critical",
@@ -358,6 +361,30 @@ def scan_source(source, filename="<memory>"):
     return violations
 
 
+def _production_modules(root=ROOT):
+    """Collect production modules for the static redaction gate.
+
+    Root modules exclude ``__init__.py`` and tests; plugin packages are
+    scanned recursively and include every ``__init__.py`` because they
+    hold implementation code (e.g. ``plugins/vision/__init__.py``).
+    Test files and bytecode caches are always ignored.
+    """
+    root = Path(root)
+    files = [
+        path for path in sorted(root.glob("*.py"))
+        if not path.name.startswith("test_") and path.name != "__init__.py"
+    ]
+    plugins_dir = root / "plugins"
+    if plugins_dir.is_dir():
+        for path in sorted(plugins_dir.rglob("*.py")):
+            if "__pycache__" in path.parts:
+                continue
+            if path.name.startswith("test_"):
+                continue
+            files.append(path)
+    return sorted(set(files))
+
+
 def _check_exception_helper_call(call, filename, violations, exc_names):
     """Check ``log_exception_summary(log, msg, exc, *args)`` extra args."""
     line = getattr(call, "lineno", 0)
@@ -469,15 +496,14 @@ class TestLogRedactionStaticGate(unittest.TestCase):
                 self.assertEqual(scan_source(sample, "safe.py"), [])
 
     def test_production_modules_are_clean(self):
-        files = sorted(ROOT.glob("*.py")) + sorted(
-            (ROOT / "plugins").glob("*.py"))
-        files = [
-            p for p in files
-            if not p.name.startswith("test_")
-            and p.name != "__init__.py"
-        ]
-        self.assertIn(ROOT / "daemon.py", files)
-        self.assertIn(ROOT / "features.py", files)
+        files = _production_modules(ROOT)
+        rels = {str(path.relative_to(ROOT)) for path in files}
+        for required in (
+            "daemon.py", "features.py", "plugins/__init__.py",
+            "plugins/judges_impl.py", "plugins/vision/__init__.py",
+            "plugins/card/__init__.py", "plugins/media/__init__.py",
+        ):
+            self.assertIn(required, rels)
         violations = []
         for path in files:
             rel = str(path.relative_to(ROOT))
@@ -487,6 +513,37 @@ class TestLogRedactionStaticGate(unittest.TestCase):
             violations, [],
             "Sensitive values must be logged only as counts/booleans/"
             "digests:\n" + "\n".join(violations))
+
+    def test_scanner_covers_plugin_subpackages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sub = root / "plugins" / "vision"
+            sub.mkdir(parents=True)
+            bad = sub / "__init__.py"
+            bad.write_text(
+                'logger.info("x=%s", sender[:8])\n', encoding="utf-8")
+            (sub / "test_ignored.py").write_text(
+                'logger.info("x=%s", sender[:8])\n', encoding="utf-8")
+            cache = sub / "__pycache__"
+            cache.mkdir()
+            (cache / "cached.py").write_text(
+                'logger.info("x=%s", sender[:8])\n', encoding="utf-8")
+            files = _production_modules(root)
+            rels = {str(path.relative_to(root)) for path in files}
+            self.assertIn("plugins/vision/__init__.py", rels)
+            self.assertNotIn("plugins/vision/test_ignored.py", rels)
+            self.assertNotIn("plugins/vision/__pycache__/cached.py", rels)
+            violations = []
+            for path in files:
+                violations.extend(scan_source(
+                    path.read_text(encoding="utf-8"),
+                    str(path.relative_to(root))))
+            self.assertTrue(any(
+                "plugins/vision/__init__.py" in item
+                for item in violations))
+            self.assertFalse(any(
+                "test_ignored" in item or "cached.py" in item
+                for item in violations))
 
 
 class TestExceptionSummaryRuntime(unittest.TestCase):
@@ -556,6 +613,28 @@ class TestExceptionSummaryRuntime(unittest.TestCase):
         self.assertNotIn("RAWTOK", combined)
         self.assertNotIn("https://", combined)
         self.assertIn("<url>", combined)
+
+
+class TestPluginManifestLogRuntime(unittest.TestCase):
+    def test_bad_manifest_exception_is_scrubbed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin_dir = Path(tmp) / "broken"
+            plugin_dir.mkdir()
+            (plugin_dir / "plugin.json").write_text(
+                "{}", encoding="utf-8")
+            raw = RuntimeError(
+                "bad https://example.invalid/manifest?token=SECRET123 "
+                "body=private-plugin-data")
+            with patch.object(plugins.json, "loads", side_effect=raw):
+                with self.assertLogs(plugins.logger,
+                                     level="WARNING") as logs:
+                    self.assertEqual(plugins.discover(Path(tmp)), [])
+            out = "\n".join(logs.output)
+            self.assertIn("RuntimeError", out)
+            self.assertIn("<url>", out)
+            self.assertNotIn("SECRET123", out)
+            self.assertNotIn("private-plugin-data", out)
+            self.assertNotIn("https://", out)
 
 
 class TestMessageIdentifierLogRuntime(unittest.TestCase):
