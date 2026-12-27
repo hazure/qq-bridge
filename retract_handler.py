@@ -8,7 +8,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from weakref import WeakValueDictionary
 
-from features import AsyncJsonlWriter, _state_lock, _write_json_atomic, retract_turn
+from features import (AsyncJsonlWriter, _state_lock, _write_json_atomic,
+                      log_exception_summary, retract_turn)
 from plugin_core import offline_safe_mode
 
 logger = logging.getLogger('qq-bridge')
@@ -282,8 +283,9 @@ class RetractHandler:
                                 self._confirm(scene, chat, target, 'pending_cleanup')
                             self._cleanup(scene, chat, target, job)
                             receipt.unlink(missing_ok=True)
-                    except (OSError, ValueError, PendingCleanup):
-                        logger.exception('local recall recovery deferred')
+                    except (OSError, ValueError, PendingCleanup) as exc:
+                        log_exception_summary(
+                            logger, 'local recall recovery deferred', exc)
 
     def _cleanup(self, scene, chat, target, job):
         source_msg_id = job.get('source_msg_id')

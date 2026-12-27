@@ -27,6 +27,8 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from features import log_exception_summary
+
 logger = logging.getLogger("qq-bridge")
 
 BASE = Path(__file__).resolve().parent
@@ -346,8 +348,9 @@ def select_backend(cfg: Optional[dict] = None, *, base: Path = BASE,
                      if os.environ.get("QQ_BRIDGE_ONNX_MODEL")
                      else state_dir / "models" / "laya.onnx")
             return OnnxBackend(model, state_dir=state_dir)
-    except Exception:
-        logger.exception("decision backend probe failed; using rules_only")
+    except Exception as exc:
+        log_exception_summary(
+            logger, "decision backend probe failed; using rules_only", exc)
     return RulesBackend(base, state_dir)
 
 

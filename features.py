@@ -161,8 +161,9 @@ class BotRoleStore:
     def _save(self) -> None:
         try:
             _write_json_atomic(self.path, self._load())
-        except Exception:
-            logger.exception("bot role state save failed")
+        except Exception as exc:
+            log_exception_summary(
+                logger, "bot role state save failed", exc)
 
     def entry(self, group: str) -> dict:
         entry = self._load().get(str(group or ""))
@@ -1131,11 +1132,14 @@ def read_queue_json(path: Path, quarantine_dir: Path,
         dest = quarantine_dir / f"{path.name}.corrupt"
         try:
             os.replace(path, dest)
-        except OSError:
-            logger.exception("queue file %s corrupt; quarantine failed", path.name)
+        except OSError as replace_exc:
+            log_exception_summary(
+                logger, "queue file %s corrupt; quarantine failed",
+                replace_exc, path.name)
             return None
-        logger.error("queue file %s corrupt (age %.1fs, %s); moved to %s",
-                     path.name, age, exc, dest)
+        error_type, error_summary = safe_exception_summary(exc)
+        logger.error("queue file %s corrupt (age %.1fs, error_type=%s summary=%s); moved to %s",
+                     path.name, age, error_type, error_summary, dest)
         return None
     return payload
 
@@ -1229,8 +1233,9 @@ class AsyncJsonlWriter:
                     os.fchmod(fd, 0o600)
                     fh.write(payload)
                 self._buf.clear()
-        except Exception:
-            logger.exception("jsonl flush failed %s", self.path)
+        except Exception as exc:
+            log_exception_summary(
+                logger, "jsonl flush failed %s", exc, self.path)
         finally:
             elapsed = (time.monotonic() - started) * 1000
             self._latencies.append(elapsed)
@@ -4554,7 +4559,9 @@ def run_web_tool(name: str, arguments: dict, cfg: dict, *, trace=None) -> str:
         return f"未知工具：{name}"
     except FetchError as exc:
         if name in ('web_fetch', 'web_search', 'android_package_lookup'):
-            logger.warning('%s rejected: %s', name, exc)
+            error_type, error_summary = safe_exception_summary(exc)
+            logger.warning('%s rejected error_type=%s summary=%s',
+                           name, error_type, error_summary)
         return f"工具调用失败：{exc}"
     except Exception as exc:
         if name == 'web_fetch':
@@ -5704,8 +5711,11 @@ def run_voice_tool(name: str, arguments: dict, cfg: dict,
         try:
             (synth or synthesize_voice)(text, cfg, out_path)
         except Exception as exc:
-            logger.warning("voice TTS failed: %s", exc)
-            return (f"没发成：语音合成失败（{exc}）。"
+            error_type, error_summary = safe_exception_summary(exc)
+            logger.warning(
+                "voice TTS failed: error_type=%s summary=%s",
+                error_type, error_summary)
+            return (f"没发成：语音合成失败（{error_type}）。"
                     "直接把这句话打字发出去就行，别重试语音。")
         limiter.record(str(context.get("chat_id") or ""))
         pending.append({"kind": "voice", "path": str(out_path),
@@ -5836,30 +5846,66 @@ _ARCHIVE_CREDENTIAL_RE = re.compile(
     r"(?i)\b(access_token|refresh_token|token|secret|password|passwd|"
     r"credential|api[_-]?key|authorization|signature|sig|key)"
     r"\s*([:=])\s*([^\s&,;]+)")
+_ARCHIVE_PAYLOAD_RE = re.compile(
+    r"(?i)\b(body|contents?|text|message|msg|payload|data|query|prompt|"
+    r"reply|answer|result|response|request)\b[\"']?\s*([:=])\s*"
+    r"(\"[^\"]*\"|'[^']*'|[^\s&,;]+)")
 
 
-def _safe_media_archive_error(error) -> tuple:
+def safe_exception_summary(error) -> tuple:
     """Return (fixed error type, sanitized bounded summary).
 
-    Failure records and logs are diagnostic only; they must never carry
-    raw URLs, query credentials or provider error payloads.  The old
-    ``error`` field keeps a short human-readable hint, now scrubbed.
+    Failure logs and persisted failure notes are diagnostic only; they
+    must never carry raw URLs, query credentials or provider payloads.
+    Upstream exception text can embed request URLs, response fragments
+    or message bodies, so callers log only the fixed type and scrubbed
+    truncated summary instead of ``str(exc)``.
     """
     raw = str(error or "")
     error_type = "Error"
     summary = raw
-    match = re.match(r"^([A-Za-z_][A-Za-z0-9_.]{0,79}):\s*(.*)$",
-                     raw, re.S)
-    if match:
-        error_type, summary = match.group(1), match.group(2)
+    if isinstance(error, BaseException):
+        name = type(error).__name__
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_.]{0,79}$", name):
+            error_type = name
+            if raw.startswith(name + ":"):
+                summary = raw[len(name) + 1:].lstrip()
+    else:
+        match = re.match(r"^([A-Za-z_][A-Za-z0-9_.]{0,79}):(?!//)\s*(.*)$",
+                         raw, re.S)
+        if match:
+            error_type, summary = match.group(1), match.group(2)
     summary = _ARCHIVE_URL_RE.sub("<url>", summary)
     summary = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+",
                      r"\1***", summary)
     summary = _ARCHIVE_CREDENTIAL_RE.sub(
         lambda m: f"{m.group(1)}{m.group(2)}***", summary)
+    summary = _ARCHIVE_PAYLOAD_RE.sub(
+        lambda m: f"{m.group(1)}{m.group(2)}***", summary)
     summary = redact_secrets(summary)
     summary = re.sub(r"\s+", " ", summary).strip()[:160]
     return error_type, summary
+
+
+def _safe_media_archive_error(error) -> tuple:
+    """Backward-compatible alias for media archive callers."""
+    return safe_exception_summary(error)
+
+
+def log_exception_summary(log, message, error, *args) -> None:
+    """Log a scrubbed exception summary instead of raw message/traceback.
+
+    ``logger.exception`` and ``str(exc)`` can echo upstream response
+    bodies, URLs or credentials; production failure paths therefore log
+    only the fixed exception type and bounded scrubbed summary.
+    """
+    error_type, error_summary = safe_exception_summary(error)
+    try:
+        rendered = message % args if args else str(message)
+    except Exception:
+        rendered = str(message)
+    log.error("%s error_type=%s summary=%s",
+              rendered, error_type, error_summary)
 
 
 def sniff_image_type(data: bytes) -> Optional[tuple]:
@@ -7740,8 +7786,9 @@ def tool_registry() -> ToolRegistry:
         try:
             from plugins import load_plugins
             _TOOL_REGISTRY = load_plugins()
-        except Exception:
-            logger.exception("plugin load failed; built-ins only")
+        except Exception as exc:
+            log_exception_summary(
+                logger, "plugin load failed; built-ins only", exc)
             _TOOL_REGISTRY = build_tool_registry()
     return _TOOL_REGISTRY
 

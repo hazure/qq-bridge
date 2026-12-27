@@ -20,7 +20,8 @@ from qqbot_agent_sdk.dto import (
     MessageToCreate,
 )
 from features import (build_card_payload, build_stream_chunk, card_fallback_markdown,
-                      markdown_to_plain, strip_platform_tags)
+                      markdown_to_plain, safe_exception_summary,
+                      strip_platform_tags)
 from plugin_core import offline_safe_mode
 
 logger = logging.getLogger("qq-bridge")
@@ -239,9 +240,11 @@ class OutboundSender:
                     self._record_qq_error(
                         f"post_{scene}_message", exc, text)
                     raise
+                error_type, error_summary = safe_exception_summary(exc)
                 logger.warning(
-                    "text send attempt %d failed (%s); "
-                    "downgrading, same msg_id/msg_seq", i, exc)
+                    "text send attempt %d failed (error_type=%s summary=%s); "
+                    "downgrading, same msg_id/msg_seq",
+                    i, error_type, error_summary)
         if track:
             self._track_own_message(scene, chat_id, result, text, source_msg_id=reply_to or "")
 
@@ -341,10 +344,11 @@ class OutboundSender:
                     self._record_qq_error(
                         f"post_{scene}_media", exc, text)
                     raise
+                error_type, error_summary = safe_exception_summary(exc)
                 logger.warning(
-                    "media send attempt %d failed (%s); "
+                    "media send attempt %d failed (error_type=%s summary=%s); "
                     "downgrading, same msg_id/msg_seq/file_info",
-                    i, exc)
+                    i, error_type, error_summary)
         self._track_own_message(scene, chat_id, result, text, source_msg_id=reply_to or "")
 
     async def _send_card_part(
@@ -390,9 +394,10 @@ class OutboundSender:
             result = await self._post_raw_message(
                 scene, chat_id, body)
         except Exception as exc:
+            error_type, error_summary = safe_exception_summary(exc)
             logger.warning(
-                "card send failed (%s); downgrading to markdown "
-                "link, same msg_id", exc)
+                "card send failed (error_type=%s summary=%s); downgrading "
+                "to markdown link, same msg_id", error_type, error_summary)
             await self._send_text_part(
                 scene, chat_id, fallback,
                 reply_to=reply_to, markdown=True,
@@ -502,9 +507,11 @@ class OutboundSender:
                     part["media"].get("fallback_text") or "")
                 if not fallback:
                     raise
+                error_type, error_summary = safe_exception_summary(exc)
                 logger.warning(
-                    "%s send failed (%s); downgrading to text",
-                    part["media"].get("kind"), exc)
+                    "%s send failed (error_type=%s summary=%s); "
+                    "downgrading to text",
+                    part["media"].get("kind"), error_type, error_summary)
                 await self._send_text_part(
                     scene, chat_id, fallback,
                     reply_to=reply_to, markdown=False,

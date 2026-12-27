@@ -15,6 +15,7 @@ import json
 import logging
 from pathlib import Path
 
+from features import log_exception_summary
 from plugin_core import JudgeChain, ToolRegistry
 
 logger = logging.getLogger("qq-bridge.plugins")
@@ -89,8 +90,9 @@ def load_plugins(force: bool = False) -> ToolRegistry:
             else:
                 register(registry)
             report.append((name, "ok"))
-        except Exception:
-            logger.exception("plugin %s failed; isolated", name)
+        except Exception as exc:
+            log_exception_summary(
+                logger, "plugin %s failed; isolated", exc, name)
             report.append((name, "failed"))
     if not registry.tools:      # never end up tool-less
         import features
