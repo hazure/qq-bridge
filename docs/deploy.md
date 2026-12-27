@@ -53,6 +53,17 @@ python3 /home/hazure/qq-bridge/ops/deploy.py --sync-ops-only
 
 该命令只持有部署锁、同步 ops 副本并更新 `deploy_state.json` 的 `ops_sync`，不会修改线上业务文件或重启服务；`updated`/`synced` 退出 0，其他状态退出 1。
 
+## 守护工单生命周期与闭环收敛
+
+`self_heal.py` 对不可自动修复的问题（如 `runtime_traceback`）生成工单并按签名（`service:code`）跟踪生命周期，避免历史工单永久停留：
+
+- 首次检测到问题或间隔超过去重窗口（300 秒）时追加一条 `status=open`、`event=opened` 的 `work_orders.jsonl` 记录，同一窗口内不重复通知；
+- 问题消失后进入 `pending_resolution`（首次健康采样写入一次状态迁移记录），连续 `3` 次健康采样未复发后转为 `resolved` 并追加一次 `event=resolved` 归档记录，后续健康采样不再重复通知；
+- 已归档工单在保留期（7 天）后从 `guardian_state.json` 清理；归档后问题再次出现会重新打开并重置确认计数；
+- 旧版 `guardian_state.json` 中仅保存时间戳的工单会自动迁移为 `open` 状态；
+- 守护报告新增 `work_order_summary`（`counts`、`unresolved`、`unresolved_signatures`），其中 `unresolved` 与 `work_orders.jsonl` 中各签名最后状态统计一致；自治巡检简报在 `工单状态` 字段展示相同脱敏摘要；
+- 状态只保存固定状态、严重级别、时间戳与计数，工单记录只保留脱敏的 `service`/`code`/`detail` 等既有字段，不写入原始日志行、用户标识或消息正文。
+
 ## 搜索源健康窗口聚合
 
 `self_heal.py` 从新增的 `daemon.log` 行中解析固定的 `web_search sources=... returned=...` 与 `web_search failed sources=... reasons=...` 模板，在 900 秒滑动窗口内按固定源名（`moegirl`、`wikipedia`、`cnbing`、`baidu`、`sogou`、`duckduckgo`）统计成功/失败次数、连续失败次数和最近错误码。错误码只接受白名单固定分类（如 `timeout`、`fake_ip_denied`、`http_503`、`empty`、`other`），未知值归一为 `other`；状态、守护报告和告警只保存源名、错误码、计数与判定，不保存查询词、URL、结果正文或原始异常文本。

@@ -166,6 +166,14 @@ def health_summary(latest: dict) -> str:
         elif isinstance(item, str):
             warnings.append(item[:160])
     actions = len(latest.get("actions") or [])
+    work_order_summary = (
+        latest.get("work_order_summary")
+        if isinstance(latest.get("work_order_summary"), dict) else {}
+    )
+    work_order_counts = (
+        work_order_summary.get("counts")
+        if isinstance(work_order_summary.get("counts"), dict) else {}
+    )
     fields = {
         "守护状态": str(latest.get("status") or "unknown"),
         "守护报告时间": stamp(float(latest.get("at") or 0)),
@@ -195,6 +203,15 @@ def health_summary(latest: dict) -> str:
             "alerted": bool(vision.get("alerted")),
         },
         "未闭环问题": issues,
+        "工单状态": {
+            "open": int(work_order_counts.get("open", 0) or 0),
+            "pending_resolution": int(
+                work_order_counts.get("pending_resolution", 0) or 0),
+            "resolved": int(work_order_counts.get("resolved", 0) or 0),
+            "unresolved": int(work_order_summary.get("unresolved", 0) or 0),
+            "unresolved_signatures": list(
+                work_order_summary.get("unresolved_signatures") or []),
+        },
         "警告": warnings,
         "本次自动修补数": actions,
     }

@@ -28,6 +28,20 @@ MAX_REPAIRS_PER_HOUR = 10  # same ceiling as OpenChamber's documented retry budg
 MIN_REPAIR_GAP = 120
 PAUSE_AFTER_FAILURES = 2
 PAUSE_SECONDS = 600
+WORK_ORDER_DEDUPE_SECONDS = 300
+WORK_ORDER_RESOLVE_CONFIRMATIONS = 3
+WORK_ORDER_RETENTION_SECONDS = 7 * 86400
+_WORK_ORDER_STATUSES = frozenset({"open", "pending_resolution", "resolved"})
+_WORK_ORDER_ENTRY_KEYS = frozenset({
+    "status", "first_seen_at", "last_seen_at", "last_emitted_at",
+    "healthy_samples", "resolved_at", "severity",
+})
+_WORK_ORDER_SUGGESTED_PLAN = (
+    "在隔离工作树复现并补回归测试；通过后由评审决定合并，禁止直接改线上状态"
+)
+_WORK_ORDER_SIGNATURE_RE = re.compile(
+    r"^[a-z0-9][a-z0-9_-]{0,39}:[a-z0-9_]{1,60}$"
+)
 HTTP_ATTEMPTS = 3
 HTTP_TIMEOUT = 2.5
 STARTUP_GRACE = 90
@@ -1029,21 +1043,185 @@ def _repair(service: str, reason: str, project: Path, state: dict) -> dict:
     return record
 
 
-def _make_work_orders(issues: list[dict], state: dict, now: float) -> list[dict]:
-    orders = []
-    seen = state["work_orders"]
+def _float_value(value: object, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _normalize_work_order_entry(value: object, now: float) -> dict | None:
+    if isinstance(value, dict):
+        status = value.get("status")
+        if status not in _WORK_ORDER_STATUSES:
+            status = "open"
+        first_seen = _float_value(value.get("first_seen_at"), 0.0)
+        last_seen = _float_value(value.get("last_seen_at"), 0.0)
+        last_emitted = _float_value(value.get("last_emitted_at"), 0.0)
+        if first_seen <= 0:
+            first_seen = last_seen or last_emitted or now
+        if last_seen <= 0:
+            last_seen = first_seen
+        healthy_samples = max(0, int(_float_value(value.get("healthy_samples"), 0)))
+        severity = value.get("severity")
+        if severity not in ("warning", "critical"):
+            severity = "warning"
+        resolved_at = _float_value(value.get("resolved_at"), 0.0)
+        if status != "resolved":
+            resolved_at = 0.0
+        return {
+            "status": status,
+            "first_seen_at": first_seen,
+            "last_seen_at": last_seen,
+            "last_emitted_at": last_emitted,
+            "healthy_samples": healthy_samples,
+            "resolved_at": resolved_at,
+            "severity": severity,
+        }
+    # Legacy guardian_state stored only the last emission epoch per signature.
+    ts = _float_value(value, 0.0)
+    if ts <= 0:
+        return None
+    return {
+        "status": "open",
+        "first_seen_at": ts,
+        "last_seen_at": ts,
+        "last_emitted_at": ts,
+        "healthy_samples": 0,
+        "resolved_at": 0.0,
+        "severity": "warning",
+    }
+
+
+def _normalize_work_orders(raw: object, now: float) -> dict[str, dict]:
+    entries: dict[str, dict] = {}
+    if not isinstance(raw, dict):
+        return entries
+    for signature, value in raw.items():
+        if not isinstance(signature, str) or not _WORK_ORDER_SIGNATURE_RE.fullmatch(signature):
+            continue
+        entry = _normalize_work_order_entry(value, now)
+        if entry is not None:
+            entries[signature] = entry
+    return entries
+
+
+def _work_order_event(signature: str, entry: dict, now: float,
+                      event: str, detail: str) -> dict:
+    service, _, code = signature.partition(":")
+    return {
+        "service": service,
+        "code": code,
+        "severity": entry.get("severity", "warning"),
+        "repairable": False,
+        "detail": detail,
+        "at": now,
+        "signature": signature,
+        "status": entry["status"],
+        "event": event,
+        "suggested_plan": _WORK_ORDER_SUGGESTED_PLAN,
+    }
+
+
+def _update_work_orders(issues: list[dict], state: dict, now: float) -> list[dict]:
+    """Track work-order lifecycle with dedupe and healthy-sample closure.
+
+    Status flow: open -> pending_resolution -> resolved. A recurring issue
+    resets the confirmation counter and reopens the signature. Only compact
+    metadata (timestamps, counts, fixed status/severity) is stored; no raw
+    log lines, identifiers or user text are kept.
+    """
+    entries = _normalize_work_orders(state.get("work_orders"), now)
+    orders: list[dict] = []
+    active: set[str] = set()
     for issue in issues:
-        if issue["repairable"]:
+        if issue.get("repairable"):
             continue
-        signature = f"{issue['service']}:{issue['code']}"
-        last = float(seen.get(signature, 0) or 0)
-        if now - last < 300:
+        signature = f"{issue.get('service')}:{issue.get('code')}"
+        if not _WORK_ORDER_SIGNATURE_RE.fullmatch(signature):
             continue
-        seen[signature] = now
-        order = {**issue, "at": now, "signature": signature,
-                 "suggested_plan": "在隔离工作树复现并补回归测试；通过后由评审决定合并，禁止直接改线上状态"}
-        orders.append(order)
+        active.add(signature)
+        severity = issue.get("severity")
+        if severity not in ("warning", "critical"):
+            severity = "warning"
+        detail = str(issue.get("detail") or "")[:200]
+        entry = entries.get(signature)
+        reopen = False
+        if entry is None:
+            entry = {
+                "status": "open",
+                "first_seen_at": now,
+                "last_seen_at": now,
+                "last_emitted_at": 0.0,
+                "healthy_samples": 0,
+                "resolved_at": 0.0,
+                "severity": severity,
+            }
+            entries[signature] = entry
+        else:
+            entry["last_seen_at"] = now
+            entry["severity"] = severity
+            if entry["status"] != "open":
+                reopen = True
+                entry["status"] = "open"
+                entry["first_seen_at"] = now
+                entry["resolved_at"] = 0.0
+                entry["healthy_samples"] = 0
+        if (entry["last_emitted_at"] <= 0
+                or now - entry["last_emitted_at"] >= WORK_ORDER_DEDUPE_SECONDS):
+            entry["last_emitted_at"] = now
+            orders.append(_work_order_event(
+                signature, entry, now, "reopened" if reopen else "opened", detail))
+
+    unresolved_threshold = max(1, int(WORK_ORDER_RESOLVE_CONFIRMATIONS))
+    for signature in sorted(entries):
+        if signature in active:
+            continue
+        entry = entries[signature]
+        status = entry["status"]
+        if status == "open":
+            entry["healthy_samples"] = 1
+            if entry["healthy_samples"] >= unresolved_threshold:
+                entry["status"] = "resolved"
+                entry["resolved_at"] = now
+                orders.append(_work_order_event(
+                    signature, entry, now, "resolved",
+                    f"连续 {unresolved_threshold} 次健康采样未复发，工单归档"))
+            else:
+                entry["status"] = "pending_resolution"
+                orders.append(_work_order_event(
+                    signature, entry, now, "pending_resolution",
+                    f"健康采样确认中（{entry['healthy_samples']}/{unresolved_threshold}）"))
+        elif status == "pending_resolution":
+            entry["healthy_samples"] = int(entry.get("healthy_samples", 0)) + 1
+            if entry["healthy_samples"] >= unresolved_threshold:
+                entry["status"] = "resolved"
+                entry["resolved_at"] = now
+                orders.append(_work_order_event(
+                    signature, entry, now, "resolved",
+                    f"连续 {unresolved_threshold} 次健康采样未复发，工单归档"))
+        elif status == "resolved":
+            resolved_at = _float_value(entry.get("resolved_at"), 0.0)
+            if resolved_at and now - resolved_at > WORK_ORDER_RETENTION_SECONDS:
+                del entries[signature]
+    state["work_orders"] = entries
     return orders
+
+
+def _summarize_work_orders(raw: object, now: float) -> dict:
+    entries = _normalize_work_orders(raw, now)
+    counts = {"open": 0, "pending_resolution": 0, "resolved": 0}
+    unresolved: list[str] = []
+    for signature in sorted(entries):
+        status = entries[signature]["status"]
+        counts[status] = counts.get(status, 0) + 1
+        if status in ("open", "pending_resolution"):
+            unresolved.append(signature)
+    return {
+        "counts": counts,
+        "unresolved": len(unresolved),
+        "unresolved_signatures": unresolved,
+    }
 
 
 def run(args: argparse.Namespace) -> dict:
@@ -1089,7 +1267,8 @@ def run(args: argparse.Namespace) -> dict:
                              "reason": issue["code"]})
         if not plan:
             plan.append({"step": "no_op", "detail": "healthy; observe again in 60s"})
-        orders = [] if args.dry_run else _make_work_orders(issues, state, now)
+        orders = [] if args.dry_run else _update_work_orders(issues, state, now)
+        work_order_summary = _summarize_work_orders(state.get("work_orders"), now)
         failed_actions = [a for a in actions if a.get("executed") and not a.get("ok")]
         blocked_actions = [a for a in actions if not a.get("executed")]
         if failed_actions or blocked_actions:
@@ -1104,6 +1283,7 @@ def run(args: argparse.Namespace) -> dict:
             "version": VERSION, "at": now, "status": status,
             "observed": observation, "issues": issues, "warnings": warnings,
             "plan": plan, "actions": actions, "work_orders": orders,
+            "work_order_summary": work_order_summary,
             "next_check_seconds": 60,
             "limits": {"max_repairs_per_hour": MAX_REPAIRS_PER_HOUR,
                        "max_http_attempts_per_probe": HTTP_ATTEMPTS},
