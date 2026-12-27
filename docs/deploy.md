@@ -74,3 +74,15 @@ plugin_event stage=<discover|load> category=<manifest_invalid|incompatible|impor
 `self_heal.py` 从新增 `daemon.log` 行解析该模板，在 900 秒滑动窗口内按固定失败分类统计次数，并将安全插件名（不合法时用 `idx-<序号>`）聚合到 `failed_plugins`。同一分类窗口内失败达到阈值（默认 3 次）只首次告警一次，持续失败不重复告警；窗口过期清零后发出恢复提示，之后再次达到阈值会重新告警。状态只保存时间戳、固定分类与白名单插件键，不保存原始日志行或异常内容。
 
 - 聚合指标写入守护报告 `observed.logs.plugins`（`window_seconds`、`events`、`categories`、`failed_plugins`、`alerted_categories`、`alerted`），自治巡检 JSON 简报在 `插件失败窗口` 字段中展示精简摘要。
+
+## 视觉接口失败事件窗口观测
+
+视觉调用失败（传输异常、HTTP 非 2xx、响应非法 JSON、响应结构异常、空内容）以及识图结果解析失败/低质量丢弃时，`features.py` 只输出固定脱敏事件模板：
+
+```text
+vision_event stage=<call|parse> category=<http_4xx|http_5xx|timeout|invalid_json|bad_structure|empty_result|low_quality|connection|other>
+```
+
+事件仅含阶段与白名单分类，不记录视觉端点 URL、`VISION_API_KEY`、用户问题文本、图片 URL、响应体或原始异常消息；未知分类归一为 `other`。`self_heal.py` 从新增 `daemon.log` 行解析该模板，在 900 秒滑动窗口内按固定分类计数。同一分类窗口内失败达到阈值（默认 3 次）只首次告警一次，持续失败不重复告警；窗口过期清零后发出恢复提示，之后再次达到阈值会重新告警。状态只保存时间戳与固定分类。
+
+- 聚合指标写入守护报告 `observed.logs.vision`（`window_seconds`、`events`、`categories`、`alerted_categories`、`alerted`），自治巡检 JSON 简报在 `视觉接口窗口` 字段中展示精简摘要（`events`、`categories`、`alerted`）。

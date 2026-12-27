@@ -81,6 +81,18 @@ _PLUGIN_EVENT_RE = re.compile(
     r"index=(\d{1,6})\b"
 )
 _PLUGIN_KEY_RE = re.compile(r"^(?:[a-z][a-z0-9_]{0,31}|idx-\d{1,6})$")
+VISION_WINDOW_SECONDS = 900
+VISION_FAILURE_THRESHOLD = 3
+VISION_FAILURE_CATEGORIES = (
+    "http_4xx", "http_5xx", "timeout", "invalid_json",
+    "bad_structure", "empty_result", "low_quality",
+    "connection", "other",
+)
+_VISION_FAILURE_CATEGORIES = frozenset(VISION_FAILURE_CATEGORIES)
+_VISION_EVENT_RE = re.compile(
+    r"\bvision_event stage=(?:call|parse) "
+    r"category=([a-z0-9_]{1,32})\b"
+)
 LOG_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 
 
@@ -598,6 +610,92 @@ def _update_plugin_window(state: dict, now: float) -> tuple[dict, list[dict]]:
     return metrics, notices
 
 
+def _vision_window(state: dict) -> dict:
+    window = state.get("vision_window")
+    if not isinstance(window, dict):
+        window = {}
+        state["vision_window"] = window
+    events = window.get("events")
+    if not isinstance(events, list):
+        events = []
+        window["events"] = events
+    alerted = window.get("alerted_categories")
+    if not isinstance(alerted, list):
+        alerted = []
+    window["alerted_categories"] = list(dict.fromkeys(
+        name for name in alerted if name in _VISION_FAILURE_CATEGORIES))
+    return window
+
+
+def _normalize_vision_event(item: object) -> dict | None:
+    if not isinstance(item, dict):
+        return None
+    at = item.get("at")
+    category = item.get("category")
+    if not isinstance(at, (int, float)):
+        return None
+    if not isinstance(category, str):
+        return None
+    if category not in _VISION_FAILURE_CATEGORIES:
+        category = "other"
+    return {"at": float(at), "category": category}
+
+
+def _record_vision_line(state: dict, line: str, fallback_ts: float) -> None:
+    match = _VISION_EVENT_RE.search(line)
+    if not match:
+        return
+    category = match.group(1)
+    if category not in _VISION_FAILURE_CATEGORIES:
+        category = "other"
+    ts = _line_timestamp(line, fallback_ts)
+    window = _vision_window(state)
+    window["events"].append({"at": float(ts), "category": category})
+
+
+def _update_vision_window(state: dict, now: float) -> tuple[dict, list[dict]]:
+    window = _vision_window(state)
+    cutoff = now - VISION_WINDOW_SECONDS
+    events = []
+    for item in window["events"]:
+        event = _normalize_vision_event(item)
+        if event is not None and event["at"] >= cutoff:
+            events.append(event)
+    events.sort(key=lambda item: item["at"])
+    window["events"] = events
+    category_counts = {name: 0 for name in VISION_FAILURE_CATEGORIES}
+    for event in events:
+        category_counts[event["category"]] += 1
+    active = [
+        name for name in VISION_FAILURE_CATEGORIES
+        if category_counts[name] >= VISION_FAILURE_THRESHOLD
+    ]
+    previous = list(window["alerted_categories"])
+    notices: list[dict] = []
+    for name in active:
+        if name not in previous:
+            notices.append({
+                "type": "vision_failure",
+                "category": name,
+                "count": category_counts[name],
+                "threshold": VISION_FAILURE_THRESHOLD,
+            })
+    for name in previous:
+        if name not in active:
+            notices.append({"type": "vision_recovered", "category": name})
+    window["alerted_categories"] = active
+    metrics = {
+        "window_seconds": VISION_WINDOW_SECONDS,
+        "events": len(events),
+        "categories": category_counts,
+        "alerted_categories": list(active),
+        "alerted": bool(active),
+    }
+    window["metrics"] = metrics
+    window["updated_at"] = now
+    return metrics, notices
+
+
 def _scan_logs(project: Path, state: dict, now: float | None = None) -> tuple[dict, dict]:
     offsets = state.setdefault("log_offsets", {})
     counts = {key: 0 for key in LOG_PATTERNS}
@@ -641,6 +739,7 @@ def _scan_logs(project: Path, state: dict, now: float | None = None) -> tuple[di
                 _record_gateway_line(state, line, fallback_ts)
                 _record_search_line(state, line, fallback_ts)
                 _record_plugin_line(state, line, fallback_ts)
+                _record_vision_line(state, line, fallback_ts)
         offsets[rel] = {"inode": stat.st_ino, "offset": end}
     return counts, offsets
 
@@ -676,6 +775,7 @@ def _load_state(path: Path) -> dict:
     state.setdefault("gateway_window", {"events": [], "pending_since": None, "alerted": False})
     state.setdefault("search_window", {"events": [], "alerted_sources": [], "full_alerted": False})
     state.setdefault("plugin_window", {"events": [], "alerted_categories": []})
+    state.setdefault("vision_window", {"events": [], "alerted_categories": []})
     return state
 
 
@@ -820,6 +920,17 @@ def _observe(project: Path, state: dict, now: float) -> tuple[list[dict], dict, 
             )
         elif kind == "plugin_recovered":
             warnings.append(f"插件失败已恢复：{notice['category']} 类")
+    vision_metrics, vision_notices = _update_vision_window(state, now)
+    for notice in vision_notices:
+        kind = notice.get("type")
+        if kind == "vision_failure":
+            warnings.append(
+                f"视觉接口失败告警：{notice['category']} 类失败 "
+                f"{notice['count']} 次（阈值 {notice['threshold']}，"
+                f"窗口 {VISION_WINDOW_SECONDS // 60} 分钟）"
+            )
+        elif kind == "vision_recovered":
+            warnings.append(f"视觉接口失败已恢复：{notice['category']} 类")
     journal_counts = _scan_journal(now, state)
     severe_logs = log_counts["traceback"] + log_counts["critical"]
     if severe_logs:
@@ -846,7 +957,8 @@ def _observe(project: Path, state: dict, now: float) -> tuple[list[dict], dict, 
             "http_error": chamber_probe.get("error", ""),
         },
         "logs": {"files": log_counts, "journal": journal_counts,
-                 "web_search": search_metrics, "plugins": plugin_metrics},
+                 "web_search": search_metrics, "plugins": plugin_metrics,
+                 "vision": vision_metrics},
     }
     return issues, observation, warnings
 

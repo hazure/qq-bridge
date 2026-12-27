@@ -366,6 +366,21 @@ class SearchWindowTests(unittest.TestCase):
                         "failed_plugins": ["vision"],
                         "alerted": True,
                     },
+                    "vision": {
+                        "events": 4,
+                        "categories": {
+                            "http_4xx": 0,
+                            "http_5xx": 0,
+                            "timeout": 4,
+                            "invalid_json": 0,
+                            "bad_structure": 0,
+                            "empty_result": 0,
+                            "low_quality": 0,
+                            "connection": 0,
+                            "other": 0,
+                        },
+                        "alerted": True,
+                    },
                 },
             },
         }
@@ -386,6 +401,21 @@ class SearchWindowTests(unittest.TestCase):
                 "other": 0,
             },
             "failed_plugins": ["vision"],
+            "alerted": True,
+        })
+        self.assertEqual(fields["视觉接口窗口"], {
+            "events": 4,
+            "categories": {
+                "http_4xx": 0,
+                "http_5xx": 0,
+                "timeout": 4,
+                "invalid_json": 0,
+                "bad_structure": 0,
+                "empty_result": 0,
+                "low_quality": 0,
+                "connection": 0,
+                "other": 0,
+            },
             "alerted": True,
         })
 
@@ -496,6 +526,125 @@ class PluginWindowTests(unittest.TestCase):
         self.assertEqual(self.state["plugin_window"]["alerted_categories"], [])
         metrics, notices = self.scan("", later + 60)
         self.assertEqual(notices, [])
+
+
+class VisionWindowTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.project = Path(self.tmp.name)
+        (self.project / "logs").mkdir()
+        self.log = self.project / "logs" / "daemon.log"
+        self.log.write_text(
+            _line(BASE - 3600, "INFO", "startup")
+            + _vision_event(BASE - 1800, "call", "timeout"),
+            encoding="utf-8",
+        )
+        self.state = {}
+        self.heal = self_heal
+        # First sight baselines existing history without counting it.
+        self.heal._scan_logs(self.project, self.state, BASE)
+        self.heal._update_vision_window(self.state, BASE)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def scan(self, text, now):
+        with self.log.open("a", encoding="utf-8") as handle:
+            handle.write(text)
+        self.heal._scan_logs(self.project, self.state, now)
+        return self.heal._update_vision_window(self.state, now)
+
+    def test_baseline_history_is_not_counted_for_vision(self):
+        metrics, notices = self.heal._update_vision_window(self.state, BASE)
+        self.assertEqual(metrics["events"], 0)
+        self.assertTrue(all(count == 0 for count in metrics["categories"].values()))
+        self.assertFalse(metrics["alerted"])
+        self.assertEqual(notices, [])
+        self.assertEqual(self.state["vision_window"]["events"], [])
+
+    def test_repeated_category_failure_alerts_once_and_keeps_state_redacted(self):
+        for index in range(4):
+            ts = BASE + 10 + index * 10
+            metrics, notices = self.scan(
+                _vision_event(ts, "call", "timeout")
+                + _line(ts, "WARNING", "raw /srv/secret/path SECRET_VISION_BODY"),
+                ts + 1,
+            )
+            if index < 2:
+                self.assertEqual(notices, [])
+                self.assertEqual(metrics["categories"]["timeout"], index + 1)
+                self.assertFalse(metrics["alerted"])
+            elif index == 2:
+                self.assertEqual(
+                    [(n["type"], n["category"], n["count"]) for n in notices],
+                    [("vision_failure", "timeout", 3)],
+                )
+                self.assertTrue(metrics["alerted"])
+            else:
+                self.assertEqual(notices, [])
+                self.assertEqual(metrics["categories"]["timeout"], 4)
+        dumped = json.dumps(self.state, ensure_ascii=False)
+        self.assertNotIn("SECRET_VISION_BODY", dumped)
+        self.assertNotIn("/srv/secret/path", dumped)
+        self.assertNotIn("vision_event", dumped)
+        for event in self.state["vision_window"]["events"]:
+            self.assertEqual(set(event), {"at", "category"})
+
+    def test_categories_and_corrupt_events_are_normalized(self):
+        ts = BASE + 10
+        metrics, notices = self.scan(
+            _vision_event(ts, "call", "http_4xx")
+            + _vision_event(ts + 1, "parse", "secret_detail")
+            + _line(ts + 2, "WARNING",
+                    "vision_event stage=call category=bad category=other"),
+            ts + 30,
+        )
+        self.assertEqual(metrics["events"], 3)
+        self.assertEqual(metrics["categories"]["http_4xx"], 1)
+        self.assertEqual(metrics["categories"]["other"], 2)
+        self.assertEqual(metrics["categories"]["timeout"], 0)
+        dumped = json.dumps(self.state, ensure_ascii=False)
+        self.assertNotIn("secret_detail", dumped)
+        self.state["vision_window"]["events"].extend([
+            "corrupt", {"at": "bad", "category": "timeout"},
+            {"at": ts + 3, "category": "unknown_category"},
+        ])
+        metrics, notices = self.heal._update_vision_window(self.state, ts + 30)
+        self.assertEqual(metrics["events"], 4)
+        self.assertEqual(metrics["categories"]["other"], 3)
+        self.assertEqual(
+            [(n["type"], n["category"], n["count"]) for n in notices],
+            [("vision_failure", "other", 3)],
+        )
+
+    def test_window_expiry_recovers_once_and_resets_counts(self):
+        for index in range(3):
+            ts = BASE + 10 + index * 10
+            self.scan(
+                _vision_event(ts, "parse", "low_quality"),
+                ts + 1,
+            )
+        metrics, notices = self.scan("", BASE + 60)
+        self.assertTrue(metrics["alerted"])
+        self.assertEqual(notices, [])
+        later = BASE + 60 + self.heal.VISION_WINDOW_SECONDS + 120
+        metrics, notices = self.scan("", later)
+        self.assertEqual(metrics["events"], 0)
+        self.assertTrue(all(count == 0 for count in metrics["categories"].values()))
+        self.assertFalse(metrics["alerted"])
+        self.assertEqual(notices, [
+            {"type": "vision_recovered", "category": "low_quality"}])
+        self.assertEqual(self.state["vision_window"]["events"], [])
+        self.assertEqual(self.state["vision_window"]["alerted_categories"], [])
+        metrics, notices = self.scan("", later + 60)
+        self.assertEqual(notices, [])
+
+
+def _vision_event(ts, stage, category):
+    return _line(
+        ts, "WARNING",
+        f"vision_event stage={stage} category={category}",
+    )
 
 
 def _plugin_event(ts, stage, category, plugin, index=0):

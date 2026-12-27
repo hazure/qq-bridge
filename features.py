@@ -82,6 +82,7 @@ import logging
 import json
 import os
 import re
+import socket
 import threading
 import time
 import urllib.error
@@ -6485,6 +6486,7 @@ def parse_vision_result(text: str) -> dict:
     confidence gate discards it instead of trusting prose."""
     raw = str(text or "").strip()
     obj = None
+    saw_non_dict = False
     candidates = [raw]
     start, end = raw.find("{"), raw.rfind("}")
     if start >= 0 and end > start:
@@ -6497,11 +6499,15 @@ def parse_vision_result(text: str) -> dict:
         if isinstance(parsed, dict):
             obj = parsed
             break
+        if parsed is not None:
+            saw_non_dict = True
     if obj is None:
         return {"content_type": "other", "type": "other",
                 "model_relevance": None, "confidence": 0.3,
                 "has_text": False, "tags": [], "summary": "",
-                "parse_ok": False}
+                "parse_ok": False,
+                "parse_error": ("bad_structure" if saw_non_dict
+                                else "invalid_json")}
     ctype = str(obj.get("content_type") or obj.get("type")
                 or "other").strip().lower()
     if ctype not in VISION_TYPES:
@@ -6628,6 +6634,60 @@ def build_vision_payload(cfg: dict, image_urls, question: str,
             "max_tokens": 800}
 
 
+VISION_FAILURE_CATEGORIES = (
+    "http_4xx", "http_5xx", "timeout", "invalid_json",
+    "bad_structure", "empty_result", "low_quality",
+    "connection", "other",
+)
+_VISION_FAILURE_CATEGORIES = frozenset(VISION_FAILURE_CATEGORIES)
+
+
+class VisionResponseError(RuntimeError):
+    """Structured vision response failure with a fixed safe category."""
+
+    def __init__(self, category: str, message: str = ""):
+        self.category = (category if category in _VISION_FAILURE_CATEGORIES
+                         else "other")
+        super().__init__(message or f"vision response error: {self.category}")
+
+
+def classify_vision_failure(exc: Exception) -> str:
+    """Map a vision transport/parse exception to a fixed category.
+
+    Only the category is logged; exception text, URLs, keys, payloads
+    and response bodies never reach logs or state."""
+    if isinstance(exc, urllib.error.HTTPError):
+        code = int(getattr(exc, "code", 0) or 0)
+        if 400 <= code < 500:
+            return "http_4xx"
+        if 500 <= code < 600:
+            return "http_5xx"
+        return "other"
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return "timeout"
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, (TimeoutError, socket.timeout)) \
+                or "timed out" in str(reason).lower():
+            return "timeout"
+        return "connection"
+    if isinstance(exc, json.JSONDecodeError):
+        return "invalid_json"
+    if isinstance(exc, VisionResponseError):
+        return exc.category
+    if isinstance(exc, OSError):
+        return "connection"
+    return "other"
+
+
+def _log_vision_failure(stage: str, category: str) -> None:
+    _stage = stage if stage in ("call", "parse") else "call"
+    _category = (category if category in _VISION_FAILURE_CATEGORIES
+                 else "other")
+    logger.warning("vision_event stage=%s category=%s",
+                   _stage, _category)
+
+
 def _vision_http_call(cfg: dict, payload: dict) -> str:
     base = vision_settings(cfg)[0].rstrip("/")
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -6640,15 +6700,31 @@ def _vision_http_call(cfg: dict, payload: dict) -> str:
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = json.loads(resp.read(1024 * 1024).decode(
             "utf-8", "replace"))
-    choices = data.get("choices") or []
-    if choices:
-        text = (choices[0].get("message") or {}).get("content")
-        if isinstance(text, list):
-            text = "".join(str(x.get("text") or "")
-                           for x in text if isinstance(x, dict))
-        if text:
-            return str(text).strip()
-    raise RuntimeError("视觉接口没返回内容")
+    if not isinstance(data, dict):
+        raise VisionResponseError("bad_structure")
+    choices = data.get("choices")
+    if choices is None:
+        raise VisionResponseError("empty_result",
+                                  "视觉接口没返回内容")
+    if not isinstance(choices, list):
+        raise VisionResponseError("bad_structure")
+    if not choices:
+        raise VisionResponseError("empty_result",
+                                  "视觉接口没返回内容")
+    choice = choices[0]
+    if not isinstance(choice, dict):
+        raise VisionResponseError("bad_structure")
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        raise VisionResponseError("bad_structure")
+    text = message.get("content")
+    if isinstance(text, list):
+        text = "".join(str(x.get("text") or "")
+                       for x in text if isinstance(x, dict))
+    if text:
+        return str(text).strip()
+    raise VisionResponseError("empty_result",
+                              "视觉接口没返回内容")
 
 
 VISION_UNTRUSTED_NOTE = (
@@ -6771,6 +6847,7 @@ def run_vision_tool(name: str, args: dict, cfg: dict,
     try:
         text = (caller or _vision_http_call)(cfg, payload)
     except Exception as exc:
+        _log_vision_failure("call", classify_vision_failure(exc))
         _code = getattr(exc, "code", None) \
             if isinstance(exc, urllib.error.HTTPError) else None
         _detail = (f"HTTP {int(_code)}" if isinstance(_code, int)
@@ -6783,6 +6860,11 @@ def run_vision_tool(name: str, args: dict, cfg: dict,
     result = parse_vision_result(text)
     if not result["parse_ok"] or \
             not _vision_result_usable(result["summary"]):
+        if not result["parse_ok"]:
+            _category = result.get("parse_error") or "invalid_json"
+        else:
+            _category = "low_quality"
+        _log_vision_failure("parse", _category)
         return ("识图结果为空、非结构化或质量过低，已丢弃，"
                 "等于没看成。不要猜图，不要凭文件名、历史"
                 "上下文脑补；本轮若只是被图片触发就沉默"
