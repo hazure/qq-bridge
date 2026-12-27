@@ -83,7 +83,7 @@ python3 /home/hazure/qq-bridge/ops/deploy.py --sync-ops-only
 - 问题消失后进入 `pending_resolution`（首次健康采样写入一次状态迁移记录），连续 `3` 次健康采样未复发后转为 `resolved` 并追加一次 `event=resolved` 归档记录，后续健康采样不再重复通知；
 - 已归档工单在保留期（7 天）后从 `guardian_state.json` 清理；归档后问题再次出现会重新打开并重置确认计数；
 - 生命周期元数据存放在 `guardian_state.json` 的 `work_order_lifecycle`，同时保留旧版 `work_orders`（签名 -> 最近发出时间戳）映射，便于回滚到旧版守护时继续读取；旧版仅含时间戳的工单会自动迁移为 `open` 状态；
-- 守护报告新增 `work_order_summary`（`counts`、`unresolved`、`unresolved_signatures`），其中 `unresolved` 与 `work_orders.jsonl` 中各签名最后状态统计一致；自治巡检简报在 `工单状态` 字段展示相同脱敏摘要；
+- 守护报告新增 `work_order_summary`（`counts`、`unresolved`、`unresolved_signatures`、`file`），其中 `unresolved` 与 `work_orders.jsonl` 中各签名最后状态统计一致；自治巡检简报在 `工单状态` 字段展示相同脱敏摘要，并以白名单精简字段 `file`（`rotated`/`rotation_count`/`index_signatures`/`archive_present`）透出工单轮转与索引元数据，缺失时返回固定零值，不透出 `detail` 或原始路径；
 - 状态只保存固定状态、严重级别、时间戳与计数，工单记录只保留脱敏的 `service`/`code`/`detail` 等既有字段，不写入原始日志行、用户标识或消息正文。
 - `work_orders.jsonl` 追加前按大小（默认 `1_000_000` 字节）或文件年龄（默认 `7` 天）轮转，将上一份事件文件原子移动到 `work_orders.jsonl.1`（只保留一份归档）；当前文件只追加本次事件，不重写归档内容。
 - 每次写入同目录下的紧凑索引 `work_orders_index.json`（0600）：仅保存 `version`、`updated_at`、`rotation_count`、`last_rotated_at` 与每个合法签名的 `status`/`event`/`at`/`severity`，不保存 `detail`、`suggested_plan`、原始日志或标识；索引缺失或损坏时从 `work_orders.jsonl.1` 与 `work_orders.jsonl` 重建最新状态。报告 `work_order_summary.file` 提供 `rotated`、`rotation_count`、`index_signatures`、`archive_present`，用于与轮转后的文件核对，`unresolved` 仍与归档+当前文件的每签名最后状态一致。
