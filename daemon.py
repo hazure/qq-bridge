@@ -123,6 +123,8 @@ from features import (
     parse_unsilence_command, run_tool, tool_definitions,
     natural_tool_definitions, diagnose_web_fetch,
     vision_tool_ready,
+    safe_exception_summary,
+    log_exception_summary,
     _write_json_atomic, read_queue_json,
     SilenceStreak, annotate_context, assess_social,
     already_answered, classify_question_target, decide_prob,
@@ -297,6 +299,12 @@ def _record_disconnect(kind: str, detail: str = "") -> None:
     except Exception:
         pass
 
+
+def _gateway_fatal(code, msg) -> None:
+    """Log a gateway fatal event without echoing raw upstream payloads."""
+    _, summary = safe_exception_summary(msg)
+    logger.error("gateway fatal error [%s]: %s", code, summary)
+    _record_disconnect("gateway_fatal", f"[{code}] {summary}"[:500])
 
 
 # ── configuration ──────────────────────────────────────────────────────
@@ -727,8 +735,9 @@ def load_config() -> dict:
             user_cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
             if isinstance(user_cfg, dict):
                 cfg.update(user_cfg)
-        except (json.JSONDecodeError, OSError):
-            logger.exception("config.json unreadable; using defaults")
+        except (json.JSONDecodeError, OSError) as exc:
+            log_exception_summary(
+                logger, "config.json unreadable; using defaults", exc)
     return cfg
 
 
@@ -1437,14 +1446,17 @@ class Bridge(OutboundSender):
         """Acknowledge a button interaction and log it; never answered."""
         try:
             event = parse_interaction_event(raw)
-        except Exception:
-            logger.exception("failed to parse interaction event")
+        except Exception as exc:
+            log_exception_summary(
+                logger, "failed to parse interaction event", exc)
             return
         if event.id:
             try:
                 await self._ack_interaction(event.id)
-            except Exception:
-                logger.exception("failed to acknowledge interaction %s", event.id)
+            except Exception as exc:
+                log_exception_summary(
+                    logger, "failed to acknowledge interaction %s",
+                    exc, event.id)
         self._append_event({
             "type": event_type,
             "interaction_id": event.id,
@@ -1481,8 +1493,8 @@ class Bridge(OutboundSender):
             text = await asyncio.wait_for(
                 self.stt.transcribe(att), timeout=ASR_TIMEOUT_SECONDS
             )
-        except Exception:
-            logger.exception("voice transcription failed")
+        except Exception as exc:
+            log_exception_summary(logger, "voice transcription failed", exc)
             return None, "asr failed: transcription pipeline error (see daemon log)"
         if text:
             return text, None
@@ -1520,7 +1532,8 @@ class Bridge(OutboundSender):
             )
         except Exception as exc:
             self._record_qq_error("send_c2c_unbound", exc, content)
-            logger.exception("failed to send not-bound notice")
+            log_exception_summary(
+                logger, "failed to send not-bound notice", exc)
 
     async def _guarded_message_event(self, event_type: str, raw: dict) -> None:
         """Per-message circuit breaker: one wedged message must not wedge
@@ -1536,16 +1549,19 @@ class Bridge(OutboundSender):
             logger.error("message handling timed out after 120s "
                          "(event=%s, total timeouts=%d); dropped",
                          event_type, self._msg_timeouts)
-        except Exception:
-            logger.exception("message handling failed (event=%s)", event_type)
+        except Exception as exc:
+            log_exception_summary(
+                logger, "message handling failed (event=%s)",
+                exc, event_type)
         finally:
             self._msg_inflight -= 1
 
     async def on_message_event(self, event_type: str, raw: dict) -> None:
         try:
             event = self.parser.parse(event_type, raw)
-        except Exception:
-            logger.exception("failed to parse event %s", event_type)
+        except Exception as exc:
+            log_exception_summary(
+                logger, "failed to parse event %s", exc, event_type)
             return
         if event is None or event.chat_scope not in ("c2c", "group", "guild", "dm"):
             return
@@ -2808,8 +2824,8 @@ class Bridge(OutboundSender):
                     "latency_ms": round((time.time() - _t0) * 1000),
                     "human_readable": human,
                 })
-        except Exception:
-            logger.exception("decision skip write failed")
+        except Exception as exc:
+            log_exception_summary(logger, "decision skip write failed", exc)
         logger.info("decision skip (%s) for %s", rule, record.get("msg_id"))
 
     def _openid_for_label(self, label: str, group_openid: str = "") -> str:
@@ -3346,10 +3362,12 @@ class Bridge(OutboundSender):
                             backend_name)
                 asyncio.create_task(self._recover_inbox())
                 return
-            except Exception:
-                logger.exception(
+            except Exception as exc:
+                log_exception_summary(
+                    logger,
                     "decision judge warmup failed (attempt %d/3); "
-                    "group judging stays silent until ready", attempt + 1)
+                    "group judging stays silent until ready",
+                    exc, attempt + 1)
                 await asyncio.sleep(10)
         self._judge_ready = False
         logger.error("decision judge NOT READY after warmup retries")
@@ -3600,9 +3618,10 @@ class Bridge(OutboundSender):
                     i + 1, len(stages), msg_id, resp.get("reply"), prob)
                 if abs(prob - threshold) > band:
                     break
-        except Exception:
-            logger.exception("local decision judge failed for %s; "
-                             "defaulting to silence", msg_id)
+        except Exception as exc:
+            log_exception_summary(
+                logger, "local decision judge failed for %s; "
+                "defaulting to silence", exc, msg_id)
             log["rule"] = "judge_failed"; _finish("skip", "passive_failure"); return
         _prob = float(resp.get("prob") or 0.0) if resp else 0.0
         _action, _path, _reason = decide_prob(
@@ -4186,9 +4205,11 @@ class Bridge(OutboundSender):
                     st["last_sent_at"] = now
                 except Exception as exc:
                     st["failed"] = True
+                    error_type, error_summary = safe_exception_summary(exc)
                     logger.warning(
-                        "stream chunk failed (%s); downgrading "
-                        "to whole-segment send", exc)
+                        "stream chunk failed (error_type=%s summary=%s); "
+                        "downgrading to whole-segment send",
+                        error_type, error_summary)
             try:
                 _scene_tools = ("group" if record.get(
                     "group_openid") else "private")
@@ -4524,7 +4545,10 @@ class Bridge(OutboundSender):
                             "content": _result,
                         })
             except Exception as _exc:
-                logger.warning("deepseek reply failed for %s: %s", msg_id, _exc)
+                error_type, error_summary = safe_exception_summary(_exc)
+                logger.warning(
+                    "deepseek reply failed for %s: error_type=%s summary=%s",
+                    msg_id, error_type, error_summary)
             # Memory / self-silence markers: apply, never send.
             reply, _new_memories, _silence_minutes = \
                 extract_markers(reply)
@@ -4676,9 +4700,10 @@ class Bridge(OutboundSender):
                             "stream prefix diverged after polish; "
                             "final text sent whole")
                 except Exception as exc:
+                    error_type, error_summary = safe_exception_summary(exc)
                     logger.warning(
-                        "stream finish failed (%s); final text "
-                        "sent whole", exc)
+                        "stream finish failed (error_type=%s summary=%s); "
+                        "final text sent whole", error_type, error_summary)
             _payload_parts = parts[1:] if _stream_done else parts
             _payload = {"replies": _payload_parts[:3],
                         "quote_ref_idx": (
@@ -4785,8 +4810,9 @@ class Bridge(OutboundSender):
                          timezone.utc).isoformat()},
                 ))
             logger.info("deepseek reply queued for %s", msg_id)
-        except Exception:
-            logger.exception("deepseek reply error for %s", msg_id)
+        except Exception as exc:
+            log_exception_summary(
+                logger, "deepseek reply error for %s", exc, msg_id)
 
     # -- owner quick commands & attachment pre-download -------------------
 
@@ -4943,8 +4969,8 @@ class Bridge(OutboundSender):
                             "retention=%s bytes=%s",
                             entry["id"], entry.get("retention"),
                             entry.get("size"))
-        except Exception:
-            logger.exception("media archive task failed")
+        except Exception as exc:
+            log_exception_summary(logger, "media archive task failed", exc)
 
     async def media_archive_loop(self) -> None:
         """Periodic archive cleanup: expired first, then
@@ -4963,8 +4989,9 @@ class Bridge(OutboundSender):
                     3600)))
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                logger.exception("media archive cleanup failed")
+            except Exception as exc:
+                log_exception_summary(
+                    logger, "media archive cleanup failed", exc)
                 interval = 3600
             await asyncio.sleep(interval)
 
@@ -5011,14 +5038,16 @@ class Bridge(OutboundSender):
                         except Exception as exc:
                             self.reminders.mark(
                                 str(entry.get("id")), "failed")
+                            error_type, error_summary = (
+                                safe_exception_summary(exc))
                             logger.warning(
-                                "reminder %s send failed: %s",
-                                entry.get("id"), exc)
+                                "reminder %s send failed: error_type=%s summary=%s",
+                                entry.get("id"), error_type, error_summary)
                 await asyncio.sleep(interval)
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                logger.exception("reminder loop error")
+            except Exception as exc:
+                log_exception_summary(logger, "reminder loop error", exc)
                 await asyncio.sleep(30)
 
     async def outbox_loop(self) -> None:
@@ -5026,8 +5055,8 @@ class Bridge(OutboundSender):
             try:
                 for path in sorted(p for p in OUTBOX.glob("*.json") if not p.name.startswith(".")):
                     await self._handle_outbox_file(path)
-            except Exception:
-                logger.exception("outbox scan failed")
+            except Exception as exc:
+                log_exception_summary(logger, "outbox scan failed", exc)
             await asyncio.sleep(OUTBOX_POLL_SECONDS)
 
     async def _handle_outbox_file(self, path: Path) -> None:
@@ -5135,20 +5164,23 @@ class Bridge(OutboundSender):
                     quote_ref=(str(payload.get("quote_ref_idx") or "")
                                if sent_parts == 0 else ""))
             except Exception as exc:
+                error_type, error_summary = safe_exception_summary(exc)
                 if is_fatal_send_error(str(exc)) or any(
                     code in str(exc) for code in (
                         "40034005", "40034128", "40054005", "40034105",
                         "11253", "11265", "40062003", "40064004")):
                     logger.error(
-                        "fatal send error for %s part %d: %s; archiving FAILED",
-                        msg_id, sent_parts, exc,
+                        "fatal send error for %s part %d: error_type=%s summary=%s; archiving FAILED",
+                        msg_id, sent_parts, error_type, error_summary,
                     )
-                    self._archive(msg_id, "FAILED", note=str(exc)[:300])
+                    self._archive(msg_id, "FAILED",
+                                  note=f"{error_type}: {error_summary}")
                     return
-                logger.exception(
-                    "send failed for %s part %d; will retry until the window closes",
-                    msg_id, sent_parts,
-                )
+                log_exception_summary(
+                    logger,
+                    "send failed for %s part %d; "
+                    "will retry until the window closes",
+                    exc, msg_id, sent_parts)
                 return  # slot stays claimed: the platform may have recorded the seq
             sent_parts += 1
             self._set_progress(f"outbox:{msg_id}", {"sent_parts": sent_parts})
@@ -5256,8 +5288,8 @@ class Bridge(OutboundSender):
                     for path in sorted(ACTIONS.glob("*.json")):
                         if not path.name.startswith("."):
                             await self._handle_action_file(path)
-            except Exception:
-                logger.exception("actions scan failed")
+            except Exception as exc:
+                log_exception_summary(logger, "actions scan failed", exc)
             await asyncio.sleep(1.0)
 
     async def _handle_action_file(self, path: Path) -> None:
@@ -5302,8 +5334,8 @@ class Bridge(OutboundSender):
                 if self.cfg.get("proactive_enabled", True):
                     for path in sorted(p for p in PROACTIVE.glob("*.json") if not p.name.startswith(".")):
                         await self._handle_proactive_file(path)
-            except Exception:
-                logger.exception("proactive scan failed")
+            except Exception as exc:
+                log_exception_summary(logger, "proactive scan failed", exc)
             await asyncio.sleep(OUTBOX_POLL_SECONDS)
 
     async def _handle_proactive_file(self, path: Path) -> None:
@@ -5371,27 +5403,30 @@ class Bridge(OutboundSender):
                 sent_parts += 1
         except Exception as exc:
             attempts += 1
+            error_type, error_summary = safe_exception_summary(exc)
             progress.update({
                 "attempts": attempts,
                 "sent_parts": sent_parts,
                 "last_attempt_ts": time.time(),
-                "last_error": str(exc)[:300],
+                "last_error": f"{error_type}: {error_summary}"[:300],
             })
             self._set_progress(key, progress)
             if attempts >= int(self.cfg["proactive_retries"]) or is_fatal_send_error(str(exc)):
-                # Log the platform error verbatim (HTTP status / biz code +
-                # message) so quota problems are visible exactly as reported.
+                # Keep fixed type + scrubbed summary so quota/platform
+                # diagnostics stay visible without leaking payloads.
                 logger.error(
-                    "proactive send failed for %s after %d attempt(s): %s",
-                    path.name, attempts, exc,
+                    "proactive send failed for %s after %d attempt(s): error_type=%s summary=%s",
+                    path.name, attempts, error_type, error_summary,
                 )
                 if period is not None:
                     self.wakeup.release(target, int(period))
-                self._archive_proactive(path, "FAILED", note=str(exc)[:300])
+                self._archive_proactive(
+                    path, "FAILED",
+                    note=f"{error_type}: {error_summary}"[:300])
             else:
                 logger.warning(
-                    "proactive send attempt %d failed for %s: %s",
-                    attempts, path.name, exc,
+                    "proactive send attempt %d failed for %s: error_type=%s summary=%s",
+                    attempts, path.name, error_type, error_summary,
                 )
             return
         logger.info(
@@ -5457,8 +5492,9 @@ class Bridge(OutboundSender):
                 _write_json_atomic(STATE / "heartbeat.json",
                                    self.heartbeat_payload())
                 await self._retractions.recover_pending()
-            except Exception:
-                logger.exception("heartbeat or recall recovery failed")
+            except Exception as exc:
+                log_exception_summary(
+                    logger, "heartbeat or recall recovery failed", exc)
             await asyncio.sleep(interval)
 
     async def inbox_sweep_loop(self) -> None:
@@ -5496,8 +5532,8 @@ class Bridge(OutboundSender):
                         )
                         self._archive(path.stem, "SKIPPED",
                                       note="no reply within reply window")
-            except Exception:
-                logger.exception("inbox sweep failed")
+            except Exception as exc:
+                log_exception_summary(logger, "inbox sweep failed", exc)
             await asyncio.sleep(60)
 
 
@@ -5537,17 +5573,19 @@ async def restart_gateway_client(ws: Any, api: Any, loop: Any) -> bool:
     """
     try:
         await ws.async_stop()
-    except Exception:
-        logger.exception("gateway restart: async_stop failed; continuing")
+    except Exception as exc:
+        log_exception_summary(
+            logger, "gateway restart: async_stop failed; continuing", exc)
     try:
         gateway_url = await api.get_gateway_url()
-    except Exception:
-        logger.exception("gateway restart: could not fetch gateway URL")
+    except Exception as exc:
+        log_exception_summary(
+            logger, "gateway restart: could not fetch gateway URL", exc)
         return False
     try:
         ws.start(gateway_url, loop)
-    except Exception:
-        logger.exception("gateway restart: ws.start failed")
+    except Exception as exc:
+        log_exception_summary(logger, "gateway restart: ws.start failed", exc)
         return False
     logger.info("gateway restart: WS client restarted in-process")
     return True
@@ -5603,8 +5641,9 @@ async def main(*, start_health=None) -> int:
                         "status": "degraded",
                         "decision_backend": backend.name,
                     })
-                except Exception:
-                    logger.exception("offline heartbeat write failed")
+                except Exception as exc:
+                    log_exception_summary(
+                        logger, "offline heartbeat write failed", exc)
                 try:
                     await asyncio.wait_for(stop_event.wait(),
                                            timeout=heartbeat_interval)
@@ -5632,8 +5671,9 @@ async def main(*, start_health=None) -> int:
                 _write_json_atomic(STATE / "clean_exit", {
                     "at": time.time(), "pid": os.getpid(),
                     "reason": "offline_safe_signal"})
-            except Exception:
-                logger.exception("clean_exit marker write failed")
+            except Exception as exc:
+                log_exception_summary(
+                    logger, "clean_exit marker write failed", exc)
             logger.info("qq-bridge stopped (offline_safe)")
         return 0
 
@@ -5678,13 +5718,16 @@ async def main(*, start_health=None) -> int:
 
     try:
         await api.ensure_token()
-    except Exception:
-        logger.exception("failed to obtain access token; check credentials/network")
+    except Exception as exc:
+        log_exception_summary(
+            logger,
+            "failed to obtain access token; check credentials/network",
+            exc)
         return 3
     try:
         gateway_url = await api.get_gateway_url()
-    except Exception:
-        logger.exception("failed to obtain gateway URL")
+    except Exception as exc:
+        log_exception_summary(logger, "failed to obtain gateway URL", exc)
         return 3
 
     callbacks = WSCallbacks(
@@ -5692,9 +5735,7 @@ async def main(*, start_health=None) -> int:
         on_interaction_event=bridge.on_interaction_event,
         on_connected=_on_connected,
         on_disconnected=_on_disconnected,
-        on_fatal_error=lambda code, msg: (
-            logger.error("gateway fatal error [%s]: %s", code, msg),
-            _record_disconnect("gateway_fatal", f"[{code}] {msg}")),
+        on_fatal_error=lambda code, msg: _gateway_fatal(code, msg),
         get_token=api.ensure_token_sync,
         get_gateway_url=api.get_gateway_url_sync,
         get_session=bridge.get_session,
@@ -5751,8 +5792,9 @@ async def main(*, start_health=None) -> int:
             await asyncio.sleep(5)
             try:
                 bridge.reload_config()
-            except Exception:
-                logger.exception("config reload check failed")
+            except Exception as exc:
+                log_exception_summary(
+                    logger, "config reload check failed", exc)
 
     async def gateway_recovery_loop() -> None:
         # The SDK's own reconnect sometimes wedges after a single
@@ -5778,10 +5820,11 @@ async def main(*, start_health=None) -> int:
                         await asyncio.wait_for(
                             restart_gateway_client(ws, api, loop),
                             timeout=30)
-                    except Exception:
-                        logger.exception(
+                    except Exception as exc:
+                        log_exception_summary(
+                            logger,
                             "immediate reconnect wedged; exiting for "
-                            "supervisor relaunch")
+                            "supervisor relaunch", exc)
                         os._exit(1)
                     asyncio.create_task(bridge._recover_inbox())
                     _last = _read_json(STATE / "last_group.json", {})
@@ -5919,20 +5962,23 @@ async def main(*, start_health=None) -> int:
         # every shutdown) and never actually stopped anything.
         try:
             await ws.async_stop()
-        except Exception:
-            logger.exception("gateway async_stop failed during shutdown")
+        except Exception as exc:
+            log_exception_summary(
+                logger, "gateway async_stop failed during shutdown", exc)
         # Graceful-shutdown marker: app.py consumes it on next start to
         # distinguish a planned stop (update/SIGTERM) from a crash so
         # crash.log only flags real unclean exits. os._exit paths skip it.
         try:
             await bridge.decision_backend.close()
-        except Exception:
-            logger.exception("decision backend close failed")
+        except Exception as exc:
+            log_exception_summary(
+                logger, "decision backend close failed", exc)
         try:
             _write_json_atomic(STATE / "clean_exit",
                                {"at": time.time(), "pid": os.getpid(),
                                 "reason": "signal"})
-        except Exception:
-            logger.exception("clean_exit marker write failed")
+        except Exception as exc:
+            log_exception_summary(
+                logger, "clean_exit marker write failed", exc)
         logger.info("qq-bridge stopped")
     return 0

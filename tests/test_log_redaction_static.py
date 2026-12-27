@@ -22,10 +22,15 @@ comment explaining why the value is safe; do not echo raw content.
 """
 import ast
 import re
+import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+import daemon  # noqa: E402
+import features  # noqa: E402
 
 LOG_METHODS = {
     "debug", "info", "warning", "warn", "error", "exception", "critical",
@@ -41,7 +46,7 @@ SENSITIVE_TOKENS = {
     "detail", "details", "description", "descriptions",
     "caption", "captions", "mood", "moods", "fact", "facts",
     "scope", "scopes", "speaker", "speakers", "key", "keys",
-    "user", "raw", "body",
+    "user", "raw", "body", "exc", "exception",
 }
 
 # Explicit structural whitelist: only these suffixes are trusted as
@@ -57,6 +62,13 @@ SAFE_SUFFIXES = (
 SAFE_HELPERS = {
     "len", "bool", "type", "int", "float", "round",
     "_id_digest", "_scope_kind",
+    "safe_exception_summary", "_safe_media_archive_error",
+}
+
+# Helpers that turn an exception into (fixed type, scrubbed summary).
+# Anything else that reads an exception must not reach a logger.
+SAFE_EXCEPTION_HELPERS = {
+    "safe_exception_summary", "_safe_media_archive_error",
 }
 
 PRINTF_RE = re.compile(
@@ -203,7 +215,41 @@ def _format_has_raw_repr(fmt):
     return False
 
 
-def _check_log_call(call, filename, violations):
+def _references_raw_exception(node, exc_names):
+    """True when *node* exposes an exception object/message verbatim.
+
+    ``type(exc).__name__`` and calls to the scrubbed exception-summary
+    helpers are the only allowed ways to mention an exception in logs.
+    """
+    if not exc_names:
+        return False
+    if isinstance(node, ast.Call):
+        if _call_name(node.func) in SAFE_EXCEPTION_HELPERS:
+            return False
+    if (
+        isinstance(node, ast.Attribute)
+        and node.attr == "__name__"
+        and isinstance(node.value, ast.Call)
+        and _call_name(node.value.func) == "type"
+        and len(node.value.args) == 1
+        and isinstance(node.value.args[0], ast.Name)
+        and node.value.args[0].id in exc_names
+    ):
+        return False
+    if isinstance(node, ast.Name) and node.id in exc_names:
+        return True
+    return any(
+        _references_raw_exception(child, exc_names)
+        for child in ast.iter_child_nodes(node)
+    )
+
+
+def _check_log_call(call, filename, violations, exc_names=frozenset()):
+    if isinstance(call.func, ast.Attribute) and call.func.attr == "exception":
+        violations.append(
+            f"{filename}:{call.lineno}: logger.exception emits raw "
+            f"traceback; use log_exception_summary()")
+        return
     line = getattr(call, "lineno", 0)
     if not call.args:
         return
@@ -225,6 +271,11 @@ def _check_log_call(call, filename, violations):
                     f"{filename}:{line}: sensitive or raw expression in "
                     f"logger argument")
                 break
+            if _references_raw_exception(expr, exc_names):
+                violations.append(
+                    f"{filename}:{line}: raw exception value in logger "
+                    f"argument; use safe_exception_summary()")
+                break
     elif isinstance(msg, ast.JoinedStr):
         # f-string message: only safe structural interpolations allowed.
         for part in msg.values:
@@ -235,10 +286,20 @@ def _check_log_call(call, filename, violations):
                     f"{filename}:{line}: sensitive f-string interpolation "
                     f"in logger message")
                 break
+            if _references_raw_exception(part, exc_names):
+                violations.append(
+                    f"{filename}:{line}: raw exception f-string "
+                    f"interpolation in logger message")
+                break
         for expr in extra_args + [kw.value for kw in extra_kwargs]:
             if not _is_safe_expr(expr):
                 violations.append(
                     f"{filename}:{line}: sensitive logger argument")
+                break
+            if _references_raw_exception(expr, exc_names):
+                violations.append(
+                    f"{filename}:{line}: raw exception value in logger "
+                    f"argument; use safe_exception_summary()")
                 break
     elif (
         isinstance(msg, ast.Call)
@@ -251,10 +312,12 @@ def _check_log_call(call, filename, violations):
             + extra_args
             + [kw.value for kw in extra_kwargs]
         )
-        if any(not _is_safe_expr(expr) for expr in exprs):
+        if any(not _is_safe_expr(expr) or
+               _references_raw_exception(expr, exc_names)
+               for expr in exprs):
             violations.append(
-                f"{filename}:{line}: sensitive .format() argument in "
-                f"logger message")
+                f"{filename}:{line}: sensitive or raw exception .format() "
+                f"argument in logger message")
     else:
         violations.append(
             f"{filename}:{line}: logger message must be a string literal, "
@@ -272,6 +335,11 @@ def _is_logger_base(node):
 def scan_source(source, filename="<memory>"):
     """Return human-readable violations for one Python source string."""
     tree = ast.parse(source, filename=filename)
+    exc_names = {
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ExceptHandler) and node.name
+    }
     violations = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -281,7 +349,7 @@ def scan_source(source, filename="<memory>"):
             continue
         if not _is_logger_base(func.value):
             continue
-        _check_log_call(node, filename, violations)
+        _check_log_call(node, filename, violations, exc_names)
     return violations
 
 
@@ -300,6 +368,18 @@ class TestLogRedactionStaticGate(unittest.TestCase):
             'logger.warning("chat=%s", chat_id)',
             'logger.info("x=%s", snap["mood"])',
             'logger.info(f"id={sender!r}")',
+            'try:\n x()\nexcept Exception as exc:\n'
+            ' logger.warning("failed: %s", exc)',
+            'try:\n x()\nexcept Exception as exc:\n'
+            ' logger.warning("failed: %s", str(exc))',
+            'try:\n x()\nexcept Exception as exc:\n'
+            ' logger.warning(f"failed: {exc}")',
+            'try:\n x()\nexcept Exception as exc:\n'
+            ' logger.warning("failed: {}".format(exc))',
+            'try:\n x()\nexcept Exception as exc:\n'
+            ' logger.warning("failed: %s", exc.args)',
+            'try:\n x()\nexcept Exception as exc:\n'
+            ' logger.exception("failed")',
         ]
         for sample in bad_samples:
             with self.subTest(sample=sample):
@@ -320,6 +400,16 @@ class TestLogRedactionStaticGate(unittest.TestCase):
             'logger.info(f"ok len={len(sender)}")',
             'logger.info("ok len={}".format(len(sender)))',
             'logger.info("error=%s", type(exc).__name__, exc_info=True)',
+            'try:\n x()\nexcept Exception as exc:\n'
+            ' error_type, error_summary = safe_exception_summary(exc)\n'
+            ' logger.warning("failed error_type=%s summary=%s",'
+            ' error_type, error_summary)',
+            'try:\n x()\nexcept Exception as exc:\n'
+            ' logger.warning("failed %s", type(exc).__name__)',
+            'try:\n x()\nexcept Exception as exc:\n'
+            ' logger.warning("failed %s", safe_exception_summary(exc))',
+            'try:\n x()\nexcept Exception as exc:\n'
+            ' log_exception_summary(logger, "failed %s", exc, "step")',
         ]
         for sample in good_samples:
             with self.subTest(sample=sample):
@@ -344,6 +434,75 @@ class TestLogRedactionStaticGate(unittest.TestCase):
             violations, [],
             "Sensitive values must be logged only as counts/booleans/"
             "digests:\n" + "\n".join(violations))
+
+
+class TestExceptionSummaryRuntime(unittest.TestCase):
+    def test_exception_summary_scrubs_and_bounds(self):
+        class ProviderBoom(RuntimeError):
+            pass
+
+        raw = ProviderBoom(
+            "request failed https://api.example.com/v1/x?access_token=TOPSECRET "
+            "Authorization: Bearer abc.def.ghi password=hunter2\n"
+            + ("payload " * 80))
+        error_type, summary = features.safe_exception_summary(raw)
+        self.assertEqual(error_type, "ProviderBoom")
+        self.assertIn("<url>", summary)
+        self.assertNotIn("https://", summary)
+        for leaked in ("TOPSECRET", "abc.def.ghi", "hunter2"):
+            self.assertNotIn(leaked, summary)
+        self.assertNotIn("\n", summary)
+        self.assertLessEqual(len(summary), 160)
+        self.assertEqual(features._safe_media_archive_error(raw),
+                         (error_type, summary))
+
+    def test_exception_summary_handles_url_strings_and_types(self):
+        error_type, summary = features.safe_exception_summary(
+            "https://host.example/path?token=TOPSECRET")
+        self.assertEqual(error_type, "Error")
+        self.assertNotIn("TOPSECRET", summary)
+        self.assertEqual(summary, "<url>")
+        self.assertEqual(
+            features.safe_exception_summary(
+                "FetchError: bad https://host.example/p?key=SECRET"),
+            ("FetchError", "bad <url>"))
+        self.assertEqual(features.safe_exception_summary(None),
+                         ("Error", ""))
+
+    def test_log_exception_summary_scrubs_background_failure(self):
+        raw = RuntimeError(
+            "loop failed https://api.example.com/x?token=SECRET123 "
+            "Authorization: Bearer tok.abc.def body=private-message")
+        with self.assertLogs(features.logger, level="ERROR") as logs:
+            features.log_exception_summary(
+                features.logger, "background loop failed", raw)
+        out = "\n".join(logs.output)
+        self.assertIn("RuntimeError", out)
+        self.assertIn("background loop failed", out)
+        self.assertIn("<url>", out)
+        self.assertNotIn("SECRET123", out)
+        self.assertNotIn("tok.abc.def", out)
+        self.assertNotIn("private-message", out)
+        self.assertNotIn("Traceback", out)
+
+    def test_gateway_fatal_redacts_log_and_disconnect_detail(self):
+        recorded = []
+
+        def capture(kind, detail=""):
+            recorded.append((kind, detail))
+
+        payload = "https://gateway.example/ws?token=RAWTOK"
+        with patch.object(daemon, "_record_disconnect",
+                          side_effect=capture):
+            with self.assertLogs(daemon.logger, level="ERROR") as logs:
+                daemon._gateway_fatal(1006, payload)
+        self.assertEqual(len(recorded), 1)
+        kind, detail = recorded[0]
+        self.assertEqual(kind, "gateway_fatal")
+        combined = "\n".join(logs.output) + "\n" + detail
+        self.assertNotIn("RAWTOK", combined)
+        self.assertNotIn("https://", combined)
+        self.assertIn("<url>", combined)
 
 
 if __name__ == "__main__":
