@@ -15,7 +15,7 @@ import json
 import logging
 from pathlib import Path
 
-from features import log_exception_summary
+from features import log_exception_summary, safe_exception_summary
 from plugin_core import JudgeChain, ToolRegistry
 
 logger = logging.getLogger("qq-bridge.plugins")
@@ -54,8 +54,10 @@ def discover(base: Path = None) -> list:
         try:
             meta = json.loads(meta_file.read_text(encoding="utf-8"))
         except Exception as exc:
-            logger.warning("plugin %s bad plugin.json: %s",
-                           child.name, exc)
+            error_type, error_summary = safe_exception_summary(exc)
+            logger.warning(
+                "plugin %s bad plugin.json error_type=%s summary=%s",
+                child.name, error_type, error_summary)
             continue
         meta.setdefault("name", child.name)
         meta.setdefault("priority", 100)
