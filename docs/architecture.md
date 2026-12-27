@@ -87,5 +87,6 @@ QQ 事件 → 解析成 event(record) → 判定链 pre_judge → 决策 → 生
 - 注释写为什么，不写是什么；命名统一 event/ctx/ToolResult；公开边界（插件/工具/API）带类型注解
 - 运维会改的阈值/频率/开关/别名/敏感词/提示词进 config，代码只留默认值；只出现一次的常量不抽配置
 - 插件失败隔离：加载/调用异常记日志降级跳过，不拖垮回复链
+- SDK logger 输出统一由 `_SDKLogRedactionFilter` 脱敏路径标识/URL/凭据，只有成员/角色探测的预期 403/11253 上下文降级为 DEBUG，其他失败保持 ERROR；扩展 SDK 日志调用不得绕过 `setup_logging()` 安装的过滤器
 - 改判定/工具先跑 `bash test.sh` 与回放（tests/replay.py），误触发率不涨才合并
 - 回放基线按 backend 分键（`tests/fixtures/replay_baseline.json` 的 `backends`）：CI 门禁覆盖 `rules_only`；`torch` 后端回放需在带 Laya 权重的环境手动执行 `python3 tests/replay.py --backend torch` 并单独维护基线，未接入 CI

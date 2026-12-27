@@ -63,6 +63,8 @@ if __name__ == '__main__':
     raise SystemExit(bootstrap_main())
 
 import asyncio
+import contextlib
+import contextvars
 import hashlib
 import json
 import logging
@@ -72,6 +74,7 @@ import re
 import signal
 import sys
 import time
+import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -225,6 +228,114 @@ UNBOUND_TEXT = (
 )
 
 logger = logging.getLogger("qq-bridge")
+
+_SDK_LOGGER_PREFIX = "qqbot_agent_sdk"
+_SDK_QUIET_EXPECTED = contextvars.ContextVar(
+    "qq_bridge_sdk_quiet_expected", default=False)
+_SDK_URL_RE = re.compile(r"https?://[^\s'\"<>]+")
+_SDK_QUERY_RE = re.compile(r"\?[A-Za-z0-9_=&%.,:/+\-]+")
+_SDK_CREDENTIAL_RE = re.compile(
+    r"(?i)\b(access_token|token|secret|password|passwd|api_key|apikey|"
+    r"authorization|app_secret|client_secret)=([^\s&,'\"\);]+)")
+_SDK_BEARER_RE = re.compile(r"(?i)\b(QQBot|Bearer)\s+[A-Za-z0-9._~+/=-]+")
+_SDK_PATH_ID_RE = re.compile(r"/[A-Za-z0-9_-]{16,}")
+_SDK_HEX_RE = re.compile(r"\b[A-Fa-f0-9]{20,}\b")
+_SDK_TOKEN_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{16,}"
+    r"(?![A-Za-z0-9_])")
+_SDK_QUIET_EXPECTED_RE = re.compile(
+    r"status=403\b|\[403\]|\b11253\b|permission denied|"
+    r"无接口访问权限|\bForbidden\b", re.IGNORECASE)
+
+
+def _redact_sdk_log_text(text: str) -> str:
+    """Mask SDK URLs, credentials and identifier-shaped path segments."""
+    safe = str(text or "")
+    safe = _SDK_URL_RE.sub("{url}", safe)
+    safe = _SDK_QUERY_RE.sub("?{query}", safe)
+    safe = _SDK_CREDENTIAL_RE.sub(r"\1={redacted}", safe)
+    safe = _SDK_BEARER_RE.sub(
+        lambda m: f"{m.group(1)} " + "{redacted}", safe)
+    safe = _SDK_PATH_ID_RE.sub("/{id}", safe)
+    safe = _SDK_HEX_RE.sub("{id}", safe)
+    safe = _SDK_TOKEN_ID_RE.sub("{id}", safe)
+    return safe
+
+
+@contextlib.contextmanager
+def _sdk_quiet_expected():
+    """Downgrade expected 403/11253 SDK failures only inside this scope."""
+    token = _SDK_QUIET_EXPECTED.set(True)
+    try:
+        yield
+    finally:
+        _SDK_QUIET_EXPECTED.reset(token)
+
+
+class _SDKLogRedactionFilter(logging.Filter):
+    """Redact SDK log paths/credentials and quiet expected permission probes."""
+
+    def filter(self, record):
+        name = getattr(record, "name", "") or ""
+        if name != _SDK_LOGGER_PREFIX and not name.startswith(
+                _SDK_LOGGER_PREFIX + "."):
+            return True
+        if getattr(record, "_qq_sdk_log_redacted", False):
+            return True
+        try:
+            raw = record.getMessage()
+            safe = _redact_sdk_log_text(raw)
+            exc_text = None
+            if record.exc_info:
+                try:
+                    exc_text = _redact_sdk_log_text("".join(
+                        traceback.format_exception(*record.exc_info)))
+                except Exception:
+                    exc_text = "{redacted_exception}"
+            combined = safe + ("\n" + exc_text if exc_text else "")
+            if (_SDK_QUIET_EXPECTED.get()
+                    and record.levelno >= logging.WARNING
+                    and _SDK_QUIET_EXPECTED_RE.search(combined)):
+                record.levelno = logging.DEBUG
+                record.levelname = "DEBUG"
+            if safe != raw:
+                record.msg = safe
+                record.args = ()
+            if exc_text is not None:
+                record.exc_text = exc_text
+                record.exc_info = None
+            record._qq_sdk_log_redacted = True
+        except Exception:
+            # Logging must never fail open with raw SDK payloads.
+            try:
+                record.msg = "[sdk-log-redacted]"
+                record.args = ()
+                record.exc_info = None
+                record.exc_text = None
+                record._qq_sdk_log_redacted = True
+            except Exception:
+                pass
+        return True
+
+
+def install_sdk_log_filter() -> None:
+    """Attach idempotent SDK redaction to current handlers and loggers."""
+    handler = _SDKLogRedactionFilter()
+    for hdlr in list(logging.getLogger().handlers):
+        if not any(isinstance(f, _SDKLogRedactionFilter)
+                   for f in hdlr.filters):
+            hdlr.addFilter(handler)
+    for logger_obj in list(logging.Logger.manager.loggerDict.values()):
+        if not isinstance(logger_obj, logging.Logger):
+            continue
+        name = getattr(logger_obj, "name", "") or ""
+        if name != _SDK_LOGGER_PREFIX and not name.startswith(
+                _SDK_LOGGER_PREFIX + "."):
+            continue
+        if not any(isinstance(f, _SDKLogRedactionFilter)
+                   for f in logger_obj.filters):
+            logger_obj.addFilter(_SDKLogRedactionFilter())
+
 
 def _reconnect_notice() -> str:
     last = _read_json(STATE / "last_disconnect.json", {})
@@ -1234,12 +1345,15 @@ def setup_logging() -> None:
     fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
     file_handler = logging.FileHandler(LOGS / "daemon.log", encoding="utf-8")
     file_handler.setFormatter(fmt)
+    file_handler.setLevel(logging.INFO)
     stream_handler = logging.StreamHandler(sys.stderr)
     stream_handler.setFormatter(fmt)
+    stream_handler.setLevel(logging.INFO)
     redactor = SecretRedactionFilter()
     file_handler.addFilter(redactor)
     stream_handler.addFilter(redactor)
     logging.basicConfig(level=logging.INFO, handlers=[file_handler, stream_handler])
+    install_sdk_log_filter()
 
 
 def _attachment_dict(att: Any) -> dict:
@@ -3218,12 +3332,14 @@ class Bridge(OutboundSender):
             # Direct client request: bypass qqapi error reporting,
             # a 11253 here is expected, not an api_issue.
             client = getattr(self.qq, "c", None)
-            if client is not None:
-                data = await client.request(
-                    "GET",
-                    f"/v2/groups/{group}/members/{bot_ids[0]}", None)
-            else:
-                data = await self.qq.get_group_member(group, bot_ids[0])
+            with _sdk_quiet_expected():
+                if client is not None:
+                    data = await client.request(
+                        "GET",
+                        f"/v2/groups/{group}/members/{bot_ids[0]}", None)
+                else:
+                    data = await self.qq.get_group_member(
+                        group, bot_ids[0])
             role = extract_member_role(data)
             if role != "unknown":
                 store.set(group, role, source="api")
@@ -3286,8 +3402,10 @@ class Bridge(OutboundSender):
             if retry_at > now:
                 return
         try:
-            data = await self.qq._req(
-                "GET", f"/v2/groups/{group_openid}/members/{member_openid}")
+            with _sdk_quiet_expected():
+                data = await self.qq._req(
+                    "GET",
+                    f"/v2/groups/{group_openid}/members/{member_openid}")
             info = data.get("data") if isinstance(data, dict) else None
             info = info if isinstance(info, dict) else data
             name = str((info or {}).get("username")
