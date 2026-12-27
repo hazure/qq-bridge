@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -55,6 +56,13 @@ _PROBLEM_HEAD_RE = re.compile(
     r"^###\s+\[([ xX])\]\s+(fb-[0-9A-Za-z]+)\s+[—-]\s+(.+?)\s*$"
 )
 _CLOSED_PROBLEM_STATUSES = {"done", "rejected", "fixed", "resolved", "closed"}
+_PATCH_FILE_RE = re.compile(r"([A-Za-z0-9_.-]+\.patch)\b")
+_TICK_SHA_RE = re.compile(r"`([0-9a-f]{7,40})`")
+_FULL_SHA_RE = re.compile(r"(?<![0-9A-Za-z])([0-9a-f]{40})(?![0-9A-Za-z])")
+_PR_MARK_RE = re.compile(r"PR\s*#(\d{1,5})\b")
+_COMMIT_PR_RE = re.compile(r"\(#(\d{1,5})\)")
+PATCH_COVERAGE_THRESHOLD = 0.6
+_CONSISTENCY_GIT_TIMEOUT = 10.0
 
 
 def read_json(path: Path) -> dict:
@@ -143,6 +151,198 @@ def open_problems() -> list[dict]:
         if len(result) >= 10:
             break
     return result
+
+
+def _git_output(project: Path, args: list[str],
+                timeout: float = _CONSISTENCY_GIT_TIMEOUT) -> tuple[int, str]:
+    """Run a read-only git command, returning (rc, stdout) fail-closed."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(project), *args],
+            capture_output=True, text=True, timeout=timeout, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+    return proc.returncode, proc.stdout
+
+
+def _done_problem_entries(problem_path: Path) -> list[dict]:
+    """Parse completed Problem.md entries and their landing evidence tokens.
+
+    Only sanitized field values are returned: entry ids, referenced patch
+    basenames, commit-like tokens and PR numbers.
+    """
+    try:
+        text = problem_path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    result: list[dict] = []
+    for block in re.split(r"(?m)(?=^###\s+)", text):
+        lines = block.splitlines()
+        if not lines:
+            continue
+        match = _PROBLEM_HEAD_RE.match(lines[0].strip())
+        if not match:
+            continue
+        status = ""
+        for line in lines[1:]:
+            stripped = line.strip()
+            if stripped.startswith("- 状态:"):
+                status = stripped.split(":", 1)[1].strip().lower()
+        closed = match.group(1).lower() == "x" or status in _CLOSED_PROBLEM_STATUSES
+        if not closed:
+            continue
+        patches: list[str] = []
+        for token in _PATCH_FILE_RE.findall(block):
+            if token not in patches:
+                patches.append(token)
+        shas: list[str] = []
+        for token in (
+                *_TICK_SHA_RE.findall(block), *_FULL_SHA_RE.findall(block)):
+            if token not in shas:
+                shas.append(token)
+        prs: list[str] = []
+        for token in _PR_MARK_RE.findall(block):
+            if token not in prs:
+                prs.append(token)
+        result.append({
+            "id": match.group(2),
+            "patches": patches,
+            "shas": shas,
+            "prs": prs,
+        })
+    return result
+
+
+def _production_pr_numbers(project: Path, ref: str) -> set[str]:
+    rc, output = _git_output(project, ["log", ref, "--format=%s"])
+    if rc != 0:
+        return set()
+    return set(_COMMIT_PR_RE.findall(output))
+
+
+def _is_ancestor(project: Path, ref: str, sha: str) -> bool:
+    rc, _ = _git_output(project, ["merge-base", "--is-ancestor", sha, ref])
+    return rc == 0
+
+
+def _patch_added_lines(patch_path: Path) -> dict[str, list[str]]:
+    """Extract distinctive added lines per target file from a unified patch."""
+    try:
+        lines = patch_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return {}
+    current: str | None = None
+    result: dict[str, list[str]] = {}
+    for line in lines:
+        if line.startswith("diff --git "):
+            current = None
+            continue
+        if line.startswith("+++ b/"):
+            current = line[6:].strip()
+            result.setdefault(current, [])
+            continue
+        if line.startswith("+++ "):
+            current = None
+            continue
+        if current and line.startswith("+") and not line.startswith("+++"):
+            content = line[1:].strip()
+            if (len(content) >= 20
+                    and not content.startswith(("#", "//"))
+                    and not set(content) <= set("-=")):
+                result[current].append(content)
+    cleaned: dict[str, list[str]] = {}
+    for name, items in result.items():
+        unique = list(dict.fromkeys(items))
+        if unique:
+            cleaned[name] = unique
+    return cleaned
+
+
+def _patch_coverage(project: Path, ref: str, patch_path: Path,
+                    cache: dict[tuple[str, str], str]) -> tuple[int, int]:
+    found = 0
+    total = 0
+    for name, expected in _patch_added_lines(patch_path).items():
+        key = (ref, name)
+        if key not in cache:
+            rc, content = _git_output(project, ["show", f"{ref}:{name}"])
+            cache[key] = content if rc == 0 else ""
+        content = cache[key]
+        for snippet in expected:
+            total += 1
+            if snippet in content:
+                found += 1
+    return found, total
+
+
+def problem_consistency(
+        problem_path: Path | None = None, *, project: Path | None = None,
+        ref: str = "origin/production",
+        patches_dir: Path | None = None) -> dict:
+    """Check completed Problem.md entries against the production baseline.
+
+    Read-only: uses git merge-base/log/show against the target ref and never
+    mutates the repository, workspace or Problem.md.  Returns only counts,
+    fixed reason lists and entry ids (no raw titles, patch paths or logs).
+    """
+    problem_path = PROBLEM_FILE if problem_path is None else problem_path
+    project = PROJECT if project is None else project
+    patches_dir = PATCHES if patches_dir is None else patches_dir
+    entries = _done_problem_entries(problem_path)
+    summary: dict = {
+        "available": True,
+        "ref": ref,
+        "total": len(entries),
+        "consistent": 0,
+        "gaps": 0,
+        "unmerged": [],
+        "missing_patch": [],
+        "unverified": [],
+        "error": "",
+    }
+    if not entries:
+        return summary
+    rc, _ = _git_output(project, ["rev-parse", "--git-dir"])
+    if rc != 0:
+        summary["available"] = False
+        summary["error"] = "git_unavailable"
+        return summary
+    rc, _ = _git_output(project, ["rev-parse", "--verify", f"{ref}^{{commit}}"])
+    if rc != 0:
+        summary["available"] = False
+        summary["error"] = "ref_unavailable"
+        return summary
+    production_prs = _production_pr_numbers(project, ref)
+    blob_cache: dict[tuple[str, str], str] = {}
+    for entry in entries:
+        landed = any(
+            _is_ancestor(project, ref, sha) for sha in entry["shas"])
+        if not landed and any(pr in production_prs for pr in entry["prs"]):
+            landed = True
+        existing_patches = [
+            patches_dir / name for name in entry["patches"]
+            if (patches_dir / name).is_file()
+        ]
+        if not landed:
+            for patch_path in existing_patches:
+                found, total = _patch_coverage(
+                    project, ref, patch_path, blob_cache)
+                if total >= 2 and found / total >= PATCH_COVERAGE_THRESHOLD:
+                    landed = True
+                    break
+        if landed:
+            summary["consistent"] += 1
+        elif entry["patches"] and not existing_patches:
+            summary["missing_patch"].append(entry["id"])
+        elif not entry["patches"] and not entry["shas"] and not entry["prs"]:
+            summary["unverified"].append(entry["id"])
+        else:
+            summary["unmerged"].append(entry["id"])
+    summary["gaps"] = (
+        len(summary["unmerged"]) + len(summary["missing_patch"])
+        + len(summary["unverified"]))
+    return summary
 
 
 def health_summary(latest: dict) -> str:
@@ -325,6 +525,9 @@ def build_brief(kind: str, previous_review: float, now: float, state: dict) -> s
             lines.append("  - " + item["summary"])
     else:
         lines.append("  （Problem.md 暂无待处理条目）")
+    lines.append("- Problem.md 完成项与 production 落地一致性："
+                 + json.dumps(problem_consistency(), ensure_ascii=False,
+                              sort_keys=True))
     lines.append("- 既有路线图参考（不要机械照抄；如已有更新，以 Problem.md、BACKLOG.md 和日志观察为准）：")
     for item in roadmap_pending()[:5]:
         lines.append("  " + item)
@@ -417,6 +620,10 @@ def build_manual_run(now: float) -> tuple[str, str, dict]:
 def main(argv: list[str] | None = None) -> int:
     args = argv if argv is not None else sys.argv[1:]
     peek = "--peek" in args
+    if "--problem-consistency" in args:
+        print(json.dumps(problem_consistency(), ensure_ascii=False,
+                         sort_keys=True))
+        return 0
     now = time.time()
     if peek:
         return 0 if decide(now) is not None else 1
