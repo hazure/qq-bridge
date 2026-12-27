@@ -90,6 +90,15 @@ python3 /home/hazure/qq-bridge/ops/deploy.py --sync-ops-only
 - `work_orders.jsonl` 追加前按大小（默认 `1_000_000` 字节）或文件年龄（默认 `7` 天）轮转，将上一份事件文件原子移动到 `work_orders.jsonl.1`（只保留一份归档）；当前文件只追加本次事件，不重写归档内容。
 - 每次写入同目录下的紧凑索引 `work_orders_index.json`（0600）：仅保存 `version`、`updated_at`、`rotation_count`、`last_rotated_at` 与每个合法签名的 `status`/`event`/`at`/`severity`，不保存 `detail`、`suggested_plan`、原始日志或标识；索引缺失或损坏时从 `work_orders.jsonl.1` 与 `work_orders.jsonl` 重建最新状态。报告 `work_order_summary.file` 提供 `rotated`、`rotation_count`、`index_signatures`、`archive_present`，用于与轮转后的文件核对，`unresolved` 仍与归档+当前文件的每签名最后状态一致。
 
+## Problem.md 完成项与 production 落地一致性
+
+自治巡检简报在待处理条目后输出 `Problem.md 完成项与 production 落地一致性` 摘要（JSON 仅含 `available`/`ref`/`total`/`consistent`/`gaps`/`unmerged`/`missing_patch`/`unverified`/`error` 与条目编号，不含标题、补丁路径或原始日志）：
+
+- 解析 `Problem.md` 中 `[x]` 或状态为 `done`/`rejected`/`fixed`/`resolved`/`closed` 的条目，提取编号、`*.patch` 文件名、commit SHA 与 `PR #N` 证据（仅保留文件名/编号，不回显标题正文）；
+- 在当前 `origin/production` 上核验落地：SHA 为 ref 祖先或 PR 编号出现在 production 提交主题即视为已落地；否则读取存在的补丁新增行（长度 ≥20、去重）与 production 对应文件比对，覆盖率达到 60%（且至少 2 行）视为已落地；
+- 未落地条目归类为 `unmerged`（补丁存在但新增行未进入 production）、`missing_patch`（引用的补丁文件缺失）或 `unverified`（无可核验证据）；git 或 ref 不可用时返回 `available=false` 与固定错误码 `git_unavailable`/`ref_unavailable`，不抛异常；
+- `python3 ops/autonomy_check.py --problem-consistency` 可单独输出该脱敏 JSON 摘要，便于人工与巡检核对；该检查只读，不改动业务状态或线上文件。
+
 ## 搜索源健康窗口聚合
 
 `self_heal.py` 从新增的 `daemon.log` 行中解析固定的 `web_search sources=... returned=...` 与 `web_search failed sources=... reasons=...` 模板，在 900 秒滑动窗口内按固定源名（`moegirl`、`wikipedia`、`cnbing`、`baidu`、`sogou`、`duckduckgo`）统计成功/失败次数、连续失败次数和最近错误码。错误码只接受白名单固定分类（如 `timeout`、`fake_ip_denied`、`http_503`、`empty`、`other`），未知值归一为 `other`；状态、守护报告和告警只保存源名、错误码、计数与判定，不保存查询词、URL、结果正文或原始异常文本。

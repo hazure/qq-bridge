@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -1219,6 +1220,145 @@ class StateTmpCleanupTests(unittest.TestCase):
         dumped = json.dumps(report, ensure_ascii=False)
         self.assertNotIn(".tmp", dumped)
         self.assertNotIn("guardian_state.json.501", dumped)
+
+
+class ProblemConsistencyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.project = self.root / "repo"
+        self.project.mkdir()
+        self.patches = self.root / "patches"
+        self.patches.mkdir()
+        self.problem = self.root / "Problem.md"
+        self.git("init", "-b", "production")
+        self.git("config", "user.email", "test@example.invalid")
+        self.git("config", "user.name", "Test")
+        (self.project / "features.py").write_text(
+            "def existing():\n"
+            "    return 'baseline'\n"
+            "def landed_feature_marker_one():\n"
+            "    return 'landed-marker-one'\n"
+            "def landed_feature_marker_two():\n"
+            "    return 'landed-marker-two'\n",
+            encoding="utf-8",
+        )
+        self.git("add", "features.py")
+        self.git("commit", "-m", "feat: landed sample change (#12)")
+        self.head = self.git("rev-parse", "HEAD").strip()
+        self.git("update-ref", "refs/remotes/origin/production", self.head)
+        (self.patches / "landed.patch").write_text(
+            "diff --git a/features.py b/features.py\n"
+            "--- a/features.py\n"
+            "+++ b/features.py\n"
+            "@@ -1,2 +1,6 @@\n"
+            "+def landed_feature_marker_one():\n"
+            "+    return 'landed-marker-one'\n"
+            "+def landed_feature_marker_two():\n"
+            "+    return 'landed-marker-two'\n",
+            encoding="utf-8",
+        )
+        (self.patches / "unmerged.patch").write_text(
+            "diff --git a/features.py b/features.py\n"
+            "--- a/features.py\n"
+            "+++ b/features.py\n"
+            "@@ -1,2 +1,5 @@\n"
+            "+def missing_feature_marker_alpha():\n"
+            "+    return 'missing-marker-alpha'\n"
+            "+def missing_feature_marker_beta():\n"
+            "+    return 'missing-marker-beta'\n",
+            encoding="utf-8",
+        )
+        self.problem.write_text(
+            "# QQ Bridge Problem.md\n\n"
+            "### [x] fb-1001aa — SECRET_TITLE_SHOULD_NOT_LEAK\n"
+            "- 状态: done\n"
+            "- 验收/修复: 补丁 patches/landed.patch\n\n"
+            "### [x] fb-1002bb — PR merge evidence\n"
+            "- 状态: done\n"
+            "- 验收/修复: 已通过 PR #12 合并\n\n"
+            "### [x] fb-1003cc — SHA evidence\n"
+            "- 状态: done\n"
+            f"- 验收/修复: 合并为 `{self.head}`\n\n"
+            "### [x] fb-1004dd — pending merge\n"
+            "- 状态: done\n"
+            "- 验收/修复: 补丁 patches/unmerged.patch\n\n"
+            "### [x] fb-1005ee — missing patch file\n"
+            "- 状态: done\n"
+            "- 验收/修复: 补丁 patches/absent.patch\n\n"
+            "### [x] fb-1006ff — no evidence tokens\n"
+            "- 状态: done\n"
+            "- 验收/修复: 只有文字说明\n\n"
+            "### [ ] fb-1007aa — still open\n"
+            "- 状态: open\n"
+            "- 详情: 待处理\n",
+            encoding="utf-8",
+        )
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def git(self, *args):
+        return subprocess.check_output(
+            ["git", "-C", str(self.project), *args], text=True)
+
+    def test_detects_unmerged_done_entries_and_accepts_landed(self):
+        summary = autonomy_check.problem_consistency(
+            self.problem, project=self.project, ref="origin/production",
+            patches_dir=self.patches)
+        self.assertTrue(summary["available"])
+        self.assertEqual(summary["total"], 6)
+        self.assertEqual(summary["consistent"], 3)
+        self.assertEqual(summary["gaps"], 3)
+        self.assertEqual(summary["unmerged"], ["fb-1004dd"])
+        self.assertEqual(summary["missing_patch"], ["fb-1005ee"])
+        self.assertEqual(summary["unverified"], ["fb-1006ff"])
+        dumped = json.dumps(summary, ensure_ascii=False)
+        self.assertNotIn("SECRET_TITLE_SHOULD_NOT_LEAK", dumped)
+        self.assertNotIn("landed.patch", dumped)
+        self.assertNotIn("unmerged.patch", dumped)
+        self.assertNotIn(self.head, dumped)
+
+    def test_missing_git_or_ref_is_reported_not_raised(self):
+        no_git = self.root / "empty-project"
+        no_git.mkdir()
+        summary = autonomy_check.problem_consistency(
+            self.problem, project=no_git, ref="origin/production",
+            patches_dir=self.patches)
+        self.assertFalse(summary["available"])
+        self.assertEqual(summary["error"], "git_unavailable")
+        summary = autonomy_check.problem_consistency(
+            self.problem, project=self.project, ref="origin/nope",
+            patches_dir=self.patches)
+        self.assertFalse(summary["available"])
+        self.assertEqual(summary["error"], "ref_unavailable")
+        empty_problem = self.root / "Empty.md"
+        empty_problem.write_text("# empty\n", encoding="utf-8")
+        summary = autonomy_check.problem_consistency(
+            empty_problem, project=no_git, ref="origin/production",
+            patches_dir=self.patches)
+        self.assertTrue(summary["available"])
+        self.assertEqual(summary["total"], 0)
+        self.assertEqual(summary["gaps"], 0)
+
+    def test_brief_exposes_consistency_gaps_without_raw_titles(self):
+        ops = self.root / "ops"
+        ops.mkdir()
+        (ops / "latest.json").write_text("{}", encoding="utf-8")
+        with mock.patch.object(autonomy_check, "OPS", ops), \
+             mock.patch.object(autonomy_check, "PROBLEM_FILE", self.problem), \
+             mock.patch.object(autonomy_check, "PROJECT", self.project), \
+             mock.patch.object(autonomy_check, "PATCHES", self.patches), \
+             mock.patch.object(autonomy_check, "ROADMAP",
+                               ops / "ROADMAP.md"), \
+             mock.patch.object(autonomy_check, "BACKLOG",
+                               ops / "BACKLOG.md"):
+            brief = autonomy_check.build_brief("feature", 0.0, BASE, {})
+        self.assertIn("Problem.md 完成项与 production 落地一致性", brief)
+        self.assertIn('"unmerged": ["fb-1004dd"]', brief)
+        self.assertIn('"missing_patch": ["fb-1005ee"]', brief)
+        self.assertNotIn("SECRET_TITLE_SHOULD_NOT_LEAK", brief)
+        self.assertNotIn("landed.patch", brief)
 
 
 def _vision_event(ts, stage, category):
