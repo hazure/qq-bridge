@@ -443,6 +443,11 @@ DEFAULT_CONFIG: dict = {
     "web_search_allowed_hosts": list(DEFAULT_WEB_SEARCH_ALLOWED_HOSTS),
     "android_package_allowed_hosts":
         list(DEFAULT_ANDROID_PACKAGE_ALLOWED_HOSTS),
+    # Explicit media allowlists: empty/missing means deny all.  Present
+    # here so config hot-reload validation accepts the keys from
+    # config.json instead of rejecting the whole file as unknown.
+    "media_allowed_hosts": [],
+    "action_allowlist": [],
     # Identity: memories bind to the speaker's openid (injected by
     # dispatch, never model-typed); identities.json profiles track
     # nickname history / counts / first-last seen over time, and
@@ -847,8 +852,8 @@ _INT_KEYS = (
     "api_issue_email_max_per_hour",
     "api_issue_email_dedupe_minutes",
     "bot_role_probe_ttl_seconds", "decision_cache_ttl_seconds",
-              "plugins",
 )
+_DICT_KEYS = ("plugins",)
 _STR_KEYS = ("agent_name", "reply_backend", "deepseek_model",
              "deepseek_system_prompt", "owner_name", "bot_name",
              "moderation_model", "recall_own_trigger", "timezone_default",
@@ -884,6 +889,10 @@ def sanitize_config(raw: dict, base: Optional[dict] = None) -> tuple:
         elif key in _STR_KEYS:
             if not isinstance(value, str):
                 errors.append(f"{key} must be a string")
+                continue
+        elif key in _DICT_KEYS:
+            if not isinstance(value, dict):
+                errors.append(f"{key} must be an object")
                 continue
         cfg[key] = value
     return cfg, errors
@@ -4870,11 +4879,15 @@ class Bridge(OutboundSender):
                 if entry:
                     att["archive_id"] = entry["id"]
                     att["archive_status"] = entry["status"]
-                    logger.info(
-                        "media archive %s %s (%s, %s bytes)",
-                        entry["status"], entry["id"],
-                        entry.get("retention"),
-                        entry.get("size"))
+                    # Failure already emitted one structured event in
+                    # archive_image_url; only log the success summary
+                    # here so failure counts are not doubled.
+                    if entry["status"] == "ok":
+                        logger.info(
+                            "media archive status=ok id=%s "
+                            "retention=%s bytes=%s",
+                            entry["id"], entry.get("retention"),
+                            entry.get("size"))
         except Exception:
             logger.exception("media archive task failed")
 

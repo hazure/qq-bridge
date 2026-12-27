@@ -232,7 +232,7 @@
   "decision_cache_ttl_seconds": 120,
   "plugins": {"web": {"enabled": true, "allowFrom": ["*"]}, "feedback": {"enabled": true, "allowFrom": ["*"]}, "vision": {"enabled": true, "allowFrom": ["*"]}},
   "action_allowlist": [],
-  "media_allowed_hosts": ["qpic.cn", "multimedia.nt.qq.com"],
+  "media_allowed_hosts": ["qpic.cn", "multimedia.nt.qq.com", "multimedia.nt.qq.com.cn"],
   "web_search_allowed_hosts": [
     "moegirl.org.cn",
     "wikipedia.org",

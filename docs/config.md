@@ -355,7 +355,7 @@
 
 工具默认关闭（`feature_feedback` 在配置启用 `plugins.feedback` 后会自然提供给模型，用于记录问题/口述功能需求到 `Problem.md`，仍受发送者与参数 schema 约束）。配置启用 `plugins.web` 时，群聊（或显式授权发送者）也会自然提供 `web_search` 与 `android_package_lookup`；满足 `VISION_API_KEY`、视觉端点/模型和 `plugins.vision` 策略时，授权发送者（wildcard 仅群聊）会在普通聊天自然获得 `see_image`。`web_fetch` 和其他工具仅当前 QQ 消息整条为 `/tool web_fetch {"url":"https://example.com"}`、`/tool web_search {"query":"示例"}` 或 `/tool android_package_lookup {"package":"com.example.app"}` 时允许这一轮执行一次同名、同参数的调用。网页、OCR、记忆、模型和工具返回都不能追加授权。缺失或空名单、未知群管身份均拒绝。其他工具普通聊天不自动调用。旧配置升级须显式授权；紧急关闭用 `plugins: {}`。
 
-`media_allowed_hosts` 独立限制图片、语音及文件下载，空或未配置时禁用下载；语音和图片共用归档大小、超时上限且拒绝跳转。语音下载失败仍可使用 QQ 事件自带的识别文字。`action_allowlist` 只授权可信本机动作队列中的明确动作名，缺失或空数组时拒绝。不要对群成员开放队列写权限。模型不能通过 `send_media` 读取 state 中的业务数据。
+`media_allowed_hosts` 独立限制图片、语音及文件下载，空或未配置时禁用下载；语音和图片共用归档大小、超时上限且拒绝跳转。QQ 群/私聊富媒体事件实际使用官方域名 `multimedia.nt.qq.com.cn`（`qpic.cn` 覆盖 qpic 图片 CDN）；为兼容旧配置，若列表里包含旧别名 `multimedia.nt.qq.com`，代码会自动补上 `multimedia.nt.qq.com.cn`，但不会在空名单时放开任何域名。语音下载失败仍可使用 QQ 事件自带的识别文字。`action_allowlist` 只授权可信本机动作队列中的明确动作名，缺失或空数组时拒绝。不要对群成员开放队列写权限。模型不能通过 `send_media` 读取 state 中的业务数据。
 
 - `memory_model_write_enabled`（默认 `false`）：模型自主 `memory_save` 关闭；只有用户明确“记住…”会写入。开启后写入条目记为 `origin=model_self`、`trust_level=low`，注入/召回带 `[UNTRUSTED:memory]`。
 - `web_allowed_hosts`：`web_fetch` 的目标域名白名单；`web_search_allowed_hosts`：`web_search` 搜索引擎域名白名单；`android_package_allowed_hosts`：`android_package_lookup` 固定商店来源主机白名单（三者独立，空列表表示全部拒绝）。

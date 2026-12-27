@@ -32,7 +32,8 @@ from features import (  # noqa: E402
     parse_silence_command, strip_null_leak,
     parse_dsml_tool_calls, strip_tool_markup,
     parse_unsilence_command, run_memory_tool, run_tool as dispatch, run_web_tool,
-    validate_public_url,
+    validate_public_url, effective_media_allowed_hosts,
+    download_image_bytes, download_public_file,
     web_fetch, web_search, decode_bytes,
     SilenceStreak, annotate_context, assess_social,
     already_answered, classify_question_target, decide_prob,
@@ -2605,6 +2606,104 @@ def test_streaming(tmp):
           and "流式" not in capability_prompt(
               {"stream_reply_enabled": False}))
 
+def test_media_cdn_allowlist(tmp):
+    """Regression: QQ group media events use multimedia.nt.qq.com.cn,
+    while legacy configs only listed multimedia.nt.qq.com.  The
+    effective allowlist must upgrade that legacy host without opening
+    deny-all configs or non-official hosts; one failed archive emits
+    exactly one failure log event."""
+    import features as _features
+    from unittest.mock import patch
+    legacy_cfg = {"media_allowed_hosts": ["qpic.cn", "multimedia.nt.qq.com"]}
+    hosts = effective_media_allowed_hosts(legacy_cfg)
+    check("legacy media allowlist upgrades QQ CDN .com.cn",
+          "multimedia.nt.qq.com.cn" in hosts
+          and "multimedia.nt.qq.com" in hosts
+          and "qpic.cn" in hosts)
+    check("empty media allowlist stays deny-all",
+          effective_media_allowed_hosts({}) == []
+          and effective_media_allowed_hosts(
+              {"media_allowed_hosts": []}) == [])
+    check("unrelated media allowlist unchanged",
+          effective_media_allowed_hosts(
+              {"media_allowed_hosts": ["qpic.cn"]}) == ["qpic.cn"])
+    official_img = "https://multimedia.nt.qq.com.cn/download?id=fixture"
+    with patch.object(_features, "_host_is_public", return_value=True):
+        check("QQ .com.cn media host passes legacy allowlist",
+              validate_public_url(
+                  official_img,
+                  allowed_hosts=effective_media_allowed_hosts(legacy_cfg))
+              == official_img)
+        rejected = False
+        try:
+            validate_public_url(
+                "https://evil.example/image.jpg",
+                allowed_hosts=effective_media_allowed_hosts(legacy_cfg))
+        except FetchError as exc:
+            rejected = "allowlist" in str(exc)
+        check("legacy media allowlist still rejects other hosts",
+              rejected)
+
+    class _Resp:
+        def __init__(self, data):
+            self._data = data
+            self._sent = False
+        def __enter__(self):
+            return self
+        def __exit__(self, *exc):
+            return False
+        def read(self, n=-1):
+            if self._sent:
+                return b""
+            self._sent = True
+            return self._data
+
+    calls = []
+    def fake_open(req, timeout=None):
+        calls.append(req.full_url)
+        return _Resp(b"\xff\xd8\xff\xe0jpegdata")
+
+    class _Opener:
+        def open(self, req, timeout=None):
+            return fake_open(req, timeout=timeout)
+
+    with patch.object(_features, "_host_is_public", return_value=True), \
+            patch.object(_features.public_transport, "opener",
+                         return_value=_Opener()):
+        data = download_image_bytes(official_img, legacy_cfg)
+        dest = download_public_file(
+            "https://multimedia.nt.qq.com.cn/file.mp4",
+            Path(tmp) / "media-dl", legacy_cfg, "video")
+    check("download_image_bytes accepts QQ .com.cn with legacy config",
+          data.startswith(b"\xff\xd8") and calls[0] == official_img)
+    check("download_public_file accepts QQ .com.cn with legacy config",
+          dest.suffix == ".mp4"
+          and dest.read_bytes().startswith(b"\xff\xd8")
+          and calls[1] == "https://multimedia.nt.qq.com.cn/file.mp4")
+    root = Path(__file__).parent.parent
+    cfg_file = json.loads((root / "config.json").read_text(
+        encoding="utf-8"))
+    check("config.json lists QQ .com.cn media host",
+          "multimedia.nt.qq.com.cn" in cfg_file.get(
+              "media_allowed_hosts", []))
+    # One failed archive emits exactly one failure log event (the
+    # daemon summary layer must not duplicate it).
+    arch = MediaArchive(Path(tmp) / "allowlist-archive")
+    logged = []
+    def boom(url, c):
+        raise FetchError("host not in allowlist")
+    meta = {"retention": "directed", "directed": True, "scene": "group"}
+    with patch.object(_features.logger, "info",
+                      side_effect=lambda *a, **k: logged.append(a)):
+        failed = archive_image_url(
+            arch, official_img, meta, legacy_cfg, downloader=boom)
+    check("failed archive marks failed",
+          failed["status"] == "failed")
+    check("failed archive logs once",
+          len(logged) == 1
+          and "media archive failed" in str(logged[0][0]))
+
+
 def test_media_archive(tmp):
     import hashlib as _hl
     state = Path(tmp) / "archive-state"
@@ -3889,6 +3988,7 @@ def main():
         test_reminders(tmp)
         test_streaming(tmp)
         test_media_archive(tmp)
+        test_media_cdn_allowlist(tmp)
         test_affection(tmp)
         test_bot_role(tmp)
         test_plugins_and_judges(tmp)

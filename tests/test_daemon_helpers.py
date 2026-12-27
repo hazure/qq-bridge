@@ -39,6 +39,8 @@ class TestDaemonHelpers(unittest.TestCase):
             daemon.DEFAULT_CONFIG["memory_inject_low_trust_max"], 1)
         self.assertIn("web_allowed_hosts", daemon.DEFAULT_CONFIG)
         self.assertIn("web_search_allowed_hosts", daemon.DEFAULT_CONFIG)
+        self.assertEqual(daemon.DEFAULT_CONFIG["media_allowed_hosts"], [])
+        self.assertEqual(daemon.DEFAULT_CONFIG["action_allowlist"], [])
         self.assertEqual(daemon.DEFAULT_CONFIG["web_search_retries"], 1)
         self.assertIn("web_search_retries", daemon._INT_KEYS)
         cfg, errors = daemon.sanitize_config({"web_search_retries": 2})
@@ -47,6 +49,84 @@ class TestDaemonHelpers(unittest.TestCase):
         _cfg, bad_errors = daemon.sanitize_config(
             {"web_search_retries": "2"})
         self.assertTrue(bad_errors)
+
+    def test_media_allowlist_config_keys_validate(self):
+        """Regression: media_allowed_hosts/action_allowlist were only
+        in _LIST_KEYS, so sanitize_config rejected the whole config on
+        hot reload as unknown keys; plugins was misclassified as int."""
+        cfg, errors = daemon.sanitize_config({
+            "media_allowed_hosts": [
+                "qpic.cn", "multimedia.nt.qq.com",
+                "multimedia.nt.qq.com.cn"],
+            "action_allowlist": [],
+        }, daemon.DEFAULT_CONFIG)
+        self.assertEqual(errors, [])
+        self.assertEqual(cfg["media_allowed_hosts"], [
+            "qpic.cn", "multimedia.nt.qq.com",
+            "multimedia.nt.qq.com.cn"])
+        full = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+        merged = dict(daemon.DEFAULT_CONFIG, **full)
+        _, errors = daemon.sanitize_config(merged, daemon.DEFAULT_CONFIG)
+        self.assertEqual(errors, [])
+        _, bad = daemon.sanitize_config(
+            {"plugins": "bad"}, daemon.DEFAULT_CONFIG)
+        self.assertEqual(bad, ["plugins must be an object"])
+        good, errors = daemon.sanitize_config(
+            {"plugins": {"web": {"enabled": True}}}, daemon.DEFAULT_CONFIG)
+        self.assertEqual(errors, [])
+        self.assertEqual(good["plugins"], {"web": {"enabled": True}})
+
+    def test_media_archive_daemon_logs_only_success_summary(self):
+        """Failed archive already logged once in archive_image_url;
+        daemon must not emit a second summary line for failed entries,
+        while success still records one structured summary."""
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = object.__new__(daemon.Bridge)
+            bridge.cfg = {"bot_alias_dynamic_enabled": False,
+                          "media_archive_enabled": True}
+            bridge._alias_cache = (0.0, [], [])
+            bridge._recent = []
+            bridge.media_archive = features.MediaArchive(
+                Path(tmp) / "archive")
+            failed = {"id": "failed-deadbeef", "status": "failed",
+                      "retention": "shared", "size": 0}
+            record = {
+                "scene": "group", "content": "看看这张图",
+                "group_openid": "GROUPFIXTURE",
+                "user_openid": "USERFIXTURE",
+                "sender_label": "fixture",
+                "attachments": [{
+                    "url": "https://multimedia.nt.qq.com.cn/download?x=1",
+                    "content_type": "image/jpeg"}],
+            }
+            with patch.object(daemon, "archive_policy",
+                              return_value="shared"), \
+                    patch.object(daemon, "_clean_label",
+                                 return_value="fixture"), \
+                    patch.object(daemon, "archive_image_url",
+                                 return_value=failed), \
+                    patch.object(daemon.logger, "info") as log_info:
+                asyncio.run(bridge._archive_record_images(record))
+            self.assertEqual(log_info.call_count, 0)
+            self.assertEqual(record["attachments"][0]["archive_status"],
+                             "failed")
+            ok = {"id": "ok-deadbeef", "status": "ok",
+                  "retention": "shared", "size": 12}
+            record2 = dict(record, attachments=[dict(
+                record["attachments"][0])])
+            with patch.object(daemon, "archive_policy",
+                              return_value="shared"), \
+                    patch.object(daemon, "_clean_label",
+                                 return_value="fixture"), \
+                    patch.object(daemon, "archive_image_url",
+                                 return_value=ok), \
+                    patch.object(daemon.logger, "info") as log_info:
+                asyncio.run(bridge._archive_record_images(record2))
+            self.assertEqual(log_info.call_count, 1)
+            self.assertIn("status=ok",
+                          log_info.call_args.args[0])
+            self.assertEqual(record2["attachments"][0]["archive_status"],
+                             "ok")
 
     def test_stream_prefix_strips_cross_chunk_tag(self):
         full = "ok<qqbot-at-everyone />done"

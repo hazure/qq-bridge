@@ -6137,11 +6137,44 @@ class MediaArchive:
         return removed
 
 
+# Official QQ rich-media CDN host migration: group/private message
+# events emit multimedia.nt.qq.com.cn, while older bridge configs only
+# listed the multimedia.nt.qq.com alias.  Keep explicit lists
+# authoritative (empty/unset still denies everything), but when a
+# legacy host is configured also allow its current official sibling.
+MEDIA_HOST_COMPAT = {
+    "multimedia.nt.qq.com": ("multimedia.nt.qq.com.cn",),
+}
+
+
+def effective_media_allowed_hosts(cfg: Optional[dict]) -> list:
+    """Return the media download allowlist with official QQ CDN
+    compatibility applied.  Does not add anything when the configured
+    list is empty/missing (deny-all stays deny-all)."""
+    raw = (cfg or {}).get("media_allowed_hosts") or []
+    hosts = []
+    seen = set()
+    for item in raw:
+        host = str(item or "").strip().lower()
+        if host and host not in seen:
+            hosts.append(host)
+            seen.add(host)
+    for legacy, current_hosts in MEDIA_HOST_COMPAT.items():
+        if legacy not in seen:
+            continue
+        for current in current_hosts:
+            if current not in seen:
+                hosts.append(current)
+                seen.add(current)
+    return hosts
+
+
 def download_image_bytes(url: str, cfg: dict) -> bytes:
     """Fetch one QQ CDN image with size/time caps.  Public-host
     SSRF check reuses the web-tool guard."""
     cfg = cfg or {}
-    current = validate_public_url(url, allowed_hosts=cfg.get('media_allowed_hosts') or [])
+    current = validate_public_url(
+        url, allowed_hosts=effective_media_allowed_hosts(cfg))
     max_bytes = int(cfg.get("media_archive_max_bytes", 10485760))
     timeout = float(cfg.get(
         "media_archive_download_timeout_seconds", 15))
@@ -6754,7 +6787,7 @@ def download_public_file(url: str, dest_dir: Path, cfg: dict,
     every redirect hop (same rules as web_fetch), size cap."""
     max_bytes = int(cfg.get("media_max_bytes") or 20 * 1024 * 1024)
     timeout = float(cfg.get("media_download_timeout_seconds") or 30)
-    allowed = cfg.get('media_allowed_hosts') or []
+    allowed = effective_media_allowed_hosts(cfg)
     current = validate_public_url(url, allowed_hosts=allowed)
     opener = public_transport.opener(_NoRedirect())
     data = b""
