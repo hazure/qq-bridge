@@ -2289,6 +2289,191 @@ def test_vision_media_members(tmp):
           and "视觉观察" in cfg_file["deepseek_system_prompt"])
 
 
+def test_vision_failure_observability(tmp):
+    print("== vision failure observability (fixed redacted events) ==")
+    import logging
+    import urllib.error
+    keys = ("VISION_API_KEY", "VISION_API_BASE", "VISION_MODEL")
+    saved_env = {k: os.environ.get(k) for k in keys}
+    os.environ["VISION_API_KEY"] = "sk-SECRETVISIONTOKEN"
+    os.environ.pop("VISION_API_BASE", None)
+    os.environ.pop("VISION_MODEL", None)
+
+    class Capture(logging.Handler):
+        def __init__(self):
+            super().__init__()
+            self.messages = []
+
+        def emit(self, record):
+            self.messages.append(record.getMessage())
+
+    capture = Capture()
+    log = logging.getLogger("qq-bridge")
+    old_level = log.level
+    log.addHandler(capture)
+    log.setLevel(logging.WARNING)
+    cfg = {
+        "vision_api_base": "https://secret-vl.example/v1/private",
+        "vision_model": "vl-x",
+        "vision_min_interval_s": 0,
+        "vision_max_per_hour": 100,
+        "vision_timeout_seconds": 1,
+    }
+    state_dir = Path(tmp) / ("vision_obs_" + uuid.uuid4().hex[:8])
+    counts = {name: 0 for name in features_mod.VISION_FAILURE_CATEGORIES}
+    event_lines = []
+
+    def call(caller, question="SECRET_QUESTION_TEXT direct"):
+        capture.messages.clear()
+        out = run_vision_tool(
+            "see_image", {"question": question}, cfg,
+            {"chat_id": "chat-" + uuid.uuid4().hex[:8],
+             "state_dir": state_dir, "scene": "group", "directed": True,
+             "images": [{"url": "https://secret-image.example/"
+                                "private.png?token=SECRET_IMG",
+                         "label": "图"}]},
+            caller=caller)
+        events = [m for m in capture.messages
+                  if m.startswith("vision_event ")]
+        event_lines.extend(capture.messages)
+        return out, events
+
+    def raiser(exc):
+        def _caller(_cfg, _payload):
+            raise exc
+        return _caller
+
+    def expect_call_failure(exc, category):
+        out, events = call(raiser(exc))
+        counts[category] += 1
+        check(
+            f"vision failure classified {category}",
+            events == [f"vision_event stage=call category={category}"]
+            and "看图失败了" in out,
+        )
+
+    try:
+        expect_call_failure(urllib.error.HTTPError(
+            "https://secret-vl.example/v1/private/chat/completions",
+            429, "Too Many", None, io.BytesIO(b"SECRET_RESPONSE_BODY")),
+            "http_4xx")
+        expect_call_failure(urllib.error.HTTPError(
+            "https://secret-vl.example/v1/private/chat/completions",
+            503, "Unavailable", None, io.BytesIO(b"SECRET_RESPONSE_BODY")),
+            "http_5xx")
+        expect_call_failure(TimeoutError("SECRET_RESPONSE_BODY timeout"),
+                            "timeout")
+        expect_call_failure(urllib.error.URLError(TimeoutError(
+            "SECRET_RESPONSE_BODY timed out")), "timeout")
+        expect_call_failure(urllib.error.URLError(
+            "connection refused SECRET_RESPONSE_BODY"), "connection")
+        expect_call_failure(json.JSONDecodeError(
+            "SECRET_RESPONSE_BODY", "x", 0), "invalid_json")
+        expect_call_failure(RuntimeError("SECRET_RESPONSE_BODY"), "other")
+
+        # Parse-stage failures are also categorized without raw text.
+        for body, category in (
+            ("SECRET_RESPONSE_BODY not json", "invalid_json"),
+            ("[1,2,3]", "bad_structure"),
+            ('{"content_type":"other","summary":""}', "low_quality"),
+        ):
+            out, events = call(lambda _c, _p, body=body: body)
+            counts[category] += 1
+            check(
+                f"vision parse failure classified {category}",
+                events == [f"vision_event stage=parse category={category}"]
+                and "识图结果" in out,
+            )
+
+        # Real HTTP response handling: malformed/empty structures map to
+        # bad_structure / empty_result / invalid_json through urlopen.
+        class FakeResp:
+            def __init__(self, raw):
+                self.raw = raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def read(self, _n=-1):
+                return self.raw
+
+        original_open = features_mod.urllib.request.urlopen
+        payloads = {
+            "invalid_json": b"not-json SECRET_RESPONSE_BODY",
+            "bad_structure": json.dumps([1, 2]).encode(),
+            "bad_structure_list": json.dumps(
+                {"choices": "SECRET_RESPONSE_BODY"}).encode(),
+            "bad_structure_message": json.dumps(
+                {"choices": [{"message": "SECRET_RESPONSE_BODY"}]}
+            ).encode(),
+            "empty_result": json.dumps({"choices": []}).encode(),
+            "empty_result_content": json.dumps(
+                {"choices": [{"message": {"content": ""}}]}).encode(),
+        }
+        try:
+            for name, raw in payloads.items():
+                category = ("invalid_json" if name == "invalid_json"
+                            else "empty_result"
+                            if name.startswith("empty_result")
+                            else "bad_structure")
+                features_mod.urllib.request.urlopen = (
+                    lambda req, timeout=0, raw=raw: FakeResp(raw))
+                out, events = call(None)
+                counts[category] += 1
+                check(
+                    f"vision http failure {name} -> {category}",
+                    events == [
+                        f"vision_event stage=call category={category}"]
+                    and "看图失败了" in out,
+                )
+            good = json.dumps({
+                "choices": [{"message": {"content": json.dumps({
+                    "content_type": "photo", "confidence": 0.99,
+                    "summary": "一只猫在窗台晒太阳"})}}]
+            }).encode()
+            features_mod.urllib.request.urlopen = (
+                lambda req, timeout=0: FakeResp(good))
+            out, events = call(None)
+            check("vision http success emits no failure event",
+                  events == [] and "一只猫在窗台晒太阳" in out)
+        finally:
+            features_mod.urllib.request.urlopen = original_open
+
+        expected_events = [
+            name for name, count in counts.items() for _ in range(count)
+        ]
+        seen_categories = []
+        for line in event_lines:
+            if line.startswith("vision_event "):
+                seen_categories.append(line.rsplit("category=", 1)[-1])
+        check("vision failure counts match per category",
+              sorted(seen_categories) == sorted(expected_events)
+              and counts["low_quality"] == 1
+              and counts["empty_result"] == 2)
+        dump = "\n".join(event_lines)
+        for secret in (
+            "secret-vl.example", "sk-SECRETVISIONTOKEN",
+            "SECRET_IMG", "SECRET_QUESTION_TEXT", "SECRET_RESPONSE_BODY",
+            "https://", "chat-",
+        ):
+            check(f"vision failure log omits {secret}",
+                  secret not in dump)
+        check("vision failure log uses only fixed templates",
+              all(line.startswith("vision_event stage=")
+                  and " category=" in line for line in event_lines))
+    finally:
+        log.removeHandler(capture)
+        log.setLevel(old_level)
+        for key, value in saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
 def test_vision_rumor_verification(tmp):
     print("== vision natural exposure + rumor screenshot verification ==")
     keys = ("VISION_API_KEY", "VISION_API_BASE", "VISION_MODEL")
@@ -4155,6 +4340,7 @@ def main():
         test_voice_card(tmp)
         test_quote(tmp)
         test_vision_media_members(tmp)
+        test_vision_failure_observability(tmp)
         test_vision_rumor_verification(tmp)
         test_reminders(tmp)
         test_streaming(tmp)

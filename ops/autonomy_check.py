@@ -154,6 +154,7 @@ def health_summary(latest: dict) -> str:
     journal = logs.get("journal") if isinstance(logs.get("journal"), dict) else {}
     search = logs.get("web_search") if isinstance(logs.get("web_search"), dict) else {}
     plugins = logs.get("plugins") if isinstance(logs.get("plugins"), dict) else {}
+    vision = logs.get("vision") if isinstance(logs.get("vision"), dict) else {}
     issues = []
     for item in latest.get("issues") or []:
         if isinstance(item, dict):
@@ -187,6 +188,11 @@ def health_summary(latest: dict) -> str:
             "categories": plugins.get("categories") or {},
             "failed_plugins": plugins.get("failed_plugins") or [],
             "alerted": bool(plugins.get("alerted")),
+        },
+        "视觉接口窗口": {
+            "events": vision.get("events", 0),
+            "categories": vision.get("categories") or {},
+            "alerted": bool(vision.get("alerted")),
         },
         "未闭环问题": issues,
         "警告": warnings,
