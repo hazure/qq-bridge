@@ -10,9 +10,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from ops import self_heal  # noqa: E402
+from ops import autonomy_check, self_heal  # noqa: E402
 
 BASE = time.mktime(time.strptime("2026-12-27 21:00:00", "%Y-%m-%d %H:%M:%S"))
+SOURCES = ("moegirl", "wikipedia", "cnbing", "baidu", "sogou", "duckduckgo")
 
 
 def _line(ts, level, message):
@@ -32,13 +33,33 @@ def _connected(ts):
     return _line(ts, "INFO", "gateway connected")
 
 
+def _counts(**overrides):
+    counts = {name: 3 for name in SOURCES}
+    counts.update(overrides)
+    return counts
+
+
+def _search_info(ts, counts, returned=3, suffix=""):
+    return _line(ts, "INFO",
+                 f"web_search sources={counts} returned={returned}{suffix}")
+
+
+def _search_failed(ts, counts, reasons):
+    return _line(ts, "WARNING",
+                 f"web_search failed sources={counts} reasons={reasons}")
+
+
 class GatewayWindowTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.project = Path(self.tmp.name)
         (self.project / "logs").mkdir()
         self.log = self.project / "logs" / "daemon.log"
-        self.log.write_text(_line(BASE - 3600, "INFO", "startup"), encoding="utf-8")
+        self.log.write_text(
+            _line(BASE - 3600, "INFO", "startup")
+            + _search_info(BASE - 1800, _counts(moegirl="error"), 3),
+            encoding="utf-8",
+        )
         self.state = {}
         self.heal = self_heal
         # First sight baselines existing history without counting it.
@@ -130,6 +151,219 @@ class GatewayWindowTests(unittest.TestCase):
         self.assertEqual(metrics["reconnects"], 0)
         self.assertFalse(metrics["alerted"])
         self.assertFalse(alert)
+
+
+class SearchWindowTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.project = Path(self.tmp.name)
+        (self.project / "logs").mkdir()
+        self.log = self.project / "logs" / "daemon.log"
+        self.log.write_text(
+            _line(BASE - 3600, "INFO", "startup")
+            + _search_info(BASE - 1800, _counts(moegirl="error"), 3),
+            encoding="utf-8",
+        )
+        self.state = {}
+        self.heal = self_heal
+        # First sight baselines existing history without counting it.
+        self.heal._scan_logs(self.project, self.state, BASE)
+        self.heal._update_search_window(self.state, BASE)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def scan(self, text, now):
+        with self.log.open("a", encoding="utf-8") as handle:
+            handle.write(text)
+        self.heal._scan_logs(self.project, self.state, now)
+        return self.heal._update_search_window(self.state, now)
+
+    def test_baseline_history_is_not_counted_for_search(self):
+        metrics, notices = self.heal._update_search_window(self.state, BASE)
+        self.assertEqual(metrics["calls"], 0)
+        self.assertEqual(metrics["failed_sources"], [])
+        self.assertEqual(metrics["full_failures"], 0)
+        self.assertFalse(metrics["alerted"])
+        self.assertEqual(notices, [])
+        self.assertEqual(self.state["search_window"]["events"], [])
+
+    def test_single_source_streak_alerts_once_and_recovers(self):
+        for index in range(4):
+            ts = BASE + 10 + index * 10
+            metrics, notices = self.scan(
+                _search_info(ts, _counts(moegirl="error"), 3,
+                             " query=SECRET_QUERY_XYZ"),
+                ts + 1,
+            )
+            if index < 2:
+                self.assertEqual(notices, [])
+                self.assertEqual(metrics["failed_sources"], [])
+                self.assertFalse(metrics["alerted"])
+            elif index == 2:
+                self.assertEqual(
+                    [(n["type"], n["source"]) for n in notices],
+                    [("source_degraded", "moegirl")],
+                )
+                self.assertEqual(metrics["failed_sources"], ["moegirl"])
+                self.assertEqual(metrics["sources"]["moegirl"]["consecutive_failures"], 3)
+                self.assertEqual(metrics["sources"]["moegirl"]["last_error"], "other")
+                self.assertEqual(metrics["alerted_sources"], ["moegirl"])
+                self.assertTrue(metrics["alerted"])
+            else:
+                # Continued source failures in the same active window do not re-alert.
+                self.assertEqual(notices, [])
+                self.assertTrue(metrics["alerted"])
+                self.assertEqual(metrics["sources"]["moegirl"]["consecutive_failures"], 4)
+        recovery_ts = BASE + 100
+        metrics, notices = self.scan(
+            _search_info(recovery_ts, _counts(), 18), recovery_ts + 1)
+        self.assertEqual(
+            [(n["type"], n["source"]) for n in notices],
+            [("source_recovered", "moegirl")],
+        )
+        self.assertEqual(metrics["failed_sources"], [])
+        self.assertEqual(metrics["sources"]["moegirl"]["consecutive_failures"], 0)
+        self.assertIsNone(metrics["sources"]["moegirl"]["last_error"])
+        self.assertEqual(metrics["alerted_sources"], [])
+        self.assertFalse(metrics["alerted"])
+        dumped = json.dumps(self.state, ensure_ascii=False)
+        self.assertNotIn("SECRET_QUERY_XYZ", dumped)
+        self.assertNotIn("moegirl=", dumped)
+        for event in self.state["search_window"]["events"]:
+            self.assertEqual(set(event), {"at", "sources"})
+            self.assertTrue(set(event["sources"]) <= set(SOURCES))
+
+    def test_failed_warning_merges_codes_and_normalizes_unknown_error(self):
+        ts = BASE + 10
+        counts = {name: "error" for name in SOURCES}
+        reasons = {name: "timeout" for name in SOURCES}
+        reasons["moegirl"] = "http_503"
+        reasons["wikipedia"] = "secret_exception_detail"
+        text = (
+            _search_info(ts, counts, 0, " query=SECRET_QUERY_XYZ")
+            + _search_failed(ts, counts, reasons)
+        )
+        metrics, notices = self.scan(text, ts + 30)
+        self.assertEqual(metrics["calls"], 1)
+        self.assertEqual(metrics["full_failures"], 1)
+        self.assertTrue(metrics["full_failure_active"])
+        self.assertEqual(
+            [n["type"] for n in notices], ["all_sources_failed"])
+        events = self.state["search_window"]["events"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["at"], float(ts))
+        self.assertEqual(events[0]["sources"]["moegirl"], "http_503")
+        self.assertEqual(events[0]["sources"]["wikipedia"], "other")
+        self.assertEqual(events[0]["sources"]["cnbing"], "timeout")
+        dumped = json.dumps(self.state, ensure_ascii=False)
+        self.assertNotIn("secret_exception_detail", dumped)
+        self.assertNotIn("SECRET_QUERY_XYZ", dumped)
+        for event in events:
+            self.assertEqual(set(event), {"at", "sources"})
+            for code in event["sources"].values():
+                self.assertNotIn(code, {"error", "http_999", "secret_exception_detail"})
+
+    def test_all_sources_failure_alerts_once_and_recovery_resets(self):
+        counts = {name: "error" for name in SOURCES}
+        reasons = {name: "timeout" for name in SOURCES}
+        for index in range(2):
+            ts = BASE + 10 + index * 10
+            metrics, notices = self.scan(
+                _search_info(ts, counts, 0) + _search_failed(ts, counts, reasons),
+                ts + 1,
+            )
+            self.assertTrue(metrics["full_failure_active"])
+            self.assertTrue(metrics["full_alerted"])
+            self.assertEqual(metrics["full_failures"], index + 1)
+            if index == 0:
+                self.assertEqual(
+                    [n["type"] for n in notices], ["all_sources_failed"])
+            else:
+                self.assertEqual(notices, [])
+        recovery_ts = BASE + 60
+        metrics, notices = self.scan(
+            _search_info(recovery_ts, _counts(), 18), recovery_ts + 1)
+        self.assertEqual(
+            [n["type"] for n in notices], ["search_recovered"])
+        self.assertFalse(metrics["full_failure_active"])
+        self.assertFalse(metrics["full_alerted"])
+        self.assertEqual(metrics["full_failures"], 2)
+        metrics, notices = self.scan("", recovery_ts + 2)
+        self.assertEqual(notices, [])
+        self.assertFalse(metrics["full_failure_active"])
+        # A new full failure after recovery alerts again.
+        repeat_ts = BASE + 80
+        metrics, notices = self.scan(
+            _search_info(repeat_ts, counts, 0)
+            + _search_failed(repeat_ts, counts, reasons),
+            repeat_ts + 1,
+        )
+        self.assertEqual(
+            [n["type"] for n in notices if n["type"] == "all_sources_failed"],
+            ["all_sources_failed"],
+        )
+        self.assertTrue(metrics["full_alerted"])
+        self.assertEqual(metrics["full_failures"], 3)
+
+    def test_window_expiry_prunes_and_resets_alerts(self):
+        counts = {name: "error" for name in SOURCES}
+        reasons = {name: "timeout" for name in SOURCES}
+        last_ts = BASE + 10
+        for index in range(3):
+            ts = BASE + 10 + index * 10
+            last_ts = ts
+            metrics, notices = self.scan(
+                _search_info(ts, counts, 0) + _search_failed(ts, counts, reasons),
+                ts + 1,
+            )
+        self.assertEqual(metrics["calls"], 3)
+        self.assertTrue(metrics["alerted"])
+        self.assertEqual(sorted(metrics["failed_sources"]), sorted(SOURCES))
+        later = last_ts + self.heal.SEARCH_WINDOW_SECONDS + 60
+        metrics, notices = self.scan("", later)
+        self.assertEqual(metrics["calls"], 0)
+        self.assertEqual(metrics["failed_sources"], [])
+        self.assertEqual(metrics["full_failures"], 0)
+        self.assertFalse(metrics["full_failure_active"])
+        self.assertFalse(metrics["full_alerted"])
+        self.assertFalse(metrics["alerted"])
+        for name in SOURCES:
+            self.assertEqual(metrics["sources"][name]["consecutive_failures"], 0)
+            self.assertEqual(metrics["sources"][name]["ok"], 0)
+            self.assertEqual(metrics["sources"][name]["failed"], 0)
+        types = [notice["type"] for notice in notices]
+        self.assertEqual(types.count("source_recovered"), len(SOURCES))
+        self.assertIn("search_recovered", types)
+        self.assertEqual(self.state["search_window"]["events"], [])
+        self.assertEqual(self.state["search_window"]["alerted_sources"], [])
+        metrics, notices = self.scan("", later + 60)
+        self.assertEqual(notices, [])
+
+    def test_health_summary_exposes_search_window(self):
+        payload = {
+            "status": "healthy",
+            "at": BASE,
+            "observed": {
+                "bridge": {}, "openchamber": {},
+                "logs": {
+                    "files": {}, "journal": {},
+                    "web_search": {
+                        "calls": 4,
+                        "failed_sources": ["moegirl"],
+                        "full_failures": 1,
+                        "alerted": True,
+                    },
+                },
+            },
+        }
+        fields = json.loads(autonomy_check.health_summary(payload))
+        self.assertEqual(fields["搜索源窗口"], {
+            "calls": 4,
+            "failed_sources": ["moegirl"],
+            "full_failures": 1,
+            "alerted": True,
+        })
 
 
 if __name__ == "__main__":
