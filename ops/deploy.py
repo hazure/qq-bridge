@@ -53,10 +53,16 @@ FETCH_ALERT_THRESHOLD = 3
 GITHUB_META_URL = "https://api.github.com/meta"
 EDGE_CACHE_NAME = "github_edge_cache.json"
 EDGE_CACHE_SECONDS = 1800
+EDGE_PROBE_TIMEOUT = 2.0
+EDGE_MAX_WORKING_IPS = 8
 # The host's DNS may return an unreachable github.com address; discover
 # currently reachable GitHub HTTPS edge IPs through the reachable API host
-# and cache the working ones for git fetch/push.
+# and cache the working ones for git fetch/push.  Seeds are always probed
+# first but only cached after a successful git-smart-HTTP probe.
 DEFAULT_GITHUB_IPS = (
+    "20.205.243.166",
+    "140.82.112.3",
+    "140.82.114.3",
     "4.207.215.241",
     "172.134.120.129",
     "48.202.248.40",
@@ -64,17 +70,84 @@ DEFAULT_GITHUB_IPS = (
 _EDGE_SSL_CONTEXT = ssl.create_default_context()
 
 
-def _probe_github_edge(ip: str, timeout: float = 0.9) -> bool:
+def _valid_ipv4(value: str) -> str:
+    try:
+        addr = ipaddress.ip_address(str(value))
+    except ValueError:
+        return ""
+    return str(addr) if addr.version == 4 else ""
+
+
+def _normalize_edge_ips(values) -> list[str]:
+    normalized: list[str] = []
+    for value in values if isinstance(values, (list, tuple)) else ():
+        if not isinstance(value, str):
+            continue
+        ip = _valid_ipv4(value.strip())
+        if ip and ip not in normalized:
+            normalized.append(ip)
+    return normalized
+
+
+def _github_repo_path(url: str) -> str:
+    """Extract a safe owner/repo path from a GitHub HTTPS remote URL."""
+    prefix = "https://github.com/"
+    if not isinstance(url, str) or not url.startswith(prefix):
+        return ""
+    path = url[len(prefix):].split("?", 1)[0].split("#", 1)[0].strip("/")
+    if path.endswith(".git"):
+        path = path[:-4]
+    parts = path.split("/")
+    if len(parts) != 2:
+        return ""
+    allowed = set(
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
+    if any(not part or part in (".", "..") or part.startswith(".")
+           or any(ch not in allowed for ch in part)
+           for part in parts):
+        return ""
+    return "/".join(parts)
+
+
+def _probe_github_edge(ip: str, timeout: float = EDGE_PROBE_TIMEOUT,
+                       repo_path: str = "") -> bool:
+    """Probe the git smart-HTTP endpoint, not just the HTML homepage.
+
+    Some edges answer ``HEAD /`` but stall on git fetch.  Requesting the
+    repo's ``info/refs`` endpoint (or ``GET /`` when no repo is known)
+    validates the path git actually uses.
+    """
+    ip = _valid_ipv4(ip)
+    if not ip:
+        return False
+    target = "/"
+    expected = (b"200",)
+    if repo_path:
+        target = f"/{repo_path}.git/info/refs?service=git-upload-pack"
+        expected = (b"200", b"401", b"403")
     try:
         raw = socket.create_connection((ip, 443), timeout=timeout)
         try:
             conn = _EDGE_SSL_CONTEXT.wrap_socket(
                 raw, server_hostname="github.com")
             try:
-                conn.sendall(
-                    b"HEAD / HTTP/1.0\r\nHost: github.com\r\n\r\n")
-                head = conn.recv(96).split(b"\r\n", 1)[0]
-                return b" 200 " in head
+                conn.sendall((
+                    f"GET {target} HTTP/1.0\r\n"
+                    "Host: github.com\r\n"
+                    "User-Agent: git/2.0 (qq-bridge-deploy-probe)\r\n"
+                    "Accept: */*\r\n"
+                    "Connection: close\r\n\r\n").encode("ascii"))
+                head = b""
+                while b"\n" not in head and len(head) < 256:
+                    chunk = conn.recv(128)
+                    if not chunk:
+                        break
+                    head += chunk
+                line = head.split(b"\r\n", 1)[0].split(b"\n", 1)[0]
+                parts = line.split()
+                return (len(parts) >= 2
+                        and parts[0].startswith(b"HTTP/")
+                        and parts[1] in expected)
             finally:
                 conn.close()
         finally:
@@ -83,15 +156,42 @@ def _probe_github_edge(ip: str, timeout: float = 0.9) -> bool:
         return False
 
 
+def _write_edge_cache(state_dir: Path | None, ips) -> None:
+    if state_dir is None:
+        return
+    cache_path = Path(state_dir) / EDGE_CACHE_NAME
+    try:
+        atomic_write(cache_path, {
+            "at": time.time(),
+            "ips": _normalize_edge_ips(ips),
+        })
+    except OSError:
+        pass
+
+
+def _promote_edge_ip(state_dir: Path | None, ip: str,
+                     failed_ips=()) -> None:
+    """Move the last working IP to the front and drop failed edges."""
+    ip = _valid_ipv4(ip)
+    if state_dir is None or not ip:
+        return
+    cached = read_json(Path(state_dir) / EDGE_CACHE_NAME)
+    current = _normalize_edge_ips(cached.get("ips"))
+    failed = set(_normalize_edge_ips(list(failed_ips)))
+    kept = [item for item in current if item != ip and item not in failed]
+    _write_edge_cache(state_dir, [ip] + kept)
+
+
 def discover_github_ips(state_dir: Path | None = None,
-                        *, force: bool = False) -> list[str]:
+                        *, force: bool = False,
+                        repo_path: str = "") -> list[str]:
     cache_path = (Path(state_dir) / EDGE_CACHE_NAME) if state_dir else None
     if cache_path and not force:
         cached = read_json(cache_path)
-        ips = cached.get("ips")
-        if (isinstance(ips, list) and ips
+        ips = _normalize_edge_ips(cached.get("ips"))
+        if (ips
                 and time.time() - float(cached.get("at") or 0) < EDGE_CACHE_SECONDS):
-            return [str(ip) for ip in ips if isinstance(ip, str)]
+            return ips
     candidates: list[str] = []
     try:
         meta = json.load(urllib.request.urlopen(
@@ -112,33 +212,50 @@ def discover_github_ips(state_dir: Path | None = None,
                 candidates.extend(str(host) for host in
                                   (hosts[0], hosts[len(hosts) // 2], hosts[-1]))
     except Exception:
-        candidates = list(DEFAULT_GITHUB_IPS)
-    candidates = list(dict.fromkeys(candidates))
+        candidates = []
+    candidates = _normalize_edge_ips(
+        list(DEFAULT_GITHUB_IPS) + candidates)
     working: list[str] = []
+
+    def probe(ip: str) -> bool:
+        return _probe_github_edge(
+            ip, timeout=EDGE_PROBE_TIMEOUT, repo_path=repo_path)
+
     if candidates:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=64) as pool:
-            for ip, ok in zip(candidates,
-                              pool.map(_probe_github_edge, candidates)):
-                if ok:
-                    working.append(ip)
-                    if len(working) >= 8:
-                        break
-    if not working:
-        working = list(DEFAULT_GITHUB_IPS)
-    if cache_path:
+        futures: dict[concurrent.futures.Future, str] = {}
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=64)
         try:
-            atomic_write(cache_path, {"at": time.time(), "ips": working})
-        except OSError:
-            pass
+            futures = {executor.submit(probe, ip): ip
+                       for ip in candidates}
+            for future in concurrent.futures.as_completed(futures):
+                if future.result():
+                    ip = futures[future]
+                    if ip not in working:
+                        working.append(ip)
+                    if len(working) >= EDGE_MAX_WORKING_IPS:
+                        break
+        finally:
+            for future in list(futures):
+                future.cancel()
+            executor.shutdown(wait=False, cancel_futures=True)
+    if not working:
+        # Never cache unverified seeds as if they were working; clearing the
+        # cache makes the next cycle rediscover instead of pinning dead edges.
+        _write_edge_cache(state_dir, [])
+        return list(DEFAULT_GITHUB_IPS)
+    _write_edge_cache(state_dir, working)
     return working
 
 
 def _remember_github_ip(project: Path, ip: str) -> None:
     """Update repo/global git config so future pushes use a working edge IP."""
+    ip = _valid_ipv4(ip)
+    if not ip:
+        return
     commands = (
-        ["git", "-C", str(project), "config", "--local",
+        ["git", "-C", str(project), "config", "--local", "--replace-all",
          "http.curloptResolve", f"github.com:443:{ip}"],
-        ["git", "config", "--global",
+        ["git", "config", "--global", "--replace-all",
          "http.curloptResolve", f"github.com:443:{ip}"],
     )
     for command in commands:
@@ -219,11 +336,14 @@ def fetch_branch(project: Path, remote: str, branch: str,
             return False, "timeout"
 
     raw_env = os.environ.get("QQ_BRIDGE_GITHUB_IPS", "").strip()
-    env_ips = [part.strip() for part in raw_env.split(",") if part.strip()]
+    env_ips = _normalize_edge_ips(
+        [part.strip() for part in raw_env.split(",") if part.strip()])
+    repo_path = _github_repo_path(url)
     if env_ips:
         candidates = env_ips
     else:
-        candidates = discover_github_ips(state_dir)[:3]
+        candidates = discover_github_ips(
+            state_dir, repo_path=repo_path)[:3]
     tried: set[str] = set()
 
     def attempt(ips: list[str]) -> tuple[bool, str, str]:
@@ -243,6 +363,7 @@ def fetch_branch(project: Path, remote: str, branch: str,
                 continue
             if result.returncode == 0:
                 _remember_github_ip(project, ip)
+                _promote_edge_ip(state_dir, ip, tried)
                 return True, ip, ""
             detail = (result.stderr or result.stdout or "").strip().splitlines()
             errors.append(f"{ip}:" + (detail[-1][:80] if detail
@@ -253,10 +374,12 @@ def fetch_branch(project: Path, remote: str, branch: str,
     if ok:
         return True, ""
     if not env_ips:
-        fresh = discover_github_ips(state_dir, force=True)
+        fresh = discover_github_ips(
+            state_dir, force=True, repo_path=repo_path)
         ok, ip, _ = attempt(fresh[:3])
         if ok:
             return True, ""
+        _write_edge_cache(state_dir, [])
     return False, (errors[-1] if errors else "fetch_failed")[:160]
 
 

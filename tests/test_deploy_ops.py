@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Offline tests for ops/deploy.py using temporary git repositories."""
+import io
 import json
 import subprocess
 import sys
@@ -265,6 +266,202 @@ class DeployOpsTests(unittest.TestCase):
         self.assertEqual(fresh["fetch_alert"]["state"], "watching")
         self.assertIsNone(fresh["fetch_alert"]["alerted_at"])
         self.assertEqual(ops.restarts, [])
+
+    def test_probe_github_edge_checks_git_endpoint_and_status(self):
+        raw = mock.MagicMock()
+        conn = mock.MagicMock()
+        with mock.patch.object(
+                deploy_mod.socket, "create_connection",
+                return_value=raw) as connect, \
+             mock.patch.object(
+                deploy_mod._EDGE_SSL_CONTEXT, "wrap_socket",
+                return_value=conn) as wrap:
+            conn.recv.return_value = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: application/x-git-upload-pack-advertisement\r\n\r\n")
+            self.assertTrue(deploy_mod._probe_github_edge(
+                "20.205.243.166", timeout=1.5,
+                repo_path="hazure/qq-bridge"))
+            connect.assert_called_once_with(("20.205.243.166", 443),
+                                            timeout=1.5)
+            wrap.assert_called_once_with(raw, server_hostname="github.com")
+            sent = conn.sendall.call_args[0][0]
+            self.assertIn(
+                b"GET /hazure/qq-bridge.git/info/refs?service=git-upload-pack HTTP/1.0",
+                sent)
+            self.assertIn(b"Host: github.com", sent)
+            self.assertNotIn(b"HEAD /", sent)
+
+            conn.reset_mock()
+            conn.recv.return_value = b"HTTP/1.1 401 Unauthorized\r\n\r\n"
+            self.assertTrue(deploy_mod._probe_github_edge(
+                "20.205.243.166", repo_path="hazure/qq-bridge"))
+            conn.reset_mock()
+            conn.recv.return_value = b"HTTP/1.1 404 Not Found\r\n\r\n"
+            self.assertFalse(deploy_mod._probe_github_edge(
+                "20.205.243.166", repo_path="hazure/qq-bridge"))
+            conn.reset_mock()
+            conn.recv.return_value = b"HTTP/1.1 200 OK\r\n\r\n"
+            self.assertTrue(deploy_mod._probe_github_edge(
+                "20.205.243.166"))
+        self.assertFalse(deploy_mod._probe_github_edge(
+            "not-an-ip", repo_path="hazure/qq-bridge"))
+        with mock.patch.object(
+                deploy_mod.socket, "create_connection",
+                side_effect=TimeoutError("timed out")):
+            self.assertFalse(deploy_mod._probe_github_edge(
+                "20.205.243.166", repo_path="hazure/qq-bridge"))
+
+    def test_github_repo_path_and_remember_replace_all(self):
+        self.assertEqual(
+            deploy_mod._github_repo_path(
+                "https://github.com/hazure/qq-bridge.git"),
+            "hazure/qq-bridge")
+        self.assertEqual(
+            deploy_mod._github_repo_path(
+                "https://github.com/hazure/qq-bridge?x=1"),
+            "hazure/qq-bridge")
+        for bad in ("https://gitlab.com/a/b", "https://github.com/a",
+                    "https://github.com/a/b/c", "https://github.com/../x",
+                    "https://github.com/a/b c"):
+            self.assertEqual(deploy_mod._github_repo_path(bad), "")
+        with mock.patch.object(deploy_mod.subprocess, "run") as run:
+            deploy_mod._remember_github_ip(
+                Path("/tmp/project"), "203.0.113.2")
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(len(commands), 2)
+            self.assertIn("--local", commands[0])
+            self.assertIn("--replace-all", commands[0])
+            self.assertIn("--global", commands[1])
+            self.assertIn("--replace-all", commands[1])
+            for command in commands:
+                self.assertEqual(command[-2], "http.curloptResolve")
+                self.assertEqual(command[-1],
+                                 "github.com:443:203.0.113.2")
+        with mock.patch.object(deploy_mod.subprocess, "run") as run:
+            deploy_mod._remember_github_ip(Path("/tmp/project"), "bad")
+            run.assert_not_called()
+
+    def test_discover_probes_git_endpoint_and_caches_only_verified(self):
+        state_dir = Path(self.tmp.name) / "edge-state"
+        meta = {
+            "web": ["198.51.100.0/28"],
+            "git": ["203.0.113.0/28"],
+        }
+
+        calls = []
+
+        def fake_probe(ip, timeout=None, repo_path=""):
+            calls.append((ip, timeout, repo_path))
+            return ip in ("203.0.113.2", "198.51.100.1")
+
+        with mock.patch.object(
+                deploy_mod.urllib.request, "urlopen",
+                return_value=io.BytesIO(json.dumps(meta).encode())), \
+             mock.patch.object(deploy_mod, "_probe_github_edge",
+                               side_effect=fake_probe):
+            working = deploy_mod.discover_github_ips(
+                state_dir, force=True, repo_path="hazure/qq-bridge")
+        self.assertEqual(set(working), {"203.0.113.2", "198.51.100.1"})
+        self.assertTrue(calls)
+        self.assertTrue(all(timeout == deploy_mod.EDGE_PROBE_TIMEOUT
+                            for _, timeout, _ in calls))
+        self.assertTrue(all(repo == "hazure/qq-bridge"
+                            for _, _, repo in calls))
+        cache = json.loads(
+            (state_dir / deploy_mod.EDGE_CACHE_NAME).read_text("utf-8"))
+        self.assertEqual(set(cache["ips"]), set(working))
+
+        # Fresh cache is reused without re-probing.
+        with mock.patch.object(
+                deploy_mod.urllib.request, "urlopen") as urlopen, \
+             mock.patch.object(deploy_mod, "_probe_github_edge") as probe:
+            cached = deploy_mod.discover_github_ips(
+                state_dir, repo_path="hazure/qq-bridge")
+            urlopen.assert_not_called()
+            probe.assert_not_called()
+        self.assertEqual(cached, cache["ips"])
+
+        # If nothing passes the git probe, defaults are returned but never
+        # cached as verified edges.
+        with mock.patch.object(
+                deploy_mod.urllib.request, "urlopen",
+                return_value=io.BytesIO(json.dumps(meta).encode())), \
+             mock.patch.object(deploy_mod, "_probe_github_edge",
+                               return_value=False):
+            fallback = deploy_mod.discover_github_ips(
+                state_dir, force=True, repo_path="hazure/qq-bridge")
+        self.assertEqual(fallback, list(deploy_mod.DEFAULT_GITHUB_IPS))
+        cache = json.loads(
+            (state_dir / deploy_mod.EDGE_CACHE_NAME).read_text("utf-8"))
+        self.assertEqual(cache["ips"], [])
+
+    def test_fetch_branch_promotes_working_edge_and_prunes_failed(self):
+        state_dir = Path(self.tmp.name) / "fetch-state"
+        state_dir.mkdir()
+        dead_ip, good_ip, untried_ip = (
+            "198.51.100.1", "203.0.113.2", "198.51.100.3")
+        (state_dir / deploy_mod.EDGE_CACHE_NAME).write_text(json.dumps({
+            "at": time.time(), "ips": [dead_ip, good_ip, untried_ip],
+        }), encoding="utf-8")
+
+        def fake_git(project, args, timeout=None, config=()):
+            if args[:2] == ["remote", "get-url"]:
+                return subprocess.CompletedProcess(
+                    ["git"], 0,
+                    "https://github.com/hazure/qq-bridge.git\n", "")
+            if args[0] == "fetch":
+                if config and config[0].endswith(f":{dead_ip}"):
+                    raise subprocess.TimeoutExpired(["git"], timeout)
+                self.assertEqual(
+                    config[0],
+                    f"http.curloptResolve=github.com:443:{good_ip}")
+                return subprocess.CompletedProcess(["git"], 0, "", "")
+            raise AssertionError(args)
+
+        with mock.patch.object(deploy_mod, "git", side_effect=fake_git), \
+             mock.patch.object(deploy_mod, "_remember_github_ip") as remember:
+            ok, error = deploy_mod.fetch_branch(
+                self.project, "origin", "production", 8.0,
+                state_dir=state_dir)
+        self.assertTrue(ok)
+        self.assertEqual(error, "")
+        remember.assert_called_once_with(self.project, good_ip)
+        cache = json.loads(
+            (state_dir / deploy_mod.EDGE_CACHE_NAME).read_text("utf-8"))
+        self.assertEqual(cache["ips"], [good_ip, untried_ip])
+
+    def test_fetch_branch_clears_cache_when_all_edges_fail(self):
+        state_dir = Path(self.tmp.name) / "fetch-fail-state"
+        state_dir.mkdir()
+        dead_ip = "198.51.100.1"
+        (state_dir / deploy_mod.EDGE_CACHE_NAME).write_text(json.dumps({
+            "at": time.time(), "ips": [dead_ip],
+        }), encoding="utf-8")
+
+        def fake_git(project, args, timeout=None, config=()):
+            if args[:2] == ["remote", "get-url"]:
+                return subprocess.CompletedProcess(
+                    ["git"], 0,
+                    "https://github.com/hazure/qq-bridge.git\n", "")
+            raise subprocess.TimeoutExpired(["git"], timeout)
+
+        with mock.patch.object(deploy_mod, "git", side_effect=fake_git), \
+             mock.patch.object(
+                deploy_mod, "discover_github_ips",
+                return_value=[dead_ip]) as discover:
+            ok, error = deploy_mod.fetch_branch(
+                self.project, "origin", "production", 8.0,
+                state_dir=state_dir)
+        self.assertFalse(ok)
+        self.assertIn("timeout", error)
+        self.assertTrue(discover.called)
+        self.assertTrue(all(
+            call.kwargs.get("repo_path") == "hazure/qq-bridge"
+            for call in discover.call_args_list))
+        cache = json.loads(
+            (state_dir / deploy_mod.EDGE_CACHE_NAME).read_text("utf-8"))
+        self.assertEqual(cache["ips"], [])
 
     def test_deploy_syncs_ops_runtime_and_records_digest(self):
         self.push_ops("1")
