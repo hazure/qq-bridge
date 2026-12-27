@@ -336,6 +336,328 @@ class WebSearchResilience(unittest.TestCase):
         self.assertEqual(features._search_retry_limit(-2), 0)
 
 
+class AndroidPackageLookup(unittest.TestCase):
+    PACKAGE = 'com.example.demo'
+
+    @staticmethod
+    def tencent_html():
+        data = {'props': {'pageProps': {'dynamicCardResponse': {'data': {
+            'components': [{'data': {'itemData': [
+                {'pkg_name': 'com.example.recommended',
+                 'name': '推荐应用'},
+                {'pkg_name': 'com.example.demo', 'name': '示例应用',
+                 'developer': '示例开发者', 'cate_name_new': '工具',
+                 'description': '示例简介'},
+            ]}}]}}}}}
+        return ('<html><head><meta name="description" content="腾讯页"></head>'
+                '<body><script id="__NEXT_DATA__" type="application/json">'
+                + json.dumps(data, ensure_ascii=False)
+                + '</script></body></html>')
+
+    @staticmethod
+    def xiaomi_html():
+        return ('<html><head><title>示例应用-小米应用商店</title>'
+                '<meta name="description" content="小米商店简介"></head>'
+                '<body>com.example.demo</body></html>')
+
+    @staticmethod
+    def google_html():
+        return ('<html><head>'
+                '<meta property="og:title" content="示例应用 - Apps on Google Play">'
+                '<meta property="og:description" content="Google 商店简介">'
+                '</head><body>com.example.demo</body></html>')
+
+    @staticmethod
+    def fdroid_html():
+        return ('<html><head><title>示例应用 | F-Droid - Free and Open '
+                'Source Android App Repository</title>'
+                '<meta name="description" content="F-Droid 简介"></head>'
+                '<body>com.example.demo</body></html>')
+
+    def pages(self):
+        return {
+            'sj.qq.com': self.tencent_html(),
+            'app.mi.com': self.xiaomi_html(),
+            'play.google.com': self.google_html(),
+            'f-droid.org': self.fdroid_html(),
+        }
+
+    def test_parsers_require_exact_package_evidence(self):
+        pkg = self.PACKAGE
+        tencent = features._parse_tencent_package_page(
+            self.tencent_html(), pkg)
+        self.assertEqual(tencent, {
+            'name': '示例应用', 'developer': '示例开发者',
+            'category': '工具', 'summary': '示例简介'})
+        self.assertIsNone(features._parse_tencent_package_page(
+            self.tencent_html(), 'com.example.other'))
+        self.assertIsNone(features._parse_tencent_package_page(
+            '<script id="__NEXT_DATA__">{bad</script>', pkg))
+
+        xiaomi = features._parse_xiaomi_package_page(
+            self.xiaomi_html(), pkg)
+        self.assertEqual(xiaomi['name'], '示例应用')
+        self.assertEqual(xiaomi['summary'], '小米商店简介')
+        self.assertIsNone(features._parse_xiaomi_package_page(
+            '<title>示例应用-小米应用商店</title>', pkg))
+        self.assertIsNone(features._parse_xiaomi_package_page(
+            '<title>手机游戏应用商店_软件商店app下载-小米应用商店</title>'
+            + pkg, pkg))
+
+        google = features._parse_google_play_page(
+            self.google_html(), pkg)
+        self.assertEqual(google['name'], '示例应用')
+        self.assertEqual(google['summary'], 'Google 商店简介')
+        self.assertEqual(features._parse_google_play_page(
+            '<title>另一应用 - Apps on Google Play</title>' + pkg,
+            pkg)['name'], '另一应用')
+        self.assertIsNone(features._parse_google_play_page(
+            '<title>Not Found - Google Play</title>' + pkg, pkg))
+        self.assertIsNone(features._parse_google_play_page(
+            self.google_html(), 'com.example.other'))
+
+        fdroid = features._parse_fdroid_package_page(
+            self.fdroid_html(), pkg)
+        self.assertEqual(fdroid['name'], '示例应用')
+        self.assertEqual(fdroid['summary'], 'F-Droid 简介')
+        self.assertIsNone(features._parse_fdroid_package_page(
+            '<title>Page not found | F-Droid</title>' + pkg, pkg))
+        self.assertIsNone(features._parse_fdroid_package_page(
+            self.fdroid_html(), 'com.example.other'))
+
+    def test_parallel_lookup_merges_fixed_sources(self):
+        pages = self.pages()
+
+        def fetch(url):
+            return pages[urllib.parse.urlparse(url).hostname]
+
+        with self.assertLogs(features.logger, 'INFO') as logs:
+            out = features.android_package_lookup(
+                self.PACKAGE, fetcher=fetch, retries=0)
+        self.assertIn('[UNTRUSTED:web]', out)
+        self.assertIn(f'Android 包名：{self.PACKAGE}', out)
+        for text in ('[腾讯应用宝] 示例应用', '开发者：示例开发者',
+                     '分类：工具', '简介：示例简介',
+                     '[小米应用商店] 示例应用',
+                     '[Google Play] 示例应用', '[F-Droid] 示例应用',
+                     f'https://sj.qq.com/appdetail/{self.PACKAGE}',
+                     f'https://app.mi.com/details?id={self.PACKAGE}',
+                     'https://apkpure.com/search?q=', 'apkmirror.com',
+                     'apkcombo.com', 'coolapk.com'):
+            self.assertIn(text, out)
+        self.assertNotIn('推荐应用', out)
+        combined = out + '\n'.join(logs.output)
+        self.assertIn('android_package_lookup sources=', combined)
+        self.assertIn('matched=4', combined)
+
+    def test_retry_and_partial_failures_are_redacted(self):
+        counts = defaultdict(int)
+        pages = self.pages()
+        lock = threading.Lock()
+
+        def fetch(url):
+            host = urllib.parse.urlparse(url).hostname
+            with lock:
+                counts[host] += 1
+                attempt = counts[host]
+            if host == 'sj.qq.com':
+                return pages[host]
+            if host == 'app.mi.com':
+                if attempt == 1:
+                    raise features.FetchError('connection_failed')
+                return pages[host]
+            if host == 'play.google.com':
+                raise features.FetchError('HTTP 404')
+            raise TimeoutError(
+                'timed out https://secret.example/ LEAK_MARKER')
+
+        with self.assertLogs(features.logger, 'INFO') as logs:
+            out = features.android_package_lookup(
+                self.PACKAGE, fetcher=fetch, retries=1)
+        self.assertEqual(dict(counts), {
+            'sj.qq.com': 1, 'app.mi.com': 2,
+            'play.google.com': 1, 'f-droid.org': 2})
+        self.assertIn('[腾讯应用宝] 示例应用', out)
+        self.assertIn('[小米应用商店] 示例应用', out)
+        self.assertNotIn('[Google Play]', out)
+        self.assertNotIn('[F-Droid]', out)
+        self.assertIn('Google Play=未收录[not_found]', out)
+        self.assertIn('F-Droid=超时[timeout]', out)
+        self.assertIn('未命中/失败来源', out)
+        combined = out + '\n'.join(logs.output)
+        self.assertIn('matched=2', combined)
+        for secret in ('secret.example', 'LEAK_MARKER', 'timed out'):
+            self.assertNotIn(secret, combined)
+
+    def test_no_match_is_not_an_error(self):
+        def fetch(url):
+            return '<html><head><title>通用页</title></head></html>'
+
+        with self.assertLogs(features.logger, 'INFO') as logs:
+            out = features.android_package_lookup(
+                self.PACKAGE, fetcher=fetch, retries=0)
+        self.assertIn('[UNTRUSTED:web]', out)
+        self.assertIn('未在固定应用商店来源查到该包名', out)
+        self.assertEqual(out.count('未收录[not_found]'), 4)
+        self.assertIn('备用查询入口', out)
+        combined = out + '\n'.join(logs.output)
+        self.assertIn('android_package_lookup no match', combined)
+        self.assertIn('matched=0', combined)
+
+    def test_all_sources_failed_via_tool_is_redacted(self):
+        cfg = dict(
+            web_tools_enabled=True,
+            web_allow_proxy_fake_ip=True,
+            android_package_allowed_hosts=list(
+                features.DEFAULT_ANDROID_PACKAGE_ALLOWED_HOSTS),
+            android_package_lookup_retries=1,
+            android_package_lookup_max_chars=2500,
+            plugins={'web': {'enabled': True, 'allowFrom': ['*']}},
+        )
+        with patch.object(
+                features, '_raw_fetch',
+                side_effect=RuntimeError(
+                    'SECRET_RAW https://bad.example/ LEAK_QUERY')) as raw, \
+                self.assertLogs(features.logger, 'WARNING') as logs:
+            out = features.run_web_tool(
+                'android_package_lookup', {'package': self.PACKAGE}, cfg)
+        self.assertEqual(raw.call_count, 8)
+        self.assertIn('工具调用失败', out)
+        self.assertIn('package lookup failed', out)
+        self.assertIn('未知错误[other]', out)
+        combined = out + '\n'.join(logs.output)
+        for secret in ('SECRET_RAW', 'bad.example', 'LEAK_QUERY',
+                       self.PACKAGE, 'RuntimeError'):
+            self.assertNotIn(secret, combined)
+        self.assertIn('android_package_lookup failed', combined)
+        self.assertIn('android_package_lookup rejected', combined)
+
+    def test_invalid_package_names_rejected_without_echo(self):
+        fetch = Mock()
+        bad_names = (
+            '', 'com', 'com..x', '.com.x', 'com.x/y', 'com.x y',
+            'com.x?TOKEN', '1com.example', 'com.中文', 'a' * 201,
+            'com.' + 'a' * 200,
+        )
+        for bad in bad_names:
+            with self.assertRaises(features.FetchError) as caught:
+                features.android_package_lookup(bad, fetcher=fetch)
+            msg = str(caught.exception)
+            self.assertEqual(msg, 'invalid Android package name')
+            if bad:
+                self.assertNotIn(bad, msg)
+        fetch.assert_not_called()
+
+    def test_fake_ip_exact_sources_and_empty_allowlist_fail_closed(self):
+        pages = self.pages()
+        opened = []
+
+        def make_opener(no_redirect, *, fake_host=None):
+            opened.append(fake_host)
+            opener = Mock()
+            opener.open.side_effect = lambda req, timeout=None: response(
+                body=pages[urllib.parse.urlparse(req.full_url).hostname]
+                .encode())
+            return opener
+
+        cfg = dict(
+            web_tools_enabled=True,
+            web_allow_proxy_fake_ip=True,
+            android_package_allowed_hosts=list(
+                features.DEFAULT_ANDROID_PACKAGE_ALLOWED_HOSTS),
+            android_package_lookup_retries=0,
+            android_package_lookup_max_chars=2500,
+            plugins={'web': {'enabled': True, 'allowFrom': ['*']}},
+        )
+        with patch('socket.getaddrinfo',
+                   return_value=addresses('198.18.1.5')), \
+                patch('public_transport.opener', side_effect=make_opener), \
+                self.assertLogs(features.logger, 'INFO'):
+            out = features.run_web_tool(
+                'android_package_lookup', {'package': self.PACKAGE}, cfg)
+        self.assertIn('[腾讯应用宝] 示例应用', out)
+        self.assertEqual(set(opened),
+                         set(features.ANDROID_PACKAGE_SOURCE_HOSTS))
+
+        cfg['android_package_allowed_hosts'] = []
+        with patch('socket.getaddrinfo') as dns, \
+                patch('public_transport.opener') as op, \
+                self.assertLogs(features.logger, 'WARNING'):
+            out = features.run_web_tool(
+                'android_package_lookup', {'package': self.PACKAGE}, cfg)
+        self.assertIn('工具调用失败', out)
+        self.assertIn('allowlist', out)
+        dns.assert_not_called()
+        op.assert_not_called()
+
+    def test_fake_ip_scope_does_not_widen_sources(self):
+        self.assertEqual(features._package_fake_host_grants([]), frozenset())
+        self.assertEqual(features._package_fake_host_grants(['play.google.com']),
+                         frozenset({'play.google.com'}))
+        with patch('socket.getaddrinfo',
+                   return_value=addresses('198.18.0.1')), \
+                patch('public_transport.opener') as op:
+            # Default Fake-IP scope stays web_search sources only.
+            with self.assertRaisesRegex(features.FetchError,
+                                        'fake_ip_denied'):
+                features._raw_fetch(
+                    'https://sj.qq.com/',
+                    allowed_hosts=['sj.qq.com'], allow_proxy_fake_ip=True,
+                    fake_host_grants=['sj.qq.com'])
+            # Parent-domain allowlist + arbitrary subdomain never widens scope.
+            with self.assertRaisesRegex(features.FetchError,
+                                        'fake_ip_denied'):
+                features._raw_fetch(
+                    'https://evil.qq.com/', allowed_hosts=['qq.com'],
+                    allow_proxy_fake_ip=True,
+                    fake_host_grants=['evil.qq.com'],
+                    fake_host_scope=features.ANDROID_PACKAGE_SOURCE_HOSTS)
+            op.return_value.open.return_value = response(body=b'ok')
+            self.assertEqual(features._raw_fetch(
+                'https://sj.qq.com/', allowed_hosts=['sj.qq.com'],
+                allow_proxy_fake_ip=True,
+                fake_host_grants=['sj.qq.com'],
+                fake_host_scope=features.ANDROID_PACKAGE_SOURCE_HOSTS), 'ok')
+            self.assertEqual(op.call_args.kwargs['fake_host'], 'sj.qq.com')
+
+    def test_plugin_gate_allows_wildcard_only_in_group(self):
+        from plugin_core import ToolContext
+        registry = features.build_tool_registry()
+        self.assertIsNotNone(registry.get('android_package_lookup'))
+
+        def call(scene, cfg):
+            args = {'package': self.PACKAGE}
+            ctx = ToolContext(
+                cfg=cfg, scene=scene, bot_role='member',
+                member_role='member', sender='user',
+                approval=('android_package_lookup', args),
+                extras={'_tool_name': 'android_package_lookup'})
+            return registry.run('android_package_lookup', args, ctx)
+
+        base = dict(
+            web_tools_enabled=True,
+            android_package_allowed_hosts=[],
+            android_package_lookup_retries=0,
+            plugins={'web': {'enabled': True, 'allowFrom': ['*']}},
+        )
+        with self.assertLogs(features.logger, 'WARNING'):
+            group = call('group', base)
+        self.assertNotIn('无权限', group)
+        self.assertIn('工具调用失败', group)
+        self.assertIn('package lookup failed', group)
+
+        private = call('private', base)
+        self.assertIn('无权限', private)
+        self.assertFalse(private.ok)
+
+        explicit = dict(
+            base, plugins={'web': {'enabled': True, 'allowFrom': ['user']}})
+        with self.assertLogs(features.logger, 'WARNING'):
+            allowed_private = call('private', explicit)
+        self.assertNotIn('无权限', allowed_private)
+        self.assertIn('package lookup failed', allowed_private)
+
+
 class OwnerIngress(unittest.IsolatedAsyncioTestCase):
     async def test_trusted_group_role_only(self):
         bridge = object.__new__(daemon.Bridge)

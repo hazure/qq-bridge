@@ -138,6 +138,7 @@ from features import (
     relationship_note, ApiErrorLog, ApiIssueLog,
     ApiIssueEmailReporter, extract_request_id, api_fault_claim,
     DEFAULT_WEB_ALLOWED_HOSTS, DEFAULT_WEB_SEARCH_ALLOWED_HOSTS,
+    DEFAULT_ANDROID_PACKAGE_ALLOWED_HOSTS,
     SecretRedactionFilter,
     secure_state_permissions, strip_platform_tags,
     tag_untrusted, limit_memory_injection, memory_injection_stats,
@@ -439,6 +440,8 @@ DEFAULT_CONFIG: dict = {
     "memory_model_write_enabled": False,
     "web_allowed_hosts": list(DEFAULT_WEB_ALLOWED_HOSTS),
     "web_search_allowed_hosts": list(DEFAULT_WEB_SEARCH_ALLOWED_HOSTS),
+    "android_package_allowed_hosts":
+        list(DEFAULT_ANDROID_PACKAGE_ALLOWED_HOSTS),
     # Identity: memories bind to the speaker's openid (injected by
     # dispatch, never model-typed); identities.json profiles track
     # nickname history / counts / first-last seen over time, and
@@ -463,6 +466,8 @@ DEFAULT_CONFIG: dict = {
     "web_fetch_max_redirects": 3,
     "web_search_max_results": 5,
     "web_search_retries": 1,
+    "android_package_lookup_retries": 1,
+    "android_package_lookup_max_chars": 2500,
     # Group moderation: sensitive-word list + optional TinyBERT-style
     # classifier (HF model id, empty = off) + local Laya layer.  A hit
     # recalls the member's message and posts an LLM reminder.
@@ -726,6 +731,7 @@ _LIST_KEYS = ("allow_openids", "allow_group_member_openids", "block_openids",
               "api_issue_email_recipients",
               "api_issue_email_whitelist_extra",
               "web_allowed_hosts", "web_search_allowed_hosts",
+              "android_package_allowed_hosts",
               "media_allowed_hosts", "action_allowlist")
 _BOOL_KEYS = ("typing", "group_full_messages", "actions_enabled",
               "proactive_enabled", "voice_asr", "quick_commands",
@@ -784,7 +790,9 @@ _INT_KEYS = (
     "web_tool_max_rounds", "web_tool_timeout_seconds",
     "web_fetch_max_bytes", "web_fetch_max_chars",
     "web_fetch_max_redirects",
-    "web_search_max_results", "web_search_retries", "moderation_threshold",
+    "web_search_max_results", "web_search_retries",
+    "android_package_lookup_retries", "android_package_lookup_max_chars",
+    "moderation_threshold",
     "moderation_cooldown_minutes", "moderation_max_per_hour",
     "feedback_max_per_hour",
     "sticker_max_per_hour", "sticker_min_interval_s",
@@ -2698,7 +2706,10 @@ class Bridge(OutboundSender):
                 "不要一次失败就放弃，更不要反问人家是不是打错字；"
                 "换过关键词和站点仍查不到，才如实说没查到。"
                 "纯闲聊和主观感受不用查。查到的用自己的话说，"
-                "别贴大段原文，别提工具。")
+                "别贴大段原文，别提工具。群友发来 Android 包名问"
+                "是什么软件、来源或开发者时，先用 android_package_lookup "
+                "查固定应用商店资料，再结合搜索核实，不凭包名猜；"
+                "查不到就如实说。")
         if "[记住" in system:
             return ("\n" + "".join(parts)) if parts else ""
         if self.cfg.get("silence_enabled", True):
@@ -4398,9 +4409,12 @@ class Bridge(OutboundSender):
                         reply = str(
                             _message.get("content") or "").strip()
                         break
-                    if any(str((_c.get("function") or {})
-                               .get("name") or "").startswith("web_")
-                           for _c in _calls):
+                    if any(
+                            str((_c.get("function") or {}).get("name")
+                                or "") == "android_package_lookup"
+                            or str((_c.get("function") or {}).get("name")
+                                   or "").startswith("web_")
+                            for _c in _calls):
                         record["used_web_tools"] = True
                     messages.append({
                         "role": "assistant",

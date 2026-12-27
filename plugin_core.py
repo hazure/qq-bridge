@@ -198,7 +198,8 @@ class ToolRegistry:
         wildcard_ok = ('*' in allowed and (
             tool.plugin == 'feedback'
             or (ctx.scene == 'group' and tool.plugin == 'web'
-                and name in ('web_fetch', 'web_search'))))
+                and name in ('web_fetch', 'web_search',
+                             'android_package_lookup'))))
         if not wildcard_ok and ctx.sender not in allowed:
             return ToolResult(f"工具调用失败：{name} 无权限。", ok=False, tool=name)
         if (not valid_arguments(args, tool.parameters) or ctx.approval != (name, args)

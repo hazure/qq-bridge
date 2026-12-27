@@ -294,13 +294,16 @@ def capability_prompt(cfg: dict, bot_role: str = "unknown",
             "按openid认人不会串人")
     if cfg.get("web_tools_enabled", True):
         items.append(
-            "你能上网搜索和抓网页查资料（web_search/web_fetch）："
+            "你能上网搜索、抓网页和按 Android 包名查固定应用商店资料"
+            "（web_search/web_fetch/android_package_lookup）："
             "事实类问题（人物/作品/事件/数据/时间/价格/版本/新闻/"
             "链接内容等）只要你知识里没有、记不准或可能过期，"
             "就先查证再答，不凭印象编，也不要没查就说不知道；"
             "一次查不到换关键词或换站点重试，仍查不到才如实说"
             "没查到。学术问题认真答、答准，可以答长一点；"
-            "纯闲聊和主观感受不用查")
+            "纯闲聊和主观感受不用查；群友发来 Android 包名问是"
+            "什么软件、来源或开发者时先用 android_package_lookup "
+            "查询，查不到再结合搜索和备用入口核实，不凭包名猜")
     if cfg.get("feedback_tool_enabled", True):
         items.append(
             "你能用feature_feedback工具把遇到的问题、做不到的事或口述"
@@ -825,6 +828,15 @@ SEARCH_SOURCE_HOSTS = (
     "zh.moegirl.org.cn", "zh.wikipedia.org", "cn.bing.com",
     "www.baidu.com", "www.sogou.com", "html.duckduckgo.com",
 )
+# Fixed public stores for Android package-name lookup.  Each URL is
+# built from a validated package name, and Fake-IP delegation below
+# is limited to these exact hosts (never arbitrary subdomains).
+ANDROID_PACKAGE_SOURCE_HOSTS = (
+    "sj.qq.com", "app.mi.com", "play.google.com", "f-droid.org",
+)
+DEFAULT_ANDROID_PACKAGE_ALLOWED_HOSTS = ANDROID_PACKAGE_SOURCE_HOSTS
+_KNOWN_FAKE_HOST_SOURCES = (
+    frozenset(SEARCH_SOURCE_HOSTS) | frozenset(ANDROID_PACKAGE_SOURCE_HOSTS))
 UNTRUSTED_TAG_PREFIX = "[UNTRUSTED:"
 
 
@@ -3513,8 +3525,32 @@ def _search_fake_host_grants(allowed_hosts) -> frozenset:
                      if _host_allowed(host, allowed_hosts))
 
 
+def _fake_host_grants_for_scope(fake_host_grants, fake_host_scope=None) -> frozenset:
+    """Exact built-in source hosts allowed under Fake-IP for this call.
+
+    Default scope stays the six web_search source hosts so existing
+    callers cannot widen grants accidentally.  A caller may opt into
+    the fixed Android store hosts explicitly; arbitrary hosts passed
+    in the grant/scope arguments are still ignored.
+    """
+    if fake_host_scope is None:
+        scope = frozenset(SEARCH_SOURCE_HOSTS)
+    else:
+        scope = _normalized_host_set(fake_host_scope)
+    scope &= _KNOWN_FAKE_HOST_SOURCES
+    return _normalized_host_set(fake_host_grants) & scope
+
+
+def _package_fake_host_grants(allowed_hosts) -> frozenset:
+    """Exact fixed Android lookup hosts permitted under Fake-IP."""
+    if allowed_hosts is None:
+        return frozenset(ANDROID_PACKAGE_SOURCE_HOSTS)
+    return frozenset(host for host in ANDROID_PACKAGE_SOURCE_HOSTS
+                     if _host_allowed(host, allowed_hosts))
+
+
 def validate_public_url(url: str, allowed_hosts=None, *, fake_host=None,
-                        fake_host_grants=None) -> str:
+                        fake_host_grants=None, fake_host_scope=None) -> str:
     parsed = urllib.parse.urlparse(str(url or "").strip())
     if parsed.scheme not in ("http", "https"):
         raise FetchError("only http/https URLs are allowed")
@@ -3526,8 +3562,7 @@ def validate_public_url(url: str, allowed_hosts=None, *, fake_host=None,
             parsed.hostname, allowed_hosts):
         raise FetchError("host not in allowlist")
     host = parsed.hostname.strip().rstrip(".").lower()
-    grants = _normalized_host_set(fake_host_grants) & frozenset(
-        SEARCH_SOURCE_HOSTS)
+    grants = _fake_host_grants_for_scope(fake_host_grants, fake_host_scope)
     grant_fake = (isinstance(fake_host, str) and host in grants
                   and fake_host.strip().rstrip(".").lower() == host)
     if fake_host and (fake_host == _proxy_domain(parsed.hostname, allowed_hosts)
@@ -3956,16 +3991,15 @@ def web_search(query: str, *, timeout: float = 15, limit: int = 5,
 def _raw_fetch(url: str, *, timeout: float = 15,
                max_bytes: int = 512_000, allowed_hosts=None,
                allow_proxy_fake_ip: bool = False,
-               fake_host_grants=None) -> str:
+               fake_host_grants=None, fake_host_scope=None) -> str:
     host = (urllib.parse.urlparse(str(url or "").strip()).hostname
             or "").strip().rstrip(".").lower()
-    grants = (_normalized_host_set(fake_host_grants)
-              & frozenset(SEARCH_SOURCE_HOSTS))
+    grants = _fake_host_grants_for_scope(fake_host_grants, fake_host_scope)
     fake_host = (host if allow_proxy_fake_ip is True and host in grants
                  else None)
     current = validate_public_url(
         url, allowed_hosts=allowed_hosts, fake_host=fake_host,
-        fake_host_grants=grants)
+        fake_host_grants=grants, fake_host_scope=fake_host_scope)
     req = urllib.request.Request(current, headers={
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) "
                       "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -4003,6 +4037,318 @@ def _raw_fetch(url: str, *, timeout: float = 15,
             raise FetchError("timeout") from exc
         raise FetchError("connection_failed") from exc
     return decode_bytes(body, ctype)
+
+
+_ANDROID_PACKAGE_RE = re.compile(
+    r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$")
+_ANDROID_META_TAG_RE = re.compile(r"<meta\b[^>]*>", re.I | re.S)
+_ANDROID_ATTR_RE = re.compile(
+    r"""([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))""")
+_ANDROID_NEXT_DATA_RE = re.compile(
+    r"""<script\b[^>]*\bid\s*=\s*["']__NEXT_DATA__["'][^>]*>(.*?)</script>""",
+    re.I | re.S)
+
+
+def _clean_android_text(value, limit: int) -> str:
+    text = html.unescape(str(value or ""))
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if limit and len(text) > limit:
+        text = text[:limit].rstrip() + "…"
+    return text
+
+
+def _html_page_title(raw: str) -> str:
+    match = re.search(r"<title\b[^>]*>(.*?)</title>", raw or "",
+                      re.I | re.S)
+    return _clean_android_text(match.group(1), 200) if match else ""
+
+
+def _html_meta_map(raw: str) -> dict:
+    meta = {}
+    for tag in _ANDROID_META_TAG_RE.findall(raw or ""):
+        attrs = {}
+        for match in _ANDROID_ATTR_RE.finditer(tag):
+            key = match.group(1).strip().lower()
+            value = next((g for g in match.groups()[1:] if g is not None),
+                         "")
+            attrs[key] = html.unescape(value)
+        key = (attrs.get("property") or attrs.get("name")
+               or attrs.get("itemprop") or "").strip().lower()
+        value = attrs.get("content")
+        if key and value and key not in meta:
+            meta[key] = value
+    return meta
+
+
+def _first_text_field(obj: dict, keys: tuple, limit: int) -> str:
+    for key in keys:
+        value = obj.get(key)
+        if isinstance(value, str) and value.strip():
+            return _clean_android_text(value, limit)
+    return ""
+
+
+def _iter_json_objects(node):
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            yield current
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+
+
+def _tencent_package_names(obj: dict):
+    for key in ("pkg_name", "pkgName", "package_name", "packageName",
+                "apkname"):
+        value = obj.get(key)
+        if isinstance(value, str) and value.strip():
+            yield value.strip()
+    report = obj.get("report_info")
+    if isinstance(report, dict):
+        for key in ("pkgname", "pkg_name", "package_name"):
+            value = report.get(key)
+            if isinstance(value, str) and value.strip():
+                yield value.strip()
+
+
+def _parse_tencent_package_page(raw: str, package: str):
+    match = _ANDROID_NEXT_DATA_RE.search(raw or "")
+    if not match:
+        return None
+    try:
+        data = json.loads(match.group(1))
+    except Exception:
+        return None
+    target = None
+    wanted = package.lower()
+    for obj in _iter_json_objects(data):
+        if any(name.lower() == wanted
+               for name in _tencent_package_names(obj)):
+            target = obj
+            break
+    if target is None:
+        return None
+    name = _first_text_field(
+        target, ("name", "app_name", "appName", "title"), 80)
+    if not name:
+        return None
+    return {
+        "name": name,
+        "developer": _first_text_field(
+            target, ("developer", "developer_name", "dev_name"), 80),
+        "category": _first_text_field(
+            target, ("cate_name_new", "category_name", "category",
+                     "cate_name"), 60),
+        "summary": _first_text_field(
+            target, ("description", "desc", "intro", "summary"), 240),
+    }
+
+
+def _parse_xiaomi_package_page(raw: str, package: str):
+    raw = raw or ""
+    if package.lower() not in raw.lower():
+        return None
+    title = _html_page_title(raw)
+    match = re.match(r"^(.+?)\s*[-_|—]\s*小米应用商店\s*$", title)
+    if not match:
+        return None
+    name = _clean_android_text(match.group(1), 80)
+    generic = ("手机游戏应用商店", "软件商店app下载", "小米应用商店", "应用商店")
+    if not name or name in generic or any(g in name for g in generic[:2]):
+        return None
+    meta = _html_meta_map(raw)
+    summary = _clean_android_text(
+        meta.get("og:description") or meta.get("description"), 240)
+    return {"name": name, "developer": "", "category": "",
+            "summary": summary}
+
+
+def _parse_google_play_page(raw: str, package: str):
+    raw = raw or ""
+    if package.lower() not in raw.lower():
+        return None
+    title = _html_page_title(raw)
+    meta = _html_meta_map(raw)
+    name = _clean_android_text(meta.get("og:title"), 80)
+    if not name:
+        name = re.sub(
+            r"\s*[-–—|]\s*(?:Apps on Google Play|Google Play.*)$",
+            "", title, flags=re.I).strip()
+        name = _clean_android_text(name, 80)
+    else:
+        name = _clean_android_text(re.sub(
+            r"\s*[-–—|]\s*Apps on Google Play\s*$", "", name,
+            flags=re.I), 80)
+    if not name:
+        return None
+    combined = f"{title} {name}".lower()
+    if any(bad in combined for bad in ("not found", "找不到", "error 404")):
+        return None
+    if name.lower() in ("google play", "应用商店", "not found", "error"):
+        return None
+    summary = _clean_android_text(
+        meta.get("og:description") or meta.get("description"), 240)
+    return {"name": name, "developer": "", "category": "",
+            "summary": summary}
+
+
+def _parse_fdroid_package_page(raw: str, package: str):
+    raw = raw or ""
+    if package.lower() not in raw.lower():
+        return None
+    title = _html_page_title(raw)
+    if "not found" in title.lower() or "404" in title.lower():
+        return None
+    match = re.match(r"^(.+?)\s*\|\s*F-Droid\b.*$", title, re.I)
+    if not match:
+        return None
+    name = _clean_android_text(match.group(1), 80)
+    if not name or name.lower() in ("f-droid", "packages"):
+        return None
+    meta = _html_meta_map(raw)
+    summary = _clean_android_text(
+        meta.get("og:description") or meta.get("description"), 240)
+    return {"name": name, "developer": "", "category": "",
+            "summary": summary}
+
+
+def _android_package_sources(package: str) -> tuple:
+    q = urllib.parse.quote(package, safe="")
+    return (
+        ("tencent", "腾讯应用宝",
+         f"https://sj.qq.com/appdetail/{q}",
+         _parse_tencent_package_page),
+        ("xiaomi", "小米应用商店",
+         f"https://app.mi.com/details?id={q}",
+         _parse_xiaomi_package_page),
+        ("googleplay", "Google Play",
+         f"https://play.google.com/store/apps/details?id={q}&hl=zh_CN&gl=US",
+         _parse_google_play_page),
+        ("fdroid", "F-Droid",
+         f"https://f-droid.org/packages/{q}/",
+         _parse_fdroid_package_page),
+    )
+
+
+def _valid_android_package(package) -> str:
+    pkg = str(package or "").strip()
+    if (not pkg or len(pkg) > 200
+            or not _ANDROID_PACKAGE_RE.fullmatch(pkg)):
+        raise FetchError("invalid Android package name")
+    return pkg
+
+
+def android_package_lookup(package: str, *, timeout: float = 15,
+                           max_chars: int = 2500, allowed_hosts=None,
+                           allow_proxy_fake_ip: bool = False,
+                           retries: int = 1, fetcher=None) -> str:
+    """Look up an Android package name on fixed public app stores.
+
+    The package name is strictly validated before any URL is built;
+    only four built-in stores are queried in parallel with bounded
+    retries.  A 404/410 or a page that does not prove the exact
+    package name means not_found and is not retried.  All-source
+    failures raise a fixed-code summary (never the package name, URL
+    or raw exception).  Logs carry fixed source status codes only;
+    results are marked untrusted and cap length."""
+    pkg = _valid_android_package(package)
+    if allowed_hosts is None:
+        allowed_hosts = list(DEFAULT_ANDROID_PACKAGE_ALLOWED_HOSTS)
+    attempts = _search_retry_limit(retries) + 1
+    grants = _package_fake_host_grants(allowed_hosts)
+    raw_fetch = fetcher or (lambda u: _raw_fetch(
+        u, timeout=timeout, allowed_hosts=allowed_hosts,
+        allow_proxy_fake_ip=allow_proxy_fake_ip is True,
+        fake_host_grants=grants,
+        fake_host_scope=ANDROID_PACKAGE_SOURCE_HOSTS))
+    sources = _android_package_sources(pkg)
+
+    def fetch_one(spec):
+        name, _label, url, parser = spec
+        last_code = "other"
+        for attempt in range(attempts):
+            try:
+                raw = raw_fetch(url)
+            except Exception as exc:
+                last_code = _search_error_code(exc)
+                if last_code in ("http_404", "http_410"):
+                    return name, None, "not_found"
+                if attempt + 1 >= attempts:
+                    return name, None, last_code
+                continue
+            try:
+                hit = parser(raw, pkg)
+            except Exception:
+                return name, None, "parse_error"
+            if not hit:
+                return name, None, "not_found"
+            hit["url"] = url
+            hit["source"] = _label
+            return name, hit, ""
+        return name, None, last_code
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=len(sources)) as pool:
+        fetched = list(pool.map(fetch_one, sources))
+    hits, statuses = [], {}
+    for name, hit, err in fetched:
+        if hit is not None:
+            hits.append(hit)
+            statuses[name] = "found"
+        else:
+            statuses[name] = err or "not_found"
+    logger.info('android_package_lookup sources=%s matched=%d',
+                statuses, len(hits))
+    if not hits and all(code != "not_found" for code in statuses.values()):
+        logger.warning('android_package_lookup failed sources=%s', statuses)
+        detail = "; ".join(
+            f"{name}={_search_error_label(code)}[{code}]"
+            for name, code in statuses.items())
+        raise FetchError(
+            f"package lookup failed (sources={statuses}; {detail})")
+    labels = {name: label for name, label, _url, _parser in sources}
+    if not hits:
+        logger.warning('android_package_lookup no match sources=%s',
+                       statuses)
+    lines = [WEB_UNTRUSTED_NOTE, f"Android 包名：{pkg}"]
+    if hits:
+        lines.append(f"在 {len(hits)} 个固定来源查到：")
+        for hit in hits:
+            block = [f"- [{hit['source']}] {hit['name']}"]
+            if hit.get("developer"):
+                block.append(f"  开发者：{hit['developer']}")
+            if hit.get("category"):
+                block.append(f"  分类：{hit['category']}")
+            if hit.get("summary"):
+                block.append(f"  简介：{hit['summary']}")
+            block.append(f"  链接：{hit['url']}")
+            lines.append("\n".join(block))
+    else:
+        lines.append("未在固定应用商店来源查到该包名"
+                     "（可能未收录、地区限制或来源暂时不可用）。")
+    missing = [(name, code) for name, code in statuses.items()
+               if code != "found"]
+    if missing:
+        def status_text(code):
+            if code == "not_found":
+                return "未收录[not_found]"
+            return f"{_search_error_label(code)}[{code}]"
+        lines.append("未命中/失败来源：" + "；".join(
+            f"{labels[name]}={status_text(code)}"
+            for name, code in missing))
+    q = urllib.parse.quote(pkg, safe="")
+    lines.append(
+        "备用查询入口（手动核实；外部站点内容同样不可信）：\n"
+        f"- Google Play：https://play.google.com/store/apps/details?id={q}\n"
+        f"- APKPure：https://apkpure.com/search?q={q}\n"
+        f"- APKMirror：https://www.apkmirror.com/?s={q}\n"
+        f"- APKCombo：https://apkcombo.com/search/{q}\n"
+        f"- 酷安：https://www.coolapk.com/apk/{q}")
+    return trim_tool_result("\n".join(lines), max_chars)
 
 
 WEB_TOOLS = [
@@ -4053,6 +4399,29 @@ WEB_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "android_package_lookup",
+            "description": "根据 Android 包名（applicationId，如 com.example.app）"
+                           "查询应用名称、开发者、分类与简介。群友发来 Android "
+                           "包名问这是什么软件、来源或开发者时先用它精确查询；"
+                           "查询腾讯应用宝、小米应用商店、Google Play、F-Droid "
+                           "四个固定商店来源，未收录或部分来源失败会返回固定"
+                           "原因与备用查询链接。查不到再结合 web_search 与备用"
+                           "链接核实，绝不凭包名字形猜测应用身份。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "package": {
+                        "type": "string",
+                        "description": "完整 Android 包名，至少两段点分，如 com.example.app",
+                    },
+                },
+                "required": ["package"],
+            },
+        },
+    },
 ]
 
 
@@ -4093,6 +4462,9 @@ def run_web_tool(name: str, arguments: dict, cfg: dict, *, trace=None) -> str:
     search_allowed = cfg.get("web_search_allowed_hosts")
     if search_allowed is None:
         search_allowed = list(DEFAULT_WEB_SEARCH_ALLOWED_HOSTS)
+    package_allowed = cfg.get("android_package_allowed_hosts")
+    if package_allowed is None:
+        package_allowed = list(DEFAULT_ANDROID_PACKAGE_ALLOWED_HOSTS)
     try:
         if name == "web_fetch":
             return web_fetch(
@@ -4111,9 +4483,17 @@ def run_web_tool(name: str, arguments: dict, cfg: dict, *, trace=None) -> str:
                 allow_proxy_fake_ip=(
                     cfg.get("web_allow_proxy_fake_ip", False) is True),
                 retries=cfg.get("web_search_retries", 1))
+        if name == "android_package_lookup":
+            return android_package_lookup(
+                str(arguments.get("package") or ""), timeout=timeout,
+                max_chars=int(cfg.get("android_package_lookup_max_chars", 2500)),
+                allowed_hosts=package_allowed,
+                allow_proxy_fake_ip=(
+                    cfg.get("web_allow_proxy_fake_ip", False) is True),
+                retries=cfg.get("android_package_lookup_retries", 1))
         return f"未知工具：{name}"
     except FetchError as exc:
-        if name in ('web_fetch', 'web_search'):
+        if name in ('web_fetch', 'web_search', 'android_package_lookup'):
             logger.warning('%s rejected: %s', name, exc)
         return f"工具调用失败：{exc}"
     except Exception as exc:
@@ -4122,6 +4502,10 @@ def run_web_tool(name: str, arguments: dict, cfg: dict, *, trace=None) -> str:
         if name == 'web_search':
             logger.warning('web_search failed: %s', type(exc).__name__)
             return '工具调用失败：搜索暂时不可用'
+        if name == 'android_package_lookup':
+            logger.warning('android_package_lookup failed: %s',
+                           type(exc).__name__)
+            return '工具调用失败：包名查询暂时不可用'
         return f"工具调用失败：{exc}"
 
 
@@ -7199,9 +7583,10 @@ def natural_tool_definitions(cfg: dict, bot_role: str = "unknown",
 
     Deliberately narrow: local feedback may be offered naturally so a
     spoken feature request can be recorded into Problem.md; web_search
-    is offered when the web plugin policy authorizes this sender/scene
-    (wildcard only in group chats).  web_fetch stays explicit /tool
-    only so the model cannot invent URLs and fetch them unprompted.
+    and android_package_lookup are offered when the web plugin policy
+    authorizes this sender/scene (wildcard only in group chats).
+    web_fetch stays explicit /tool only so the model cannot invent URLs
+    and fetch them unprompted.
     Role, enabled switch, plugin policy, sender allowlist and argument
     schema are still re-checked by the registry gate.
     """
@@ -7228,7 +7613,7 @@ def natural_tool_definitions(cfg: dict, bot_role: str = "unknown",
         if name == "feature_feedback":
             if sender_ok(feedback_allowed, wildcard_any_scene=True):
                 out.append(definition)
-        elif name == "web_search":
+        elif name in ("web_search", "android_package_lookup"):
             if sender_ok(web_allowed):
                 out.append(definition)
     return out
