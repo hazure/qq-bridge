@@ -1086,6 +1086,14 @@ class WorkOrderLifecycleTests(unittest.TestCase):
                     "qq-bridge:runtime_traceback",
                     "openchamber:service_inactive",
                 ],
+                "file": {
+                    "rotated": True,
+                    "rotation_count": 3,
+                    "index_signatures": 2,
+                    "archive_present": True,
+                    "detail": "不应出现在简报中的原始内容",
+                    "path": "/home/hazure/qq-bridge/logs/daemon.log",
+                },
             },
         }
         fields = json.loads(autonomy_check.health_summary(payload))
@@ -1098,11 +1106,26 @@ class WorkOrderLifecycleTests(unittest.TestCase):
                 "qq-bridge:runtime_traceback",
                 "openchamber:service_inactive",
             ],
+            "file": {
+                "rotated": True,
+                "rotation_count": 3,
+                "index_signatures": 2,
+                "archive_present": True,
+            },
         })
+        summary = autonomy_check.health_summary(payload)
+        self.assertNotIn("不应出现在简报中的原始内容", summary)
+        self.assertNotIn("/home/hazure/qq-bridge/logs/daemon.log", summary)
         defaults = json.loads(autonomy_check.health_summary({}))
         self.assertEqual(defaults["工单状态"], {
             "open": 0, "pending_resolution": 0, "resolved": 0,
             "unresolved": 0, "unresolved_signatures": [],
+            "file": {
+                "rotated": False,
+                "rotation_count": 0,
+                "index_signatures": 0,
+                "archive_present": False,
+            },
         })
 
 

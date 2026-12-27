@@ -174,6 +174,10 @@ def health_summary(latest: dict) -> str:
         work_order_summary.get("counts")
         if isinstance(work_order_summary.get("counts"), dict) else {}
     )
+    work_order_file = (
+        work_order_summary.get("file")
+        if isinstance(work_order_summary.get("file"), dict) else {}
+    )
     fields = {
         "守护状态": str(latest.get("status") or "unknown"),
         "守护报告时间": stamp(float(latest.get("at") or 0)),
@@ -211,6 +215,15 @@ def health_summary(latest: dict) -> str:
             "unresolved": int(work_order_summary.get("unresolved", 0) or 0),
             "unresolved_signatures": list(
                 work_order_summary.get("unresolved_signatures") or []),
+            "file": {
+                "rotated": bool(work_order_file.get("rotated", False)),
+                "rotation_count": int(
+                    work_order_file.get("rotation_count", 0) or 0),
+                "index_signatures": int(
+                    work_order_file.get("index_signatures", 0) or 0),
+                "archive_present": bool(
+                    work_order_file.get("archive_present", False)),
+            },
         },
         "警告": warnings,
         "本次自动修补数": actions,
