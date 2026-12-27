@@ -683,6 +683,103 @@ class DeployOpsTests(unittest.TestCase):
                       cli_report["warnings"])
         self.assertNotIn("203.0.113.9", out.getvalue())
 
+    def test_cleanup_stale_git_locks_requires_confirm_and_safety_gates(self):
+        home = Path(self.tmp.name) / "home-cleanup"
+        home.mkdir()
+        global_cfg = home / ".gitconfig"
+        original = (
+            "[http]\n"
+            "\tcurloptResolve = github.com:443:203.0.113.9\n")
+        global_cfg.write_text(original, encoding="utf-8")
+        lock = home / ".gitconfig.lock"
+        lock.write_text("", encoding="utf-8")
+        now = time.time()
+        os.utime(lock, (now - 3600, now - 3600))
+        git("config", "--local", "http.curloptResolve",
+            "github.com:443:203.0.113.9", cwd=self.project)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / deploy_mod.EDGE_CACHE_NAME).write_text(json.dumps({
+            "at": now - 60, "ips": ["203.0.113.9"],
+        }), encoding="utf-8")
+        env = {"HOME": str(home),
+               "XDG_CONFIG_HOME": str(home / ".config")}
+        with mock.patch.dict(os.environ, env, clear=False):
+            refused = deploy_mod.cleanup_stale_git_locks(
+                self.project, self.state_dir, now=now,
+                active_git=False, confirm=False)
+            self.assertEqual(refused["state"], "refused")
+            self.assertEqual(refused["reason"], "confirmation_required")
+            self.assertTrue(lock.exists())
+            active = deploy_mod.cleanup_stale_git_locks(
+                self.project, self.state_dir, now=now,
+                active_git=True, confirm=True)
+            self.assertEqual(active["reason"], "active_git_process")
+            self.assertTrue(lock.exists())
+            young = deploy_mod.cleanup_stale_git_locks(
+                self.project, self.state_dir, now=now,
+                active_git=False, min_age_s=7200, confirm=True)
+            self.assertEqual(young["reason"], "lock_too_young")
+            self.assertTrue(lock.exists())
+            cleaned = deploy_mod.cleanup_stale_git_locks(
+                self.project, self.state_dir, now=now,
+                active_git=False, confirm=True)
+        self.assertEqual(cleaned["state"], "cleaned")
+        self.assertEqual(cleaned["removed"], 1)
+        self.assertEqual(cleaned["reason"], "")
+        self.assertFalse(lock.exists())
+        self.assertEqual(global_cfg.read_text(encoding="utf-8"), original)
+        self.assertNotIn("stale_global_gitconfig_lock",
+                         cleaned["warnings_after"])
+        self.assertNotIn("resolve_update_blocked_by_lock",
+                         cleaned["warnings_after"])
+        self.assertTrue(cleaned["matches_edge_cache"])
+        for secret in ("203.0.113.9", "github.com:443"):
+            self.assertNotIn(secret, json.dumps(cleaned, ensure_ascii=False))
+        # A second cleanup is a safe no-op.
+        with mock.patch.dict(os.environ, env, clear=False):
+            noop = deploy_mod.cleanup_stale_git_locks(
+                self.project, self.state_dir, now=now,
+                active_git=False, confirm=True)
+        self.assertEqual(noop["state"], "noop")
+        self.assertEqual(noop["reason"], "no_stale_lock")
+
+    def test_cleanup_stale_git_locks_cli_requires_confirm(self):
+        home = Path(self.tmp.name) / "home-cleanup-cli"
+        home.mkdir()
+        (home / ".gitconfig").write_text(
+            "[http]\n\tcurloptResolve = github.com:443:203.0.113.9\n",
+            encoding="utf-8")
+        lock = home / ".gitconfig.lock"
+        lock.write_text("", encoding="utf-8")
+        old = time.time() - 3600
+        os.utime(lock, (old, old))
+        env = {"HOME": str(home),
+               "XDG_CONFIG_HOME": str(home / ".config")}
+        base_args = [
+            "--project-dir", str(self.project),
+            "--state-dir", str(self.state_dir),
+            "--cleanup-stale-git-locks",
+        ]
+        with mock.patch.dict(os.environ, env, clear=False), \
+             mock.patch.object(deploy_mod, "_active_git_process",
+                               return_value=False):
+            out = io.StringIO()
+            with mock.patch.object(sys, "stdout", out):
+                rc = deploy_mod.main(base_args)
+            self.assertEqual(rc, 1)
+            payload = json.loads(out.getvalue())
+            self.assertEqual(payload["reason"], "confirmation_required")
+            self.assertTrue(lock.exists())
+            out = io.StringIO()
+            with mock.patch.object(sys, "stdout", out):
+                rc = deploy_mod.main(base_args + ["--confirm-cleanup"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(out.getvalue())
+            self.assertEqual(payload["state"], "cleaned")
+            self.assertEqual(payload["removed"], 1)
+            self.assertFalse(lock.exists())
+            self.assertNotIn("203.0.113.9", out.getvalue())
+
     def test_brief_exposes_git_config_summary(self):
         ops = Path(self.tmp.name) / "brief-ops"
         ops.mkdir()
