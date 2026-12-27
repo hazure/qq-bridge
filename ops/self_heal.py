@@ -786,6 +786,7 @@ def _load_state(path: Path) -> dict:
     state.setdefault("streaks", {})
     state.setdefault("log_offsets", {})
     state.setdefault("work_orders", {})
+    state.setdefault("work_order_lifecycle", {})
     state.setdefault("gateway_window", {"events": [], "pending_since": None, "alerted": False})
     state.setdefault("search_window", {"events": [], "alerted_sources": [], "full_alerted": False})
     state.setdefault("plugin_window", {"events": [], "alerted_categories": []})
@@ -1093,16 +1094,25 @@ def _normalize_work_order_entry(value: object, now: float) -> dict | None:
     }
 
 
-def _normalize_work_orders(raw: object, now: float) -> dict[str, dict]:
+def _normalize_work_orders(lifecycle: object, legacy: object,
+                           now: float) -> dict[str, dict]:
     entries: dict[str, dict] = {}
-    if not isinstance(raw, dict):
-        return entries
-    for signature, value in raw.items():
-        if not isinstance(signature, str) or not _WORK_ORDER_SIGNATURE_RE.fullmatch(signature):
-            continue
-        entry = _normalize_work_order_entry(value, now)
-        if entry is not None:
-            entries[signature] = entry
+    if isinstance(lifecycle, dict):
+        for signature, value in lifecycle.items():
+            if not isinstance(signature, str) or not _WORK_ORDER_SIGNATURE_RE.fullmatch(signature):
+                continue
+            entry = _normalize_work_order_entry(value, now)
+            if entry is not None:
+                entries[signature] = entry
+    if isinstance(legacy, dict):
+        for signature, value in legacy.items():
+            if (not isinstance(signature, str)
+                    or not _WORK_ORDER_SIGNATURE_RE.fullmatch(signature)
+                    or signature in entries):
+                continue
+            entry = _normalize_work_order_entry(value, now)
+            if entry is not None:
+                entries[signature] = entry
     return entries
 
 
@@ -1131,7 +1141,8 @@ def _update_work_orders(issues: list[dict], state: dict, now: float) -> list[dic
     metadata (timestamps, counts, fixed status/severity) is stored; no raw
     log lines, identifiers or user text are kept.
     """
-    entries = _normalize_work_orders(state.get("work_orders"), now)
+    entries = _normalize_work_orders(
+        state.get("work_order_lifecycle"), state.get("work_orders"), now)
     orders: list[dict] = []
     active: set[str] = set()
     for issue in issues:
@@ -1204,12 +1215,19 @@ def _update_work_orders(issues: list[dict], state: dict, now: float) -> list[dic
             resolved_at = _float_value(entry.get("resolved_at"), 0.0)
             if resolved_at and now - resolved_at > WORK_ORDER_RETENTION_SECONDS:
                 del entries[signature]
-    state["work_orders"] = entries
+    state["work_order_lifecycle"] = entries
+    # Keep the legacy signature -> last-emitted epoch map for rollback safety.
+    state["work_orders"] = {
+        signature: entry["last_emitted_at"]
+        for signature, entry in entries.items()
+        if entry.get("last_emitted_at", 0.0) > 0
+    }
     return orders
 
 
-def _summarize_work_orders(raw: object, now: float) -> dict:
-    entries = _normalize_work_orders(raw, now)
+def _summarize_work_orders(state: dict, now: float) -> dict:
+    entries = _normalize_work_orders(
+        state.get("work_order_lifecycle"), state.get("work_orders"), now)
     counts = {"open": 0, "pending_resolution": 0, "resolved": 0}
     unresolved: list[str] = []
     for signature in sorted(entries):
@@ -1268,7 +1286,7 @@ def run(args: argparse.Namespace) -> dict:
         if not plan:
             plan.append({"step": "no_op", "detail": "healthy; observe again in 60s"})
         orders = [] if args.dry_run else _update_work_orders(issues, state, now)
-        work_order_summary = _summarize_work_orders(state.get("work_orders"), now)
+        work_order_summary = _summarize_work_orders(state, now)
         failed_actions = [a for a in actions if a.get("executed") and not a.get("ok")]
         blocked_actions = [a for a in actions if not a.get("executed")]
         if failed_actions or blocked_actions:

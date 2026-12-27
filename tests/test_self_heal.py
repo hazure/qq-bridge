@@ -646,7 +646,7 @@ class WorkOrderLifecycleTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.project = Path(self.tmp.name)
-        self.state = {"work_orders": {}}
+        self.state = {"work_orders": {}, "work_order_lifecycle": {}}
         self.issue = self_heal._issue(
             "qq-bridge", "runtime_traceback", "warning", False,
             "新增日志中检测到 1 条 traceback/critical，待代码复核")
@@ -677,7 +677,7 @@ class WorkOrderLifecycleTests(unittest.TestCase):
             [(o["event"], o["status"]) for o in orders],
             [("pending_resolution", "pending_resolution")])
         summary = self_heal._summarize_work_orders(
-            self.state["work_orders"], BASE + 361)
+            self.state, BASE + 361)
         self.assertEqual(summary["unresolved"], 1)
         self.assertEqual(summary["counts"], {
             "open": 0, "pending_resolution": 1, "resolved": 0})
@@ -689,7 +689,7 @@ class WorkOrderLifecycleTests(unittest.TestCase):
             [(o["event"], o["status"]) for o in orders],
             [("resolved", "resolved")])
         summary = self_heal._summarize_work_orders(
-            self.state["work_orders"], BASE + 481)
+            self.state, BASE + 481)
         self.assertEqual(summary["counts"], {
             "open": 0, "pending_resolution": 0, "resolved": 1})
         self.assertEqual(summary["unresolved"], 0)
@@ -700,7 +700,7 @@ class WorkOrderLifecycleTests(unittest.TestCase):
         dumped = json.dumps(self.state, ensure_ascii=False)
         self.assertNotIn("新增日志", dumped)
         self.assertNotIn("traceback/critical", dumped)
-        entry = self.state["work_orders"]["qq-bridge:runtime_traceback"]
+        entry = self.state["work_order_lifecycle"]["qq-bridge:runtime_traceback"]
         self.assertTrue(
             set(entry) <= self_heal._WORK_ORDER_ENTRY_KEYS)
 
@@ -712,10 +712,10 @@ class WorkOrderLifecycleTests(unittest.TestCase):
         self.assertEqual(
             [(o["event"], o["status"]) for o in orders],
             [("reopened", "open")])
-        entry = self.state["work_orders"]["qq-bridge:runtime_traceback"]
+        entry = self.state["work_order_lifecycle"]["qq-bridge:runtime_traceback"]
         self.assertEqual(entry["healthy_samples"], 0)
         summary = self_heal._summarize_work_orders(
-            self.state["work_orders"], BASE + 360)
+            self.state, BASE + 360)
         self.assertEqual(summary["unresolved"], 1)
         self.assertEqual(summary["counts"]["open"], 1)
         # Needs a fresh run of confirmations before resolving.
@@ -734,13 +734,17 @@ class WorkOrderLifecycleTests(unittest.TestCase):
         self.assertEqual(
             [(o["event"], o["status"]) for o in orders],
             [("pending_resolution", "pending_resolution")])
-        entry = legacy["work_orders"]["qq-bridge:runtime_traceback"]
+        entry = legacy["work_order_lifecycle"]["qq-bridge:runtime_traceback"]
         self.assertIsInstance(entry, dict)
         self.assertEqual(entry["status"], "pending_resolution")
+        # Legacy numeric map stays readable for rollback compatibility.
+        self.assertIsInstance(legacy["work_orders"]["qq-bridge:runtime_traceback"],
+                              float)
         # Invalid/legacy malformed signatures are dropped on normalization.
         self.assertNotIn("bad-signature", legacy["work_orders"])
         self.assertNotIn("qq-bridge:runtime_traceback:extra",
                          legacy["work_orders"])
+        self.assertNotIn("bad-signature", legacy["work_order_lifecycle"])
         self.assertEqual(self.update([], BASE + 60, state=legacy), [])
         self.assertEqual(self.update([], BASE + 120, state=legacy),
                          [{"service": "qq-bridge", "code": "runtime_traceback",
@@ -753,7 +757,8 @@ class WorkOrderLifecycleTests(unittest.TestCase):
         later = BASE + 120 + self_heal.WORK_ORDER_RETENTION_SECONDS + 1
         self.assertEqual(self.update([], later, state=legacy), [])
         self.assertEqual(legacy["work_orders"], {})
-        summary = self_heal._summarize_work_orders(legacy["work_orders"], later)
+        self.assertEqual(legacy["work_order_lifecycle"], {})
+        summary = self_heal._summarize_work_orders(legacy, later)
         self.assertEqual(summary["unresolved"], 0)
 
     def test_run_report_unresolved_count_matches_work_order_file(self):
@@ -796,9 +801,12 @@ class WorkOrderLifecycleTests(unittest.TestCase):
         persisted_state = json.loads(
             (state_dir / "guardian_state.json").read_text())
         self.assertNotIn("新增日志", json.dumps(
-            persisted_state["work_orders"], ensure_ascii=False))
+            persisted_state["work_order_lifecycle"], ensure_ascii=False))
         self.assertNotIn("traceback/critical", json.dumps(
-            persisted_state["work_orders"], ensure_ascii=False))
+            persisted_state["work_order_lifecycle"], ensure_ascii=False))
+        self.assertIsInstance(
+            persisted_state["work_orders"]["qq-bridge:runtime_traceback"],
+            float)
 
     def test_health_summary_exposes_work_order_summary(self):
         payload = {
