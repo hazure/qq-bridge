@@ -214,6 +214,8 @@ def build_brief(kind: str, previous_review: float, now: float, state: dict) -> s
     if deploy_state:
         fetch_alert = deploy_state.get("fetch_alert")
         fetch_alert = fetch_alert if isinstance(fetch_alert, dict) else {}
+        ops_sync = deploy_state.get("ops_sync")
+        ops_sync = ops_sync if isinstance(ops_sync, dict) else {}
         lines.append("- 自动部署状态：" + json.dumps({
             "last_result": deploy_state.get("last_result"),
             "deployed_sha": str(deploy_state.get("deployed_sha") or "")[:12],
@@ -231,6 +233,15 @@ def build_brief(kind: str, previous_review: float, now: float, state: dict) -> s
                 "alerted_at": fetch_alert.get("alerted_at"),
                 "recovered_at": fetch_alert.get("recovered_at"),
             } if fetch_alert else None,
+            "ops_sync": {
+                "state": ops_sync.get("state"),
+                "changed": ops_sync.get("changed", 0),
+                "files": ops_sync.get("files"),
+                "drift_detected": ops_sync.get("drift_detected"),
+                "source_digest": ops_sync.get("source_digest"),
+                "installed_digest": ops_sync.get("installed_digest"),
+                "error": ops_sync.get("error"),
+            } if ops_sync else None,
         }, ensure_ascii=False))
     lines.append("- 所有报告和持久文件：" + "；".join(file_meta(path) for path in REPORT_FILES))
     open_items = open_problems()

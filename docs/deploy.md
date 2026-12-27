@@ -34,3 +34,21 @@ GitHub 的 `github.com` 解析地址在当前网络可能不可达；`deploy.py`
 - `last_success_check_at`：最近一次成功 fetch 的时间戳；
 - `last_error`：仅保存固定分类（如 `timeout`、`network`、`dns`、`auth`、`tls`、`not_found`、`missing_remote_ref`、`fetch_failed`），不保存原始边缘 IP、URL 或 stderr 细节；
 - `fetch_alert`：`state` 在 `ok`/`watching`/`alerted`/`recovered` 之间流转，连续失败达到阈值（默认 3 次）时进入 `alerted` 且仅在首次升级时写 `alerted_at`，后续失败只累加计数；成功 fetch 后清零并记录 `recovered_at`/`recovered_from`，下一次新失败重新开始计数。告警状态会出现在自治巡检简报的自动部署状态中，`deploy_history.jsonl` 也记录脱敏后的 `fetch_failures` 与 `fetch_alert` 状态。
+
+## ops 运行副本自同步与漂移收敛
+
+systemd 的 `qq-bridge-autodeploy.service`、`qq-bridge-guardian.service` 与 `qq-bridge-autonomy.service` 执行 `/home/hazure/.local/lib/qq-bridge-ops/*.py`，该副本不会随 `/home/hazure/qq-bridge` 的 fast-forward 自动变化。`deploy.py` 在每次成功 fetch 后的 `idle`、`baseline_synced` 与 `deployed` 路径都会调用 `sync_ops_runtime()`：
+
+- 从线上仓库 `ops/{deploy,self_heal,autonomy_check,autonomy_dispatch}.py` 读取源码，逐个做内存语法编译校验；
+- 与安装副本按文件比对，若全部一致则记录 `ops_sync.state=synced`，不写磁盘；
+- 若存在缺失或哈希漂移，则临时文件 + `fsync` + 原子替换写入，权限 `0755`，写后重新读取校验字节一致，记录 `state=updated`、`changed` 数量与脱敏摘要 `source_digest`/`installed_digest`（不含文件内容或原始路径）；
+- 任一写入/校验失败会从内存备份回滚全部文件，记录 `state=rolled_back` 与固定 `error` 分类（`write_failed`/`verify_failed`），不会把部署本身判为失败，但会出现在 `deploy_state.json`、`deploy_history.jsonl` 与自治巡检简报的 `ops_sync` 字段中供后续巡检发现；
+- `ops_sync.state=missing_source` 或 `sync_failed` 同样不会阻断业务部署。
+
+首次从旧副本引导或手动核对可运行：
+
+```bash
+python3 /home/hazure/qq-bridge/ops/deploy.py --sync-ops-only
+```
+
+该命令只持有部署锁、同步 ops 副本并更新 `deploy_state.json` 的 `ops_sync`，不会修改线上业务文件或重启服务；`updated`/`synced` 退出 0，其他状态退出 1。
