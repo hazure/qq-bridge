@@ -6,6 +6,7 @@ import asyncio
 import base64
 import fcntl
 import hashlib
+import io
 import json
 import logging
 import os
@@ -675,6 +676,164 @@ class TestSDKLogRedaction(unittest.TestCase):
         self.assertIn("/{id}", formatted)
         self.assertIsNone(rec.exc_info)
         self.assertIn("RuntimeError", rec.exc_text)
+
+    def test_sdk_submodule_payloads_and_fields_redacted(self):
+        group = self.GROUP
+        cases = [
+            (
+                "qqbot_agent_sdk.websocket",
+                "[bot] Failed to parse JSON: "
+                "'{\"content\":\"SECRET-BODY\",\"openid\":\"SECRET-OPENID\"}'",
+                ("SECRET-BODY", "SECRET-OPENID"),
+                ("Failed to parse JSON", "{payload_redacted}"),
+            ),
+            (
+                "qqbot_agent_sdk.websocket",
+                "[bot] WebSocket connected to "
+                "wss://gateway.example/ws?access_token=SECRET-TOKEN",
+                ("gateway.example", "SECRET-TOKEN", "wss://"),
+                ("WebSocket connected to", "{url}"),
+            ),
+            (
+                "qqbot_agent_sdk.websocket",
+                "[bot] Ready, session_id=SECRET-SESSION seq=7",
+                ("SECRET-SESSION",),
+                ("session_id={id}", "seq=7"),
+            ),
+            (
+                "qqbot_agent_sdk.audio",
+                "[bot] STT success: 'SECRET-TRANSCRIPT'",
+                ("SECRET-TRANSCRIPT",),
+                ("STT success:", "{transcript_redacted}"),
+            ),
+            (
+                "qqbot_agent_sdk.audio",
+                "[bot] audio_data size=12 ext='silk' "
+                "first_20_bytes=b'SECRET-BYTES'",
+                ("SECRET-BYTES",),
+                ("size=12", "ext='silk'", "first_20_bytes={redacted}"),
+            ),
+            (
+                "qqbot_agent_sdk.media_loader",
+                "[bot] Chunked upload start: file=SECRET-FILE.txt "
+                "size=42 type=1",
+                ("SECRET-FILE",),
+                ("file={id}", "size=42", "type=1"),
+            ),
+            (
+                "qqbot_agent_sdk.media_loader",
+                "[bot] Prepared: upload_id=SECRET-UPLOAD-1 "
+                "block_size=1024 parts=3",
+                ("SECRET-UPLOAD-1",),
+                ("upload_id={id}", "block_size=1024", "parts=3"),
+            ),
+            (
+                "qqbot_agent_sdk.media_loader",
+                "[bot] PUT Part 1/2: 200 OK ETag='SECRET-ETAG'",
+                ("SECRET-ETAG",),
+                ("200 OK", "ETag={id}"),
+            ),
+            (
+                "qqbot_agent_sdk.approval",
+                "[bot] Sending approval request to group:SECRET-CHAT "
+                "(session=SECRET-SESSION)",
+                ("SECRET-CHAT", "SECRET-SESSION"),
+                ("group:{id}", "session={id}"),
+            ),
+            (
+                "qqbot_agent_sdk.onboard",
+                "Onboard completed after 1.0s (1 attempts): "
+                "bot_appid=1234567890 user_openid=SECRET-OPENID",
+                ("1234567890", "SECRET-OPENID"),
+                ("bot_appid={id}", "user_openid={id}"),
+            ),
+            (
+                "qqbot_agent_sdk.onboard",
+                "[bot] Poll failed (attempt 2): [11001] SECRET-RESPONSE",
+                ("SECRET-RESPONSE",),
+                ("Poll failed (attempt 2): [11001]", "{message_redacted}"),
+            ),
+            (
+                "qqbot_agent_sdk.utils",
+                "parse_qq_timestamp: failed to parse 'SECRET-RAW', "
+                "falling back to now()",
+                ("SECRET-RAW",),
+                ("{value_redacted}", "falling back to now()"),
+            ),
+            (
+                "qqbot_agent_sdk.api_client",
+                f"QQ Bot API error [400] /v2/groups/{group}/messages: "
+                "{'message': 'SECRET-BODY'}",
+                (group, "SECRET-BODY"),
+                ("QQ Bot API error [400]", "/v2/groups/{id}/messages",
+                 "{payload_redacted}"),
+            ),
+            (
+                "qqbot_agent_sdk.api_client",
+                "API GET /v2/users/123456/messages: status=200 "
+                "request_id=12345678-1234-1234-1234-123456789012",
+                ("123456", "12345678-1234-1234-1234-123456789012"),
+                ("/v2/users/{id}/messages", "status=200",
+                 "request_id={id}"),
+            ),
+        ]
+        flt = daemon._SDKLogRedactionFilter()
+        for name, raw, absent, present in cases:
+            with self.subTest(name=name, raw=raw):
+                rec = self._record(raw, level=logging.INFO, name=name)
+                self.assertTrue(flt.filter(rec))
+                out = rec.getMessage()
+                for leaked in absent:
+                    self.assertNotIn(leaked, out)
+                for expected in present:
+                    self.assertIn(expected, out)
+
+    def test_sdk_log_capture_across_submodules(self):
+        stream = io.StringIO()
+        handler = logging.StreamHandler(stream)
+        handler.setLevel(logging.DEBUG)
+        handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+        handler.addFilter(daemon._SDKLogRedactionFilter())
+        samples = [
+            ("audit_websocket",
+             "[bot] Failed to parse JSON: 'SECRET-BODY'", logging.WARNING),
+            ("audit_audio",
+             "[bot] STT success: 'SECRET-TRANSCRIPT'", logging.DEBUG),
+            ("audit_media_loader",
+             "[bot] Prepared: upload_id=SECRET-UPLOAD block_size=1024",
+             logging.INFO),
+            ("audit_approval",
+             "[bot] Sending approval request to group:SECRET-CHAT",
+             logging.INFO),
+            ("audit_onboard",
+             "Onboard completed after 1.0s (1 attempts): "
+             "bot_appid=1234567890 user_openid=SECRET-OPENID",
+             logging.INFO),
+            ("audit_api_client",
+             f"API GET /v2/groups/{self.GROUP}/messages: status=503",
+             logging.ERROR),
+        ]
+        loggers = []
+        try:
+            for mod, raw, level in samples:
+                lg = logging.getLogger(f"qqbot_agent_sdk.{mod}")
+                lg.setLevel(logging.DEBUG)
+                lg.propagate = False
+                lg.addHandler(handler)
+                loggers.append(lg)
+                lg.log(level, raw)
+        finally:
+            for lg in loggers:
+                lg.removeHandler(handler)
+        out = stream.getvalue()
+        for leaked in (
+                "SECRET-BODY", "SECRET-TRANSCRIPT", "SECRET-UPLOAD",
+                "SECRET-CHAT", "1234567890", "SECRET-OPENID", self.GROUP):
+            self.assertNotIn(leaked, out)
+        for expected in (
+                "Failed to parse JSON", "STT success", "upload_id={id}",
+                "group:{id}", "bot_appid={id}", "status=503", "/{id}"):
+            self.assertIn(expected, out)
 
     def test_non_sdk_logger_untouched(self):
         raw = f"bridge log {self.GROUP} {self.MEMBER}"

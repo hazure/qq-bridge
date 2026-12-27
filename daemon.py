@@ -232,33 +232,80 @@ logger = logging.getLogger("qq-bridge")
 _SDK_LOGGER_PREFIX = "qqbot_agent_sdk"
 _SDK_QUIET_EXPECTED = contextvars.ContextVar(
     "qq_bridge_sdk_quiet_expected", default=False)
-_SDK_URL_RE = re.compile(r"https?://[^\s'\"<>]+")
+_SDK_URL_RE = re.compile(
+    r"(?:https?|wss?)://[^\s'\"<>]+", re.IGNORECASE)
 _SDK_QUERY_RE = re.compile(r"\?[A-Za-z0-9_=&%.,:/+\-]+")
 _SDK_CREDENTIAL_RE = re.compile(
     r"(?i)\b(access_token|token|secret|password|passwd|api_key|apikey|"
     r"authorization|app_secret|client_secret)=([^\s&,'\"\);]+)")
 _SDK_BEARER_RE = re.compile(r"(?i)\b(QQBot|Bearer)\s+[A-Za-z0-9._~+/=-]+")
 _SDK_PATH_ID_RE = re.compile(r"/[A-Za-z0-9_-]{16,}")
+_SDK_SHORT_PATH_ID_RE = re.compile(r"/\d{4,}(?=/|[^0-9A-Za-z_]|$)")
 _SDK_HEX_RE = re.compile(r"\b[A-Fa-f0-9]{20,}\b")
+_SDK_UUID_RE = re.compile(
+    r"\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-"
+    r"[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b")
 _SDK_TOKEN_ID_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{16,}"
     r"(?![A-Za-z0-9_])")
+_SDK_ID_FIELD_RE = re.compile(
+    r"(?i)\b(bot_appid|user_openid|openid|session_key|session_id|"
+    r"session|task_id|upload_id|msg_id|chat_id|trace_id|filename|"
+    r"file_name|etag)(['\"]?\s*[=:]\s*)"
+    r"(\"[^\"]*\"|'[^']*'|[^\s,;)\]}]+)")
+_SDK_FILE_FIELD_RE = re.compile(
+    r"(?i)\b(file)(\s*=\s*)"
+    r"(\"[^\"]*\"|'[^']*'|[^\s,;)\]}]+)")
+_SDK_CONTENT_FIELD_RE = re.compile(
+    r"(?i)\b(content|message|text|transcript|payload|raw|body)"
+    r"(['\"]?\s*[=:]\s*)"
+    r"(\"[^\"]*\"|'[^']*'|[^\s,;)\]}]+)")
+_SDK_CHAT_TARGET_RE = re.compile(
+    r"(?i)\b(to (?:group|c2c|user|channel):)([^\s)]+)")
+_SDK_PAYLOAD_PATTERNS = (
+    (re.compile(r"(Failed to parse JSON:).*", re.DOTALL),
+     r"\1 {payload_redacted}"),
+    (re.compile(r"(STT success:).*", re.DOTALL),
+     r"\1 {transcript_redacted}"),
+    (re.compile(r"(first_20_bytes=).*", re.DOTALL),
+     r"\1{redacted}"),
+    (re.compile(
+        r"(QQ Bot (?:token response missing access_token|"
+        r"gateway response missing url):).*", re.DOTALL),
+     r"\1 {payload_redacted}"),
+    (re.compile(r"(QQ Bot API error \[\d{3}\] /[^\s:]*:).*", re.DOTALL),
+     r"\1 {payload_redacted}"),
+    (re.compile(r"(Poll failed \(attempt \d+\): \[\d+\]).*", re.DOTALL),
+     r"\1 {message_redacted}"),
+    (re.compile(
+        r"(parse_qq_timestamp: failed to parse ).*?"
+        r"(, falling back to now\(\)$)"),
+     r"\1{value_redacted}\2"),
+)
 _SDK_QUIET_EXPECTED_RE = re.compile(
     r"status=403\b|\[403\]|\b11253\b|permission denied|"
     r"无接口访问权限|\bForbidden\b", re.IGNORECASE)
 
 
 def _redact_sdk_log_text(text: str) -> str:
-    """Mask SDK URLs, credentials and identifier-shaped path segments."""
+    """Mask SDK URLs, credentials, identifiers and raw payload content."""
     safe = str(text or "")
+    for pattern, replacement in _SDK_PAYLOAD_PATTERNS:
+        safe = pattern.sub(replacement, safe)
     safe = _SDK_URL_RE.sub("{url}", safe)
     safe = _SDK_QUERY_RE.sub("?{query}", safe)
     safe = _SDK_CREDENTIAL_RE.sub(r"\1={redacted}", safe)
     safe = _SDK_BEARER_RE.sub(
         lambda m: f"{m.group(1)} " + "{redacted}", safe)
     safe = _SDK_PATH_ID_RE.sub("/{id}", safe)
+    safe = _SDK_SHORT_PATH_ID_RE.sub("/{id}", safe)
+    safe = _SDK_UUID_RE.sub("{id}", safe)
     safe = _SDK_HEX_RE.sub("{id}", safe)
     safe = _SDK_TOKEN_ID_RE.sub("{id}", safe)
+    safe = _SDK_ID_FIELD_RE.sub(r"\1\2{id}", safe)
+    safe = _SDK_FILE_FIELD_RE.sub(r"\1\2{id}", safe)
+    safe = _SDK_CONTENT_FIELD_RE.sub(r"\1\2{redacted}", safe)
+    safe = _SDK_CHAT_TARGET_RE.sub(r"\1{id}", safe)
     return safe
 
 

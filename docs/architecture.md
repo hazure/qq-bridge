@@ -87,6 +87,6 @@ QQ 事件 → 解析成 event(record) → 判定链 pre_judge → 决策 → 生
 - 注释写为什么，不写是什么；命名统一 event/ctx/ToolResult；公开边界（插件/工具/API）带类型注解
 - 运维会改的阈值/频率/开关/别名/敏感词/提示词进 config，代码只留默认值；只出现一次的常量不抽配置
 - 插件失败隔离：加载/调用异常记日志降级跳过，不拖垮回复链
-- SDK logger 输出统一由 `_SDKLogRedactionFilter` 脱敏路径标识/URL/凭据，只有成员/角色探测的预期 403/11253 上下文降级为 DEBUG，其他失败保持 ERROR；扩展 SDK 日志调用不得绕过 `setup_logging()` 安装的过滤器
+- SDK logger 输出统一由 `_SDKLogRedactionFilter` 脱敏路径标识/URL/凭据，只有成员/角色探测的预期 403/11253 上下文降级为 DEBUG，其他失败保持 ERROR；扩展 SDK 日志调用不得绕过 `setup_logging()` 安装的过滤器。审计覆盖 `qqbot_agent_sdk` 全部模块（`api_client`、`websocket`、`audio`、`media_loader`、`attachment`、`approval`、`onboard`、`session_store`、`utils`、`event_parser`）：除 `https`/`wss` URL 与查询串、`QQBot`/`Bearer` 凭据、长路径标识、UUID/长 hex/token、短数字路径段外，还会将原始 JSON 帧、语音转写/原始音频片段、上传文件名/upload_id/ETag/task_id/session_id/openid/bot_appid、会话目标与 API 异常响应体替换为固定占位（`{url}`/`{query}`/`{id}`/`{redacted}`/`{payload_redacted}`/`{transcript_redacted}` 等），保留操作名、状态码、计数与固定错误分类
 - 改判定/工具先跑 `bash test.sh` 与回放（tests/replay.py），误触发率不涨才合并
 - 回放基线按 backend 分键（`tests/fixtures/replay_baseline.json` 的 `backends`）：CI 门禁覆盖 `rules_only`；`torch` 后端回放需在带 Laya 权重的环境手动执行 `python3 tests/replay.py --backend torch` 并单独维护基线，未接入 CI
