@@ -23,3 +23,7 @@ QQ 桥的生产代码分支是 `production`，线上运行目录为 `/home/hazur
 - 仅允许 fast-forward，不做破坏性覆盖；拒绝 force push。
 - 只提交代码/文档/测试，不提交 `state/`、日志、`Problem.md`、`.env` 或本地技能目录。
 - 自动部署的记录不包含用户消息、openid 或凭据。
+
+## 网络连通性容错
+
+GitHub 的 `github.com` 解析地址在当前网络可能不可达；`deploy.py` 会通过可达的 GitHub API 元数据发现并探测可用 HTTPS edge IP，缓存到 `github_edge_cache.json`，并在 fetch 成功时同步更新仓库/全局 git 的 `http.curloptResolve`，供后续 git push/fetch 复用。若缓存失效会自动重新探测，单次 fetch 失败会记录到 `deploy_state.json` 而不阻塞下一次定时检查。
