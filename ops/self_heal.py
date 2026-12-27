@@ -1478,7 +1478,7 @@ def _persist_work_order_events(state_dir: Path, orders: list[dict],
         if parsed is not None:
             signature, entry = parsed
             signatures[signature] = entry
-    if rotated or written or index_existed:
+    if rotated or written or index_existed or index.get("signatures"):
         index["version"] = 1
         if rotated or written:
             index["updated_at"] = now
