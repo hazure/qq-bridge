@@ -47,6 +47,16 @@ GitHub 的 `github.com` 解析地址在当前网络可能不可达；`deploy.py`
 
 诊断结果写入 `deploy_state.json` 的 `git_config` 字段，历史行只附带 `git_config_warnings` 警告码列表，自治巡检简报的自动部署状态中同步展示同一脱敏摘要。实际 fetch 仍通过 `git -c http.curloptResolve=...` 逐次覆盖，避免受陈旧全局锁/旧 IP 影响。
 
+`self_heal.py` 会读取 `deploy_state.json` 中的 `git_config.warnings`，对上述锁相关白名单警告码（`stale_*`、`active_*`、`resolve_update_blocked_by_lock`）做去重告警与恢复通知：首次出现时在 `latest.json` 的 `warnings` 追加一条固定文案，持续存在不重复告警；警告消失后追加一条恢复提示并清零，之后再次出现重新告警。未知警告码不会进入状态/日志；`deploy_state.json` 暂时缺失或旧版不含 `git_config` 时保持既有告警状态、不误报恢复。告警状态只保存固定警告码列表与时间戳。
+
+如需人工清理陈旧锁，可在确认当前无活跃 `git` 进程后显式执行（默认拒绝，必须再次加 `--confirm-cleanup`）：
+
+```bash
+python3 /home/hazure/qq-bridge/ops/deploy.py --cleanup-stale-git-locks --confirm-cleanup
+```
+
+该命令再次运行只读自检：仅在无活跃 `git` 进程、所有锁文件年龄均不小于 600 秒时才删除锁文件，绝不改写 `gitconfig`/仓库配置；清理后复检锁已消失且阻塞警告解除，返回固定状态（`cleaned`/`noop`/`refused`/`failed`）与脱敏原因码（如 `confirmation_required`、`active_git_process`、`lock_too_young`、`delete_failed`），不输出路径、IP 或配置值。它不会由 timer 自动调用。
+
 ## ops 运行副本自同步与漂移收敛
 
 systemd 的 `qq-bridge-autodeploy.service`、`qq-bridge-guardian.service` 与 `qq-bridge-autonomy.service` 执行 `/home/hazure/.local/lib/qq-bridge-ops/*.py`，该副本不会随 `/home/hazure/qq-bridge` 的 fast-forward 自动变化。`deploy.py` 在每次成功 fetch 后的 `idle`、`baseline_synced` 与 `deployed` 路径都会调用 `sync_ops_runtime()`：

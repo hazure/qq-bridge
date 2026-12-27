@@ -479,6 +479,100 @@ def git_config_health(project: Path, state_dir: Path | None = None,
     }
 
 
+GIT_LOCK_CLEANUP_MIN_AGE_SECONDS = 600
+
+
+def _existing_git_lock_files(project: Path) -> list[Path]:
+    locks: list[Path] = []
+    for path in _global_git_config_paths():
+        lock = path.with_name(path.name + ".lock")
+        if lock.exists():
+            locks.append(lock)
+    local_lock = _local_git_config_path(project)
+    local_lock = local_lock.with_name(local_lock.name + ".lock")
+    if local_lock.exists():
+        locks.append(local_lock)
+    return locks
+
+
+def cleanup_stale_git_locks(project: Path, state_dir: Path | None = None, *,
+                            now: float | None = None,
+                            active_git: bool | None = None,
+                            min_age_s: float =
+                            GIT_LOCK_CLEANUP_MIN_AGE_SECONDS,
+                            confirm: bool = False) -> dict:
+    """Explicit, opt-in removal of verified stale git config lock files.
+
+    Never runs automatically and requires confirm=True. Refuses while any
+    git process is active or any lock is younger than min_age_s. Only lock
+    files are ever removed; git config files are never rewritten. Returns
+    only fixed classifications/booleans, never paths, IPs or config values.
+    """
+    stamp_now = time.time() if now is None else float(now)
+    report = git_config_health(
+        project, state_dir, now=stamp_now, active_git=active_git)
+    warnings_before = list(report.get("warnings") or [])
+    result = {
+        "action": "cleanup_stale_git_locks",
+        "confirmed": bool(confirm),
+        "state": "refused",
+        "reason": "",
+        "removed": 0,
+        "min_age_s": int(max(0.0, float(min_age_s))),
+        "warnings_before": warnings_before,
+        "warnings_after": warnings_before,
+        "matches_edge_cache": report.get("matches_edge_cache"),
+    }
+    if not confirm:
+        result["reason"] = "confirmation_required"
+        return result
+    if report.get("git_process_active"):
+        result["reason"] = "active_git_process"
+        return result
+    locks = _existing_git_lock_files(Path(project))
+    if not locks:
+        result["state"] = "noop"
+        result["reason"] = "no_stale_lock"
+        return result
+    ages = [_age_seconds(lock, stamp_now) for lock in locks]
+    if any(age is None for age in ages):
+        result["reason"] = "lock_age_unknown"
+        return result
+    if any(float(age) < float(min_age_s) for age in ages):
+        result["reason"] = "lock_too_young"
+        return result
+    removed = 0
+    delete_failed = False
+    for lock in locks:
+        try:
+            lock.unlink()
+            removed += 1
+        except FileNotFoundError:
+            continue
+        except OSError:
+            delete_failed = True
+    after = git_config_health(
+        project, state_dir, now=stamp_now, active_git=False)
+    result["removed"] = removed
+    result["warnings_after"] = list(after.get("warnings") or [])
+    result["matches_edge_cache"] = after.get("matches_edge_cache")
+    if delete_failed:
+        result["state"] = "failed"
+        result["reason"] = "delete_failed"
+    elif after.get("global_lock") or after.get("local_lock"):
+        result["state"] = "failed"
+        result["reason"] = "lock_still_present"
+    elif any(code in result["warnings_after"] for code in (
+            "stale_global_gitconfig_lock", "stale_local_gitconfig_lock",
+            "resolve_update_blocked_by_lock")):
+        result["state"] = "failed"
+        result["reason"] = "config_still_blocked"
+    else:
+        result["state"] = "cleaned"
+        result["reason"] = ""
+    return result
+
+
 def git(project: Path, args: list[str], *, timeout: float = GIT_TIMEOUT,
         config: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
     cmd = ["git", "-C", str(project)]
@@ -1079,6 +1173,8 @@ def main(argv: list[str] | None = None) -> int:
                             str(DEFAULT_OPS_INSTALL_DIR)))
     parser.add_argument("--sync-ops-only", action="store_true")
     parser.add_argument("--diagnose-git-config", action="store_true")
+    parser.add_argument("--cleanup-stale-git-locks", action="store_true")
+    parser.add_argument("--confirm-cleanup", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--fetch-timeout", type=float, default=8.0)
     parser.add_argument("--wait-seconds", type=float,
@@ -1109,6 +1205,11 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(
             git_config_health(project, state_dir), ensure_ascii=False))
         return 0
+    if args.cleanup_stale_git_locks:
+        result = cleanup_stale_git_locks(
+            project, state_dir, confirm=args.confirm_cleanup)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result.get("state") in ("cleaned", "noop") else 1
     if args.dry_run:
         fetched, err = fetch_branch(project, args.remote, args.branch,
                                     args.fetch_timeout, state_dir=state_dir)

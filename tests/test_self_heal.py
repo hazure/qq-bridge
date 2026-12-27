@@ -642,6 +642,126 @@ class VisionWindowTests(unittest.TestCase):
         self.assertEqual(notices, [])
 
 
+class GitConfigAlertTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "ops-state"
+        self.state_dir.mkdir(parents=True)
+        self.state = {}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write_deploy_state(self, payload):
+        (self.state_dir / "deploy_state.json").write_text(
+            json.dumps(payload), encoding="utf-8")
+
+    def test_stale_lock_alerts_once_and_recovers_once(self):
+        self.write_deploy_state({"git_config": {
+            "warnings": [
+                "stale_global_gitconfig_lock",
+                "resolve_update_blocked_by_lock",
+            ],
+            "global_lock": True,
+        }})
+        metrics, notices = self_heal._update_git_config_alerts(
+            self.state, self.state_dir, BASE)
+        self.assertEqual(
+            [(n["type"], n["code"]) for n in notices],
+            [("git_config_alert", "resolve_update_blocked_by_lock"),
+             ("git_config_alert", "stale_global_gitconfig_lock")])
+        self.assertTrue(metrics["alerted"])
+        self.assertEqual(metrics["warnings"], [
+            "resolve_update_blocked_by_lock",
+            "stale_global_gitconfig_lock"])
+        self.assertEqual(self.state["git_config_alerts"]["active"], [
+            "resolve_update_blocked_by_lock",
+            "stale_global_gitconfig_lock"])
+        # Persistent warning is deduplicated on subsequent samples.
+        _, notices = self_heal._update_git_config_alerts(
+            self.state, self.state_dir, BASE + 60)
+        self.assertEqual(notices, [])
+        # One warning clearing emits recovery for only that code.
+        self.write_deploy_state({"git_config": {
+            "warnings": ["resolve_update_blocked_by_lock"],
+        }})
+        _, notices = self_heal._update_git_config_alerts(
+            self.state, self.state_dir, BASE + 120)
+        self.assertEqual(
+            [(n["type"], n["code"]) for n in notices],
+            [("git_config_recovered", "stale_global_gitconfig_lock")])
+        # Full recovery clears state and alerts again if the lock returns.
+        self.write_deploy_state({"git_config": {"warnings": []}})
+        _, notices = self_heal._update_git_config_alerts(
+            self.state, self.state_dir, BASE + 180)
+        self.assertEqual(
+            [(n["type"], n["code"]) for n in notices],
+            [("git_config_recovered", "resolve_update_blocked_by_lock")])
+        self.assertEqual(self.state["git_config_alerts"]["active"], [])
+        self.write_deploy_state({"git_config": {
+            "warnings": ["stale_local_gitconfig_lock"],
+        }})
+        _, notices = self_heal._update_git_config_alerts(
+            self.state, self.state_dir, BASE + 240)
+        self.assertEqual(
+            [(n["type"], n["code"]) for n in notices],
+            [("git_config_alert", "stale_local_gitconfig_lock")])
+
+    def test_unknown_warnings_ignored_and_missing_state_preserves_active(self):
+        self.write_deploy_state({"git_config": {"warnings": [
+            "stale_global_gitconfig_lock",
+            "unexpected_raw_thing",
+            "github.com:443:203.0.113.9",
+        ]}})
+        metrics, notices = self_heal._update_git_config_alerts(
+            self.state, self.state_dir, BASE)
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(metrics["warnings"], ["stale_global_gitconfig_lock"])
+        dumped = json.dumps(self.state, ensure_ascii=False)
+        self.assertNotIn("unexpected_raw_thing", dumped)
+        self.assertNotIn("203.0.113.9", dumped)
+        # Missing deploy_state or git_config must not fake a recovery.
+        (self.state_dir / "deploy_state.json").unlink()
+        metrics, notices = self_heal._update_git_config_alerts(
+            self.state, self.state_dir, BASE + 60)
+        self.assertEqual(notices, [])
+        self.assertFalse(metrics["available"])
+        self.assertEqual(metrics["warnings"], ["stale_global_gitconfig_lock"])
+        self.write_deploy_state({"last_result": "idle"})
+        metrics, notices = self_heal._update_git_config_alerts(
+            self.state, self.state_dir, BASE + 120)
+        self.assertEqual(notices, [])
+        self.assertEqual(self.state["git_config_alerts"]["active"],
+                         ["stale_global_gitconfig_lock"])
+
+    def test_observe_emits_deduped_and_recovery_warnings(self):
+        self.write_deploy_state({"git_config": {
+            "warnings": ["stale_global_gitconfig_lock"],
+        }})
+        project = Path(self.tmp.name) / "project"
+        project.mkdir()
+        state = self_heal._load_state(self.state_dir / "missing.json")
+        inactive = {"active": False, "state": "inactive", "pid": 0}
+        with mock.patch.object(self_heal, "_unit", return_value=inactive), \
+             mock.patch.object(self_heal, "_scan_journal",
+                               return_value={"error": 0, "retry": 0}):
+            _, observation, warnings = self_heal._observe(
+                project, state, BASE, self.state_dir)
+            alert = "git 配置告警：stale_global_gitconfig_lock（只读自检，未自动删除锁）"
+            self.assertIn(alert, warnings)
+            self.assertTrue(
+                observation["deploy"]["git_config"]["alerted"])
+            _, _, warnings = self_heal._observe(
+                project, state, BASE + 60, self.state_dir)
+            self.assertNotIn(alert, warnings)
+            self.write_deploy_state({"git_config": {"warnings": []}})
+            _, observation, warnings = self_heal._observe(
+                project, state, BASE + 120, self.state_dir)
+        self.assertIn(
+            "git 配置告警已恢复：stale_global_gitconfig_lock", warnings)
+        self.assertFalse(observation["deploy"]["git_config"]["alerted"])
+
+
 class WorkOrderLifecycleTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

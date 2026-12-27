@@ -107,6 +107,14 @@ _VISION_EVENT_RE = re.compile(
     r"\bvision_event stage=(?:call|parse) "
     r"category=([a-z0-9_]{1,32})\b"
 )
+GIT_CONFIG_ALERT_CODES = (
+    "stale_global_gitconfig_lock",
+    "stale_local_gitconfig_lock",
+    "resolve_update_blocked_by_lock",
+    "active_global_gitconfig_lock",
+    "active_local_gitconfig_lock",
+)
+_GIT_CONFIG_ALERT_CODES = frozenset(GIT_CONFIG_ALERT_CODES)
 LOG_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 
 
@@ -710,6 +718,59 @@ def _update_vision_window(state: dict, now: float) -> tuple[dict, list[dict]]:
     return metrics, notices
 
 
+def _update_git_config_alerts(state: dict, state_dir: Path | None,
+                              now: float) -> tuple[dict, list[dict]]:
+    """Dedupe fixed git-config lock warnings from deploy_state.json.
+
+    Only whitelisted fixed warning codes are kept; raw config values, IPs,
+    hostnames and paths are never read into the report or state.
+    """
+    record = state.get("git_config_alerts")
+    if not isinstance(record, dict):
+        record = {}
+    raw_previous = record.get("active")
+    previous = {
+        code for code in (raw_previous if isinstance(raw_previous, list) else [])
+        if isinstance(code, str) and code in _GIT_CONFIG_ALERT_CODES
+    }
+    deploy_state = None
+    if state_dir is not None:
+        deploy_state = _safe_read_json(Path(state_dir) / "deploy_state.json")
+    git_config = (deploy_state.get("git_config")
+                  if isinstance(deploy_state, dict) else None)
+    if not isinstance(git_config, dict):
+        active = sorted(previous)
+        state["git_config_alerts"] = {"active": active,
+                                      "updated_at": float(now)}
+        metrics = {
+            "available": False,
+            "warnings": active,
+            "alerted_codes": active,
+            "alerted": bool(active),
+        }
+        return metrics, []
+    raw_warnings = git_config.get("warnings")
+    warnings = sorted({
+        code for code in (raw_warnings if isinstance(raw_warnings, list) else [])
+        if isinstance(code, str) and code in _GIT_CONFIG_ALERT_CODES
+    })
+    current = set(warnings)
+    notices: list[dict] = []
+    for code in sorted(current - previous):
+        notices.append({"type": "git_config_alert", "code": code})
+    for code in sorted(previous - current):
+        notices.append({"type": "git_config_recovered", "code": code})
+    state["git_config_alerts"] = {"active": warnings,
+                                  "updated_at": float(now)}
+    metrics = {
+        "available": True,
+        "warnings": warnings,
+        "alerted_codes": warnings,
+        "alerted": bool(warnings),
+    }
+    return metrics, notices
+
+
 def _scan_logs(project: Path, state: dict, now: float | None = None) -> tuple[dict, dict]:
     offsets = state.setdefault("log_offsets", {})
     counts = {key: 0 for key in LOG_PATTERNS}
@@ -791,6 +852,7 @@ def _load_state(path: Path) -> dict:
     state.setdefault("search_window", {"events": [], "alerted_sources": [], "full_alerted": False})
     state.setdefault("plugin_window", {"events": [], "alerted_categories": []})
     state.setdefault("vision_window", {"events": [], "alerted_categories": []})
+    state.setdefault("git_config_alerts", {"active": [], "updated_at": 0})
     return state
 
 
@@ -799,7 +861,8 @@ def _issue(service: str, code: str, severity: str, repairable: bool, detail: str
             "repairable": repairable, "detail": detail}
 
 
-def _observe(project: Path, state: dict, now: float) -> tuple[list[dict], dict, list[str]]:
+def _observe(project: Path, state: dict, now: float,
+             state_dir: Path | None = None) -> tuple[list[dict], dict, list[str]]:
     issues: list[dict] = []
     warnings: list[str] = []
     bridge_unit = _unit("qq-bridge.service")
@@ -946,6 +1009,15 @@ def _observe(project: Path, state: dict, now: float) -> tuple[list[dict], dict, 
             )
         elif kind == "vision_recovered":
             warnings.append(f"视觉接口失败已恢复：{notice['category']} 类")
+    git_config_metrics, git_config_notices = (
+        _update_git_config_alerts(state, state_dir, now))
+    for notice in git_config_notices:
+        kind = notice.get("type")
+        if kind == "git_config_alert":
+            warnings.append(
+                f"git 配置告警：{notice['code']}（只读自检，未自动删除锁）")
+        elif kind == "git_config_recovered":
+            warnings.append(f"git 配置告警已恢复：{notice['code']}")
     journal_counts = _scan_journal(now, state)
     severe_logs = log_counts["traceback"] + log_counts["critical"]
     if severe_logs:
@@ -974,6 +1046,7 @@ def _observe(project: Path, state: dict, now: float) -> tuple[list[dict], dict, 
         "logs": {"files": log_counts, "journal": journal_counts,
                  "web_search": search_metrics, "plugins": plugin_metrics,
                  "vision": vision_metrics},
+        "deploy": {"git_config": git_config_metrics},
     }
     return issues, observation, warnings
 
@@ -1258,7 +1331,8 @@ def run(args: argparse.Namespace) -> dict:
             return {"status": "skipped", "reason": "previous_run_active"}
         now = time.time()
         state = _load_state(state_dir / "guardian_state.json")
-        issues, observation, warnings = _observe(project, state, now)
+        issues, observation, warnings = _observe(
+            project, state, now, state_dir)
         if not args.dry_run:
             state["last_run"] = now
         plan = []
