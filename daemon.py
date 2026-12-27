@@ -462,6 +462,7 @@ DEFAULT_CONFIG: dict = {
     "web_fetch_max_chars": 4000,
     "web_fetch_max_redirects": 3,
     "web_search_max_results": 5,
+    "web_search_retries": 1,
     # Group moderation: sensitive-word list + optional TinyBERT-style
     # classifier (HF model id, empty = off) + local Laya layer.  A hit
     # recalls the member's message and posts an LLM reminder.
@@ -783,7 +784,7 @@ _INT_KEYS = (
     "web_tool_max_rounds", "web_tool_timeout_seconds",
     "web_fetch_max_bytes", "web_fetch_max_chars",
     "web_fetch_max_redirects",
-    "web_search_max_results", "moderation_threshold",
+    "web_search_max_results", "web_search_retries", "moderation_threshold",
     "moderation_cooldown_minutes", "moderation_max_per_hour",
     "feedback_max_per_hour",
     "sticker_max_per_hour", "sticker_min_interval_s",

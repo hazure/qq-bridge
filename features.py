@@ -818,6 +818,13 @@ DEFAULT_WEB_SEARCH_ALLOWED_HOSTS = (
     "moegirl.org.cn", "wikipedia.org", "bing.com", "baidu.com",
     "sogou.com", "duckduckgo.com",
 )
+# Exact hosts of the built-in search sources.  Fake-IP delegation for
+# web_search is limited to these names; parent-domain allowlist entries
+# never widen web_fetch or arbitrary subdomains.
+SEARCH_SOURCE_HOSTS = (
+    "zh.moegirl.org.cn", "zh.wikipedia.org", "cn.bing.com",
+    "www.baidu.com", "www.sogou.com", "html.duckduckgo.com",
+)
 UNTRUSTED_TAG_PREFIX = "[UNTRUSTED:"
 
 
@@ -3481,7 +3488,33 @@ def _proxy_domain(host, allowed_hosts):
                        for x in allowed_hosts) else None
 
 
-def validate_public_url(url: str, allowed_hosts=None, *, fake_host=None) -> str:
+def _normalized_host_set(hosts) -> frozenset:
+    if isinstance(hosts, (str, bytes)) or hosts is None:
+        return frozenset()
+    try:
+        items = list(hosts)
+    except TypeError:
+        return frozenset()
+    out = set()
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        host = item.strip().rstrip(".").lower()
+        if host:
+            out.add(host)
+    return frozenset(out)
+
+
+def _search_fake_host_grants(allowed_hosts) -> frozenset:
+    """Exact fixed search-source hosts permitted under Fake-IP."""
+    if allowed_hosts is None:
+        return frozenset(SEARCH_SOURCE_HOSTS)
+    return frozenset(host for host in SEARCH_SOURCE_HOSTS
+                     if _host_allowed(host, allowed_hosts))
+
+
+def validate_public_url(url: str, allowed_hosts=None, *, fake_host=None,
+                        fake_host_grants=None) -> str:
     parsed = urllib.parse.urlparse(str(url or "").strip())
     if parsed.scheme not in ("http", "https"):
         raise FetchError("only http/https URLs are allowed")
@@ -3492,7 +3525,13 @@ def validate_public_url(url: str, allowed_hosts=None, *, fake_host=None) -> str:
     if allowed_hosts is not None and not _host_allowed(
             parsed.hostname, allowed_hosts):
         raise FetchError("host not in allowlist")
-    if fake_host and fake_host == _proxy_domain(parsed.hostname, allowed_hosts):
+    host = parsed.hostname.strip().rstrip(".").lower()
+    grants = _normalized_host_set(fake_host_grants) & frozenset(
+        SEARCH_SOURCE_HOSTS)
+    grant_fake = (isinstance(fake_host, str) and host in grants
+                  and fake_host.strip().rstrip(".").lower() == host)
+    if fake_host and (fake_host == _proxy_domain(parsed.hostname, allowed_hosts)
+                      or grant_fake):
         valid = _host_is_public(parsed.hostname, fake_host=fake_host)
     else:
         valid = _host_is_public(parsed.hostname)
@@ -3754,34 +3793,120 @@ def _search_sources(query: str) -> list:
     ]
 
 
+def _search_retry_limit(retries) -> int:
+    try:
+        value = int(retries)
+    except (TypeError, ValueError):
+        return 1
+    return max(0, min(3, value))
+
+
+def _search_error_code(exc) -> str:
+    """Map an exception to a fixed, log-safe code (never raw text)."""
+    if isinstance(exc, urllib.error.HTTPError):
+        code = getattr(exc, "code", None)
+        return (f"http_{code}" if isinstance(code, int)
+                and 100 <= code <= 599 else "http_error")
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, public_transport.DestinationError):
+        text = str(reason).strip().lower()
+    else:
+        text = str(exc or "").strip().lower()
+    match = re.match(r"^http\s+(\d{3})\b", text)
+    if match:
+        code = int(match.group(1))
+        if 100 <= code <= 599:
+            return f"http_{code}"
+        return "http_error"
+    if (isinstance(exc, TimeoutError) or isinstance(reason, TimeoutError)
+            or text == "timeout" or "timed out" in text
+            or "timeout" in text):
+        return "timeout"
+    if "fake_ip_denied" in text:
+        return "fake_ip_denied"
+    if "host not in allowlist" in text:
+        return "allowlist"
+    if "dns_resolve_failed" in text:
+        return "dns_resolve_failed"
+    if ("non-public destination" in text
+            or "does not resolve to a public" in text):
+        return "non_public"
+    if "too many redirects" in text:
+        return "redirect_limit"
+    if text == "connection_failed" or "connection failed" in text:
+        return "connection_failed"
+    if isinstance(exc, (ConnectionError, OSError)):
+        return "connection_failed"
+    return "other"
+
+
+def _search_error_label(code: str) -> str:
+    labels = {
+        "fake_ip_denied": "代理 Fake-IP 解析被拒（检查 web_allow_proxy_fake_ip）",
+        "allowlist": "域名不在搜索白名单",
+        "dns_resolve_failed": "DNS 解析失败",
+        "non_public": "非公网地址被拒",
+        "timeout": "超时",
+        "connection_failed": "连接失败",
+        "http_error": "HTTP 请求失败",
+        "redirect_limit": "超过重定向上限",
+        "parse_error": "结果解析失败",
+        "empty": "无结果",
+        "other": "未知错误",
+    }
+    code = str(code or "other")
+    if code in labels:
+        return labels[code]
+    if code.startswith("http_") and code[5:].isdigit():
+        return f"HTTP {code[5:]} 失败"
+    return labels["other"]
+
+
 def web_search(query: str, *, timeout: float = 15, limit: int = 5,
                max_chars: int = 3000, fetcher=None,
-               allowed_hosts=None) -> str:
+               allowed_hosts=None, allow_proxy_fake_ip: bool = False,
+               retries: int = 1) -> str:
     """Keyless multi-source search, Chinese sources first.
 
     Moegirl + Chinese Wikipedia APIs, cn.bing, Baidu, Sogou and
     DuckDuckGo are queried in parallel, merged, deduped and ranked
     by query-term relevance — a single engine's junk for obscure
     Chinese names (the 三咲泉 incident) no longer poisons the reply.
-    Log counts only; never record query text or result titles."""
+    Failed sources are retried (default once), and final errors only
+    expose fixed per-source codes/labels.  Log counts/reasons only;
+    never record query text, URLs, raw exceptions or result titles."""
     query = str(query or "").strip()[:200]
     if not query:
         raise FetchError("empty query")
+    attempts = _search_retry_limit(retries) + 1
+    grants = _search_fake_host_grants(allowed_hosts)
     raw_fetch = fetcher or (lambda u: _raw_fetch(
-        u, timeout=timeout, allowed_hosts=allowed_hosts))
+        u, timeout=timeout, allowed_hosts=allowed_hosts,
+        allow_proxy_fake_ip=allow_proxy_fake_ip is True,
+        fake_host_grants=grants))
     per_source = max(3, int(limit))
 
     def fetch_one(spec):
         name, url, kind, base = spec
+        last_code = "other"
+        raw = None
+        for attempt in range(attempts):
+            try:
+                raw = raw_fetch(url)
+                break
+            except Exception as exc:
+                last_code = _search_error_code(exc)
+                if attempt + 1 >= attempts:
+                    return name, [], last_code
         try:
-            raw = raw_fetch(url)
-            results = (parse_mediawiki_results(raw, name, base,
-                                               per_source)
+            results = (parse_mediawiki_results(raw, name, base, per_source)
                        if kind == "mediawiki"
                        else parse_search_results(raw, name, per_source))
-            return name, results, ""
-        except Exception as exc:
-            return name, [], str(exc)[:120]
+        except Exception:
+            return name, [], "parse_error"
+        if not results:
+            return name, [], "empty"
+        return name, results, ""
 
     from concurrent.futures import ThreadPoolExecutor
     sources = _search_sources(query)
@@ -3790,9 +3915,16 @@ def web_search(query: str, *, timeout: float = 15, limit: int = 5,
 
     terms = _query_terms(query)
     merged, seen = [], set()
-    counts = {}
+    counts, reasons = {}, {}
     for name, results, err in fetched:
-        counts[name] = len(results) if not err else 'error'
+        if not err:
+            counts[name] = len(results)
+        elif err == "empty":
+            counts[name] = 0
+            reasons[name] = err
+        else:
+            counts[name] = "error"
+            reasons[name] = err
         for r in results:
             key = re.sub(r"[?#].*$", "", r["url"]).rstrip("/").lower()
             title_key = re.sub(r"\s+", "", r["title"].lower())
@@ -3808,7 +3940,12 @@ def web_search(query: str, *, timeout: float = 15, limit: int = 5,
     results = (relevant or merged)[:max(1, int(limit))]
     logger.info('web_search sources=%s returned=%d', counts, len(results))
     if not results:
-        raise FetchError(f"search failed (sources={counts})")
+        logger.warning('web_search failed sources=%s reasons=%s',
+                       counts, reasons)
+        detail = "; ".join(
+            f"{name}={_search_error_label(code)}[{code}]"
+            for name, code in reasons.items()) or "无结果"
+        raise FetchError(f"search failed (sources={counts}; {detail})")
     lines = [WEB_UNTRUSTED_NOTE, f"搜索「{query}」的结果："]
     for i, r in enumerate(results, 1):
         lines.append(f"{i}. [{r['source']}] {r['title']}\n   {r['url']}"
@@ -3817,17 +3954,54 @@ def web_search(query: str, *, timeout: float = 15, limit: int = 5,
 
 
 def _raw_fetch(url: str, *, timeout: float = 15,
-               max_bytes: int = 512_000, allowed_hosts=None) -> str:
-    current = validate_public_url(url, allowed_hosts=allowed_hosts)
+               max_bytes: int = 512_000, allowed_hosts=None,
+               allow_proxy_fake_ip: bool = False,
+               fake_host_grants=None) -> str:
+    host = (urllib.parse.urlparse(str(url or "").strip()).hostname
+            or "").strip().rstrip(".").lower()
+    grants = (_normalized_host_set(fake_host_grants)
+              & frozenset(SEARCH_SOURCE_HOSTS))
+    fake_host = (host if allow_proxy_fake_ip is True and host in grants
+                 else None)
+    current = validate_public_url(
+        url, allowed_hosts=allowed_hosts, fake_host=fake_host,
+        fake_host_grants=grants)
     req = urllib.request.Request(current, headers={
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) "
                       "AppleWebKit/537.36 (KHTML, like Gecko) "
                       "Chrome/120 Safari/537.36",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     })
-    with public_transport.opener(_NoRedirect()).open(req, timeout=timeout) as resp:
-        body = resp.read(max_bytes + 1)
-        ctype = resp.headers.get("Content-Type") or ""
+    try:
+        with public_transport.opener(
+                _NoRedirect(), fake_host=fake_host).open(
+                    req, timeout=timeout) as resp:
+            status = (getattr(resp, "code", None)
+                      or getattr(resp, "status", 200) or 200)
+            if status != 200:
+                if isinstance(status, int) and 100 <= status <= 599:
+                    raise FetchError(f"HTTP {status}")
+                raise FetchError("http_error")
+            body = resp.read(max_bytes + 1)
+            ctype = resp.headers.get("Content-Type") or ""
+    except FetchError:
+        raise
+    except urllib.error.HTTPError as exc:
+        code = getattr(exc, "code", None)
+        try:
+            exc.close()
+        except Exception:
+            pass
+        if isinstance(code, int) and 100 <= code <= 599:
+            raise FetchError(f"HTTP {code}") from exc
+        raise FetchError("http_error") from exc
+    except Exception as exc:
+        reason = getattr(exc, "reason", exc)
+        if isinstance(reason, public_transport.DestinationError):
+            raise FetchError(str(reason)) from exc
+        if isinstance(exc, TimeoutError) or isinstance(reason, TimeoutError):
+            raise FetchError("timeout") from exc
+        raise FetchError("connection_failed") from exc
     return decode_bytes(body, ctype)
 
 
@@ -3933,15 +4107,21 @@ def run_web_tool(name: str, arguments: dict, cfg: dict, *, trace=None) -> str:
                 str(arguments.get("query") or ""), timeout=timeout,
                 limit=int(cfg.get("web_search_max_results", 5)),
                 max_chars=int(cfg.get("web_search_max_chars", 3000)),
-                allowed_hosts=search_allowed)
+                allowed_hosts=search_allowed,
+                allow_proxy_fake_ip=(
+                    cfg.get("web_allow_proxy_fake_ip", False) is True),
+                retries=cfg.get("web_search_retries", 1))
         return f"未知工具：{name}"
     except FetchError as exc:
-        if name == 'web_fetch':
-            logger.warning('web_fetch rejected: %s', exc)
+        if name in ('web_fetch', 'web_search'):
+            logger.warning('%s rejected: %s', name, exc)
         return f"工具调用失败：{exc}"
     except Exception as exc:
         if name == 'web_fetch':
             return '工具调用失败：URL 无效或连接失败'
+        if name == 'web_search':
+            logger.warning('web_search failed: %s', type(exc).__name__)
+            return '工具调用失败：搜索暂时不可用'
         return f"工具调用失败：{exc}"
 
 
@@ -7017,24 +7197,41 @@ def natural_tool_definitions(cfg: dict, bot_role: str = "unknown",
                              sender: str = "") -> list:
     """Action tools the model may call in a normal (non-/tool) reply.
 
-    Kept deliberately narrow for now: the local feedback tool may be
-    offered naturally so a spoken feature request can be recorded into
-    Problem.md.  Role, enabled switch, plugin policy, sender allowlist
-    and argument schema are still re-checked by the registry gate.
+    Deliberately narrow: local feedback may be offered naturally so a
+    spoken feature request can be recorded into Problem.md; web_search
+    is offered when the web plugin policy authorizes this sender/scene
+    (wildcard only in group chats).  web_fetch stays explicit /tool
+    only so the model cannot invent URLs and fetch them unprompted.
+    Role, enabled switch, plugin policy, sender allowlist and argument
+    schema are still re-checked by the registry gate.
     """
     sender = str(sender or "").strip()
     if not sender:
         return []
-    defs = [d for d in tool_definitions(cfg or {}, bot_role, scene)
-            if d["function"]["name"] == "feature_feedback"]
-    if not defs:
-        return []
-    policy = plugin_config(cfg or {}, "feedback")
-    allowed = policy.get("allowFrom")
-    if not isinstance(allowed, list) or ("*" not in allowed
-                                         and sender not in allowed):
-        return []
-    return defs
+    cfg = cfg or {}
+    defs = tool_definitions(cfg, bot_role, scene)
+    feedback_allowed = plugin_config(cfg, "feedback").get("allowFrom")
+    web_allowed = plugin_config(cfg, "web").get("allowFrom")
+
+    def sender_ok(allowed, *, wildcard_any_scene=False):
+        if not isinstance(allowed, list):
+            return False
+        if sender in allowed:
+            return True
+        if "*" not in allowed:
+            return False
+        return wildcard_any_scene or scene == "group"
+
+    out = []
+    for definition in defs:
+        name = definition["function"]["name"]
+        if name == "feature_feedback":
+            if sender_ok(feedback_allowed, wildcard_any_scene=True):
+                out.append(definition)
+        elif name == "web_search":
+            if sender_ok(web_allowed):
+                out.append(definition)
+    return out
 
 
 def run_tool(name: str, arguments: dict, cfg: dict,

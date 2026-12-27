@@ -3551,6 +3551,46 @@ def test_problem_md_feedback(tmp):
                "plugins": {"feedback": {"enabled": True,
                                         "allowFrom": ["allowed"]}}},
               "member", "group", "denied") == [])
+    web_both_cfg = {
+        "feedback_tool_enabled": True,
+        "web_tools_enabled": True,
+        "plugins": {
+            "feedback": {"enabled": True, "allowFrom": ["*"]},
+            "web": {"enabled": True, "allowFrom": ["*"]},
+        },
+    }
+    group_names = {
+        d["function"]["name"]
+        for d in natural_tool_definitions(
+            web_both_cfg, "member", "group", "any-user")}
+    check("natural web_search offered in group with wildcard web plugin",
+          group_names == {"feature_feedback", "web_search"})
+    private_names = {
+        d["function"]["name"]
+        for d in natural_tool_definitions(
+            web_both_cfg, "member", "private", "any-user")}
+    check("natural wildcard web_search stays group only",
+          private_names == {"feature_feedback"})
+    web_explicit_cfg = {
+        "feedback_tool_enabled": True,
+        "web_tools_enabled": True,
+        "plugins": {
+            "feedback": {"enabled": True, "allowFrom": ["*"]},
+            "web": {"enabled": True, "allowFrom": ["allowed"]},
+        },
+    }
+    explicit_names = {
+        d["function"]["name"]
+        for d in natural_tool_definitions(
+            web_explicit_cfg, "member", "private", "allowed")}
+    denied_names = {
+        d["function"]["name"]
+        for d in natural_tool_definitions(
+            web_explicit_cfg, "member", "private", "denied")}
+    check("natural web_search allows explicit sender in private",
+          explicit_names == {"feature_feedback", "web_search"})
+    check("natural web_search hides denied sender",
+          denied_names == {"feature_feedback"})
     # Wildcard allowFrom authorizes natural dispatch through the real gate.
     natural_args = {"kind": "limitation", "title": "不会做某件事",
                     "detail": "需要新能力", "reason": "现有能力不够"}
