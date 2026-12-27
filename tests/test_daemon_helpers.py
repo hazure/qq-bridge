@@ -13,8 +13,9 @@ import tempfile
 import threading
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import daemon  # noqa: E402
@@ -313,6 +314,235 @@ class TestDaemonHelpers(unittest.TestCase):
             subprocess.run(cmd + ['--update-baseline'], env=dict(os.environ, GITHUB_STEP_SUMMARY=''),
                            stdout=subprocess.PIPE, check=True)
             self.assertEqual(json.loads(base.read_text()), {'percent':6.59, 'warn_drop_percent':0.1})
+
+
+class TestInboundLogRedaction(unittest.IsolatedAsyncioTestCase):
+    def _bridge(self, **cfg):
+        bridge = object.__new__(daemon.Bridge)
+        bridge.parser = Mock()
+        bridge.bot_openids = set()
+        bridge.cfg = dict(
+            daemon.DEFAULT_CONFIG, identity_tracking_enabled=False,
+            reply_backend='rules', media_archive_enabled=False,
+            quote_reply_enabled=False)
+        bridge.cfg.update(cfg)
+        bridge.wakeup = Mock()
+        bridge._recent = []
+        return bridge
+
+    @staticmethod
+    def _event(scope, sender, msg_id='m1', content='hello world',
+               chat='secret-chat-id'):
+        return SimpleNamespace(
+            chat_scope=scope, chat_id=chat, user_id=sender,
+            message_id=msg_id, content=content, attachments=[],
+            msg_elements=[], message_type='text')
+
+    async def test_inbound_drop_and_binding_logs_redact_sender(self):
+        sender = 'SENSITIVE-OPENID-1234567890'
+        content = 'PRIVATE-MESSAGE-BODY'
+        cases = (
+            ('c2c', {'block_openids': [sender]}, 'blocked'),
+            ('c2c', {'allow_openids': ['other-openid'],
+                     'allow_all_c2c': False}, 'not in allowlist'),
+            ('group', {'allow_group_member_openids': ['other-openid']},
+             'not in allowlist'),
+        )
+        for scope, extra, marker in cases:
+            with self.subTest(scope=scope, marker=marker), \
+                    tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                with patch.multiple(daemon, STATE=root, INBOX=root,
+                                    OUTBOX=root, DONE=root):
+                    bridge = self._bridge(**extra)
+                    bridge.parser.parse.return_value = self._event(
+                        scope, sender, content=content)
+                    event_type = ('C2C_MESSAGE_CREATE' if scope == 'c2c'
+                                  else 'GROUP_AT_MESSAGE_CREATE')
+                    with self.assertLogs(daemon.logger, 'INFO') as logs:
+                        await bridge.on_message_event(
+                            event_type,
+                            {'author': {'username': 'SecretNick'}})
+                output = '\n'.join(logs.output)
+                self.assertIn(marker, output)
+                self.assertIn('len=%d' % len(sender), output)
+                self.assertNotIn(sender[:8], output)
+                self.assertNotIn(sender, output)
+                self.assertNotIn('SecretNick', output)
+                self.assertNotIn(content, output)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.multiple(daemon, STATE=root, INBOX=root,
+                                OUTBOX=root, DONE=root):
+                bridge = self._bridge(allow_openids=[])
+                bridge._send_text_part = AsyncMock()
+                bridge.parser.parse.return_value = self._event(
+                    'c2c', sender, content=content)
+                with self.assertLogs(daemon.logger, 'INFO') as logs:
+                    await bridge.on_message_event(
+                        'C2C_MESSAGE_CREATE', {'author': {}})
+            output = '\n'.join(logs.output)
+            self.assertIn('binding mode', output)
+            self.assertIn('len=%d' % len(sender), output)
+            self.assertNotIn(sender[:8], output)
+            self.assertNotIn(sender, output)
+            self.assertNotIn(content, output)
+
+    async def test_unsafe_message_id_log_redacts_value(self):
+        secret_msg_id = '../PRIVATE-MSG-ID-FIXTURE'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.multiple(daemon, STATE=root, INBOX=root,
+                                OUTBOX=root, DONE=root):
+                bridge = self._bridge(allow_openids=[])
+                bridge.parser.parse.return_value = self._event(
+                    'c2c', 'SENDERFIXTURE', msg_id=secret_msg_id)
+                with self.assertLogs(daemon.logger, 'WARNING') as logs:
+                    await bridge.on_message_event(
+                        'C2C_MESSAGE_CREATE', {'author': {}})
+            output = '\n'.join(logs.output)
+            self.assertIn('unsafe id', output)
+            self.assertIn('type=str', output)
+            self.assertIn('len=%d' % len(secret_msg_id), output)
+            self.assertNotIn(secret_msg_id, output)
+            self.assertNotIn('PRIVATE-MSG-ID', output)
+
+    async def test_nickname_change_and_inbox_logs_redact_names_and_ids(self):
+        sender = 'SENSITIVE-OPENID-1234567890'
+        group = 'SECRET-GROUP-ID-9876543210'
+        old_name = '旧昵称敏感样例'
+        new_name = '新昵称敏感样例'
+        registry = {
+            '_profiles': {
+                f'g:{group}:{sender}': {
+                    'key': f'g:{group}:{sender}',
+                    'openid': sender, 'openids': [sender],
+                    'union_openid': '', 'nickname': old_name,
+                    'call_name': old_name,
+                    'call_name_custom': False, 'nickname_history': [],
+                    'messages': 0, 'mentions': 0,
+                    'first_seen': 0, 'last_seen': 0, 'groups': [group],
+                },
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.multiple(daemon, STATE=root, INBOX=root,
+                                OUTBOX=root, DONE=root):
+                bridge = self._bridge(identity_tracking_enabled=True)
+                bridge._identities = registry
+                bridge._save_identity_registry = Mock()
+                bridge.parser.parse.return_value = self._event(
+                    'group', sender, msg_id='m-nick', content='hello',
+                    chat=group)
+                with self.assertLogs(daemon.logger, 'INFO') as logs:
+                    await bridge.on_message_event(
+                        'GROUP_AT_MESSAGE_CREATE', {
+                            'author': {
+                                'username': new_name,
+                                'member_openid': sender,
+                                'member_role': 'member',
+                            },
+                            'mentions': [],
+                        })
+        output = '\n'.join(logs.output)
+        self.assertIn('identity nickname changed', output)
+        self.assertIn('sender_len=%d' % len(sender), output)
+        self.assertIn('old_len=%d' % len(old_name), output)
+        self.assertIn('new_len=%d' % len(new_name), output)
+        for leaked in (old_name, new_name, sender, sender[:6], sender[:8],
+                       group):
+            self.assertNotIn(leaked, output)
+        self.assertIn('inbox:', output)
+        self.assertIn('sender_fp=', output)
+
+    def test_moderation_skip_logs_redact_group_id(self):
+        group = 'SECRET-GROUP-ID-9876543210'
+        bridge = self._bridge(moderation_enabled=True)
+        bridge._bot_role_cached = Mock(return_value='member')
+        record = dict(scene='group', group_openid=group,
+                      user_openid='member-openid-1234567890',
+                      sender_label='SecretNick', content='hello',
+                      sender_is_owner=False)
+        with self.assertLogs(daemon.logger, 'INFO') as logs:
+            self.assertIsNone(asyncio.run(bridge._moderation_check(record)))
+            asyncio.run(bridge._moderate_record(record, {'source': 'rule'}))
+        output = '\n'.join(logs.output)
+        self.assertIn('group_len=%d' % len(group), output)
+        for leaked in (group, group[:8], 'SecretNick'):
+            self.assertNotIn(leaked, output)
+
+    def test_learned_member_logs_redact_ids_and_raw_exception(self):
+        group = 'SECRET-GROUP-ID-9876543210'
+        member = 'SECRET-MEMBER-OPENID-123456'
+        bridge = self._bridge(identity_tracking_enabled=False)
+        bridge._identities = {}
+        bridge._save_identity_registry = Mock()
+        bridge.qq = Mock()
+        bridge.qq._req = AsyncMock(return_value={
+            'username': 'SecretNick'})
+        with self.assertLogs(daemon.logger, 'INFO') as logs:
+            asyncio.run(bridge._learn_member_name(group, member))
+        output = '\n'.join(logs.output)
+        self.assertIn('learned member name', output)
+        self.assertIn('group_len=%d' % len(group), output)
+        self.assertIn('member_fp=', output)
+        for leaked in (group, member, group[:8], member[:8], 'SecretNick'):
+            self.assertNotIn(leaked, output)
+
+        bridge2 = self._bridge(identity_tracking_enabled=False)
+        bridge2._identities = {}
+        bridge2._save_identity_registry = Mock()
+        bridge2.qq = Mock()
+        bridge2.qq._req = AsyncMock(
+            side_effect=RuntimeError(f'raw {group} {member} failure'))
+        with self.assertLogs(daemon.logger, 'DEBUG') as logs2:
+            asyncio.run(bridge2._learn_member_name(group, member))
+        output2 = '\n'.join(logs2.output)
+        self.assertIn('member info lookup failed', output2)
+        for leaked in (group, member, group[:8], member[:8]):
+            self.assertNotIn(leaked, output2)
+
+    def test_id_digest_is_irreversible_shape(self):
+        secret = 'SENSITIVE-OPENID-1234567890'
+        digest = daemon._id_digest(secret)
+        self.assertEqual(len(digest), 8)
+        self.assertRegex(digest, r'^[0-9a-f]{8}$')
+        self.assertEqual(digest, daemon._id_digest(secret))
+        self.assertNotEqual(digest, daemon._id_digest(secret + 'x'))
+        self.assertNotIn(secret[:4], digest)
+        self.assertEqual(daemon._id_digest(''), '-')
+
+    def test_proactive_sent_log_redacts_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            queue = root / 'proactive'
+            queue.mkdir()
+            sent = []
+
+            async def fake_send(scene, target, part, **kwargs):
+                sent.append((scene, target, part))
+
+            bridge = object.__new__(daemon.Bridge)
+            bridge.cfg = {'proactive_retries': 1,
+                          'proactive_retry_delay_seconds': 0}
+            bridge._progress_file = root / 'progress.json'
+            bridge._send_proactive_part = fake_send
+            bridge._archive_proactive = lambda path, marker, note='': path.unlink()
+            secret_target = 'openid_secret_target_QWERTY'
+            path = queue / 'notice-123.json'
+            path.write_text(json.dumps({
+                'scene': 'c2c', 'target': secret_target, 'reply': 'hi'}),
+                encoding='utf-8')
+            with self.assertLogs(daemon.logger, level='INFO') as logs:
+                asyncio.run(bridge._handle_proactive_file(path))
+            joined = '\n'.join(logs.output)
+            self.assertTrue(sent)
+            self.assertNotIn(secret_target, joined)
+            self.assertIn('proactive message sent', joined)
+            self.assertIn('scene=c2c', joined)
+            self.assertIn(f'target_len={len(secret_target)}', joined)
 
 
 if __name__ == "__main__":
