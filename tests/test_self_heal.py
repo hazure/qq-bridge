@@ -2,6 +2,7 @@
 """Offline regression tests for guardian gateway reconnect window aggregation."""
 import argparse
 import json
+import os
 import sys
 import tempfile
 import time
@@ -927,6 +928,129 @@ class WorkOrderLifecycleTests(unittest.TestCase):
         self.assertIsInstance(
             persisted_state["work_orders"]["qq-bridge:runtime_traceback"],
             float)
+
+    def test_work_order_file_rotation_keeps_index_and_latest_status(self):
+        state_dir = self.project / "ops-state"
+        args = argparse.Namespace(
+            project_dir=str(self.project), state_dir=str(state_dir),
+            dry_run=False)
+        observation = {"bridge": {}, "openchamber": {}, "logs": {}}
+        issue2 = self_heal._issue(
+            "qq-bridge", "send_failure", "warning", False,
+            "发送失败待代码复核")
+
+        def run_once(issues, now):
+            with mock.patch.object(
+                    self_heal, "_observe",
+                    return_value=(issues, observation, [])), \
+                 mock.patch.object(self_heal.time, "time", return_value=now), \
+                 mock.patch.object(
+                     self_heal, "WORK_ORDER_ROTATE_BYTES", 120):
+                return self_heal.run(args)
+
+        report = run_once([self.issue, issue2], BASE)
+        self.assertEqual(report["work_order_summary"]["unresolved"], 2)
+        self.assertEqual(
+            report["work_order_summary"]["file"]["rotation_count"], 0)
+        self.assertFalse(report["work_order_summary"]["file"]["rotated"])
+        self.assertEqual(
+            report["work_order_summary"]["file"]["index_signatures"], 2)
+        # Healthy sample rotates the existing file before appending new events.
+        report = run_once([], BASE + 60)
+        self.assertTrue(report["work_order_summary"]["file"]["rotated"])
+        self.assertEqual(
+            report["work_order_summary"]["file"]["rotation_count"], 1)
+        self.assertTrue(
+            report["work_order_summary"]["file"]["archive_present"])
+        self.assertEqual(report["work_order_summary"]["unresolved"], 2)
+        # Extra healthy sample rotates again without losing latest statuses.
+        report = run_once([], BASE + 120)
+        self.assertTrue(report["work_order_summary"]["file"]["rotated"])
+        self.assertEqual(
+            report["work_order_summary"]["file"]["rotation_count"], 2)
+        self.assertEqual(report["work_order_summary"]["unresolved"], 2)
+        # Resolution events land in the fresh current file.
+        report = run_once([], BASE + 180)
+        self.assertEqual(report["work_order_summary"]["unresolved"], 0)
+        index_text = (state_dir / "work_orders_index.json").read_text()
+        index = json.loads(index_text)
+        self.assertEqual(index["rotation_count"], 2)
+        self.assertEqual(index["last_rotated_at"], BASE + 120)
+        self.assertEqual(set(index["signatures"]), {
+            "qq-bridge:runtime_traceback", "qq-bridge:send_failure"})
+        for entry in index["signatures"].values():
+            self.assertTrue(
+                set(entry) <= self_heal._WORK_ORDER_INDEX_ENTRY_KEYS)
+            self.assertEqual(entry["status"], "resolved")
+            self.assertEqual(entry["event"], "resolved")
+        self.assertNotIn("detail", index_text)
+        self.assertNotIn("suggested_plan", index_text)
+        self.assertNotIn("新增日志", index_text)
+        self.assertNotIn("发送失败待代码复核", index_text)
+        # Replaying archive + current reproduces latest statuses and summary.
+        lines = []
+        for name in ("work_orders.jsonl.1", "work_orders.jsonl"):
+            path = state_dir / name
+            if path.exists():
+                lines.extend(
+                    json.loads(line) for line in
+                    path.read_text().splitlines() if line.strip())
+        last_status = {}
+        for line in lines:
+            last_status[line["signature"]] = line["status"]
+        unresolved = sum(
+            1 for status in last_status.values()
+            if status in ("open", "pending_resolution"))
+        self.assertEqual(unresolved, 0)
+        self.assertEqual(unresolved, report["work_order_summary"]["unresolved"])
+
+    def test_work_order_age_rotation_seeds_and_rebuilds_index(self):
+        state_dir = self.project / "age-state"
+        state_dir.mkdir()
+        path = state_dir / "work_orders.jsonl"
+        event = {
+            "service": "qq-bridge", "code": "runtime_traceback",
+            "severity": "warning", "repairable": False,
+            "detail": "既有脱敏摘要", "at": BASE - 1000,
+            "signature": "qq-bridge:runtime_traceback",
+            "status": "open", "event": "opened",
+            "suggested_plan": "在隔离工作树复核",
+        }
+        path.write_text(json.dumps(event) + "\n", encoding="utf-8")
+        old = BASE - self_heal.WORK_ORDER_ROTATE_MAX_AGE_SECONDS - 10
+        os.utime(path, (old, old))
+        info = self_heal._persist_work_order_events(state_dir, [], BASE + 1)
+        self.assertTrue(info["rotated"])
+        self.assertEqual(info["rotation_count"], 1)
+        self.assertEqual(info["index_signatures"], 1)
+        self.assertTrue(info["archive_present"])
+        self.assertFalse(path.exists())
+        index = json.loads(
+            (state_dir / "work_orders_index.json").read_text())
+        self.assertEqual(index["last_rotated_at"], BASE + 1)
+        self.assertEqual(
+            index["signatures"]["qq-bridge:runtime_traceback"]["status"],
+            "open")
+        self.assertEqual(
+            set(index["signatures"]["qq-bridge:runtime_traceback"]),
+            self_heal._WORK_ORDER_INDEX_ENTRY_KEYS)
+        # Second run without new events is idempotent for rotation count.
+        info = self_heal._persist_work_order_events(state_dir, [], BASE + 2)
+        self.assertFalse(info["rotated"])
+        self.assertEqual(info["rotation_count"], 1)
+        self.assertEqual(info["index_signatures"], 1)
+        # Corrupt index is rebuilt from the retained archive event file.
+        (state_dir / "work_orders_index.json").write_text(
+            "{broken", encoding="utf-8")
+        info = self_heal._persist_work_order_events(state_dir, [], BASE + 3)
+        self.assertFalse(info["rotated"])
+        self.assertEqual(info["index_signatures"], 1)
+        rebuilt = json.loads(
+            (state_dir / "work_orders_index.json").read_text())
+        self.assertEqual(
+            rebuilt["signatures"]["qq-bridge:runtime_traceback"]["status"],
+            "open")
+        self.assertNotIn("既有脱敏摘要", json.dumps(rebuilt, ensure_ascii=False))
 
     def test_health_summary_exposes_work_order_summary(self):
         payload = {

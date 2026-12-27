@@ -31,7 +31,18 @@ PAUSE_SECONDS = 600
 WORK_ORDER_DEDUPE_SECONDS = 300
 WORK_ORDER_RESOLVE_CONFIRMATIONS = 3
 WORK_ORDER_RETENTION_SECONDS = 7 * 86400
+WORK_ORDER_FILE = "work_orders.jsonl"
+WORK_ORDER_ARCHIVE_FILE = "work_orders.jsonl.1"
+WORK_ORDER_INDEX_FILE = "work_orders_index.json"
+WORK_ORDER_ROTATE_BYTES = 1_000_000
+WORK_ORDER_ROTATE_MAX_AGE_SECONDS = 7 * 86400
 _WORK_ORDER_STATUSES = frozenset({"open", "pending_resolution", "resolved"})
+_WORK_ORDER_EVENTS = frozenset({
+    "opened", "reopened", "pending_resolution", "resolved",
+})
+_WORK_ORDER_INDEX_ENTRY_KEYS = frozenset({
+    "status", "event", "at", "severity",
+})
 _WORK_ORDER_ENTRY_KEYS = frozenset({
     "status", "first_seen_at", "last_seen_at", "last_emitted_at",
     "healthy_samples", "resolved_at", "severity",
@@ -1315,6 +1326,175 @@ def _summarize_work_orders(state: dict, now: float) -> dict:
     }
 
 
+def _empty_work_order_index() -> dict:
+    return {
+        "version": 1,
+        "updated_at": 0.0,
+        "rotation_count": 0,
+        "last_rotated_at": 0.0,
+        "signatures": {},
+    }
+
+
+def _normalize_work_order_index_entry(value: object) -> dict | None:
+    if not isinstance(value, dict):
+        return None
+    status = value.get("status")
+    if status not in _WORK_ORDER_STATUSES:
+        return None
+    event = value.get("event")
+    if event not in _WORK_ORDER_EVENTS:
+        event = ""
+    severity = value.get("severity")
+    if severity not in ("warning", "critical"):
+        severity = "warning"
+    return {
+        "status": status,
+        "event": event,
+        "at": _float_value(value.get("at"), 0.0),
+        "severity": severity,
+    }
+
+
+def _work_order_index_event(order: object, now: float) -> tuple[str, dict] | None:
+    if not isinstance(order, dict):
+        return None
+    signature = order.get("signature")
+    if (not isinstance(signature, str)
+            or not _WORK_ORDER_SIGNATURE_RE.fullmatch(signature)):
+        return None
+    entry = _normalize_work_order_index_entry({
+        "status": order.get("status"),
+        "event": order.get("event"),
+        "at": order.get("at", now),
+        "severity": order.get("severity"),
+    })
+    if entry is None:
+        return None
+    return signature, entry
+
+
+def _seed_work_order_index(path: Path, index: dict) -> None:
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            order = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        parsed = _work_order_index_event(order, 0.0)
+        if parsed is None:
+            continue
+        signature, entry = parsed
+        if entry["at"] <= 0:
+            continue
+        index["signatures"][signature] = entry
+
+
+def _load_work_order_index(state_dir: Path) -> dict:
+    path = state_dir / WORK_ORDER_INDEX_FILE
+    data = _safe_read_json(path)
+    index = _empty_work_order_index()
+    if isinstance(data, dict):
+        index["updated_at"] = _float_value(data.get("updated_at"), 0.0)
+        index["rotation_count"] = max(
+            0, int(_float_value(data.get("rotation_count"), 0)))
+        index["last_rotated_at"] = _float_value(
+            data.get("last_rotated_at"), 0.0)
+        signatures = data.get("signatures")
+        if isinstance(signatures, dict):
+            for signature, value in signatures.items():
+                if (not isinstance(signature, str)
+                        or not _WORK_ORDER_SIGNATURE_RE.fullmatch(signature)):
+                    continue
+                entry = _normalize_work_order_index_entry(value)
+                if entry is not None:
+                    index["signatures"][signature] = entry
+        return index
+    # Missing or corrupt index: rebuild a compact latest-status view from the
+    # retained archive/current event files without copying details.
+    for name in (WORK_ORDER_ARCHIVE_FILE, WORK_ORDER_FILE):
+        candidate = state_dir / name
+        if candidate.exists():
+            _seed_work_order_index(candidate, index)
+    return index
+
+
+def _rotate_work_orders_if_needed(state_dir: Path, now: float,
+                                  index: dict) -> bool:
+    path = state_dir / WORK_ORDER_FILE
+    try:
+        stat = path.stat()
+    except OSError:
+        return False
+    if stat.st_size <= 0:
+        return False
+    too_large = stat.st_size >= WORK_ORDER_ROTATE_BYTES
+    too_old = (WORK_ORDER_ROTATE_MAX_AGE_SECONDS > 0
+               and now - stat.st_mtime >= WORK_ORDER_ROTATE_MAX_AGE_SECONDS)
+    if not (too_large or too_old):
+        return False
+    archive = state_dir / WORK_ORDER_ARCHIVE_FILE
+    try:
+        os.replace(path, archive)
+    except OSError:
+        return False
+    index["rotation_count"] = int(index.get("rotation_count", 0)) + 1
+    index["last_rotated_at"] = now
+    return True
+
+
+def _persist_work_order_events(state_dir: Path, orders: list[dict],
+                               now: float) -> dict:
+    """Rotate work_orders.jsonl and maintain a compact latest-status index.
+
+    Rotation keeps one previous archive (`work_orders.jsonl.1`); the compact
+    index stores only whitelisted status/event/timestamp/severity fields per
+    valid signature so consumers can reconcile latest state after rotation.
+    """
+    index_path = state_dir / WORK_ORDER_INDEX_FILE
+    index = _load_work_order_index(state_dir)
+    index_existed = index_path.exists()
+    rotated = _rotate_work_orders_if_needed(state_dir, now, index)
+    written: list[dict] = []
+    path = state_dir / WORK_ORDER_FILE
+    if orders:
+        try:
+            with path.open("a", encoding="utf-8") as handle:
+                for order in orders:
+                    if _work_order_index_event(order, now) is None:
+                        continue
+                    handle.write(json.dumps(order, ensure_ascii=False) + "\n")
+                    written.append(order)
+        except OSError:
+            pass
+    signatures = index.setdefault("signatures", {})
+    for order in written:
+        parsed = _work_order_index_event(order, now)
+        if parsed is not None:
+            signature, entry = parsed
+            signatures[signature] = entry
+    if rotated or written or index_existed:
+        index["version"] = 1
+        if rotated or written:
+            index["updated_at"] = now
+        try:
+            _atomic_write(index_path,
+                          json.dumps(index, ensure_ascii=False, indent=2) + "\n")
+        except OSError:
+            pass
+    return {
+        "rotated": rotated,
+        "rotation_count": int(index.get("rotation_count", 0)),
+        "index_signatures": len(index.get("signatures", {})),
+        "archive_present": (state_dir / WORK_ORDER_ARCHIVE_FILE).exists(),
+    }
+
+
 def run(args: argparse.Namespace) -> dict:
     project = Path(args.project_dir).resolve()
     state_dir = Path(args.state_dir).resolve()
@@ -1361,6 +1541,9 @@ def run(args: argparse.Namespace) -> dict:
             plan.append({"step": "no_op", "detail": "healthy; observe again in 60s"})
         orders = [] if args.dry_run else _update_work_orders(issues, state, now)
         work_order_summary = _summarize_work_orders(state, now)
+        if not args.dry_run:
+            work_order_summary["file"] = _persist_work_order_events(
+                state_dir, orders, now)
         failed_actions = [a for a in actions if a.get("executed") and not a.get("ok")]
         blocked_actions = [a for a in actions if not a.get("executed")]
         if failed_actions or blocked_actions:
@@ -1391,10 +1574,6 @@ def run(args: argparse.Namespace) -> dict:
                     handle.write(json.dumps(report, ensure_ascii=False) + "\n")
             except OSError:
                 pass
-            if orders:
-                with (state_dir / "work_orders.jsonl").open("a", encoding="utf-8") as handle:
-                    for order in orders:
-                        handle.write(json.dumps(order, ensure_ascii=False) + "\n")
             _atomic_write(state_dir / "guardian_state.json", json.dumps(state, ensure_ascii=False, indent=2) + "\n")
         return report
 
