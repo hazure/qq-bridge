@@ -20,9 +20,13 @@ touched by the fast-forward merge.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import fcntl
+import ipaddress
 import json
 import os
+import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -37,16 +41,103 @@ DEFAULT_HEALTH_URL = "http://127.0.0.1:8000/"
 DEFAULT_WAIT_SECONDS = 45.0
 DEFAULT_POLL_SECONDS = 1.0
 GIT_TIMEOUT = 30
-# The host's DNS may return an unreachable github.com address; try known
-# GitHub HTTPS edge IPs when fetching over HTTPS.  Override with env.
+GITHUB_META_URL = "https://api.github.com/meta"
+EDGE_CACHE_NAME = "github_edge_cache.json"
+EDGE_CACHE_SECONDS = 1800
+# The host's DNS may return an unreachable github.com address; discover
+# currently reachable GitHub HTTPS edge IPs through the reachable API host
+# and cache the working ones for git fetch/push.
 DEFAULT_GITHUB_IPS = (
-    "20.6.7.17",
-    "20.87.245.0",
-    "4.237.22.38",
-    "20.207.73.82",
-    "20.27.177.113",
-    "20.200.245.247",
+    "4.207.215.241",
+    "172.134.120.129",
+    "48.202.248.40",
 )
+_EDGE_SSL_CONTEXT = ssl.create_default_context()
+
+
+def _probe_github_edge(ip: str, timeout: float = 0.9) -> bool:
+    try:
+        raw = socket.create_connection((ip, 443), timeout=timeout)
+        try:
+            conn = _EDGE_SSL_CONTEXT.wrap_socket(
+                raw, server_hostname="github.com")
+            try:
+                conn.sendall(
+                    b"HEAD / HTTP/1.0\r\nHost: github.com\r\n\r\n")
+                head = conn.recv(96).split(b"\r\n", 1)[0]
+                return b" 200 " in head
+            finally:
+                conn.close()
+        finally:
+            raw.close()
+    except Exception:
+        return False
+
+
+def discover_github_ips(state_dir: Path | None = None,
+                        *, force: bool = False) -> list[str]:
+    cache_path = (Path(state_dir) / EDGE_CACHE_NAME) if state_dir else None
+    if cache_path and not force:
+        cached = read_json(cache_path)
+        ips = cached.get("ips")
+        if (isinstance(ips, list) and ips
+                and time.time() - float(cached.get("at") or 0) < EDGE_CACHE_SECONDS):
+            return [str(ip) for ip in ips if isinstance(ip, str)]
+    candidates: list[str] = []
+    try:
+        meta = json.load(urllib.request.urlopen(
+            GITHUB_META_URL, timeout=8))
+        for entry in list(meta.get("web", [])) + list(meta.get("git", [])):
+            try:
+                network = ipaddress.ip_network(str(entry), strict=False)
+            except ValueError:
+                continue
+            if network.version != 4:
+                continue
+            hosts = list(network.hosts())
+            if len(hosts) <= 2:
+                candidates.extend(str(host) for host in hosts)
+            elif network.prefixlen >= 24:
+                candidates.extend(str(host) for host in hosts[:2] + hosts[-2:])
+            elif hosts:
+                candidates.extend(str(host) for host in
+                                  (hosts[0], hosts[len(hosts) // 2], hosts[-1]))
+    except Exception:
+        candidates = list(DEFAULT_GITHUB_IPS)
+    candidates = list(dict.fromkeys(candidates))
+    working: list[str] = []
+    if candidates:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=64) as pool:
+            for ip, ok in zip(candidates,
+                              pool.map(_probe_github_edge, candidates)):
+                if ok:
+                    working.append(ip)
+                    if len(working) >= 8:
+                        break
+    if not working:
+        working = list(DEFAULT_GITHUB_IPS)
+    if cache_path:
+        try:
+            atomic_write(cache_path, {"at": time.time(), "ips": working})
+        except OSError:
+            pass
+    return working
+
+
+def _remember_github_ip(project: Path, ip: str) -> None:
+    """Update repo/global git config so future pushes use a working edge IP."""
+    commands = (
+        ["git", "-C", str(project), "config", "--local",
+         "http.curloptResolve", f"github.com:443:{ip}"],
+        ["git", "config", "--global",
+         "http.curloptResolve", f"github.com:443:{ip}"],
+    )
+    for command in commands:
+        try:
+            subprocess.run(command, capture_output=True, text=True,
+                           timeout=5, check=False)
+        except Exception:
+            pass
 
 
 def read_json(path: Path) -> dict:
@@ -100,28 +191,63 @@ def _github_ips() -> list[str]:
 
 
 def fetch_branch(project: Path, remote: str, branch: str,
-                 timeout: float) -> tuple[bool, str]:
+                 timeout: float, state_dir: Path | None = None
+                 ) -> tuple[bool, str]:
     refspec = f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"
     url_proc = git(project, ["remote", "get-url", remote], timeout=8)
     url = (url_proc.stdout or "").strip() if url_proc.returncode == 0 else ""
-    attempts: list[tuple[str, ...]] = []
-    if url.startswith("https://github.com/"):
-        attempts.extend(
-            (f"http.curloptResolve=github.com:443:{ip}",)
-            for ip in _github_ips())
-    attempts.append(())
     errors: list[str] = []
-    for cfg in attempts:
+    if not url.startswith("https://github.com/"):
         try:
             result = git(project, ["fetch", "--no-tags", remote, refspec],
-                         timeout=timeout, config=cfg)
+                         timeout=timeout)
+            if result.returncode == 0:
+                return True, ""
+            detail = (result.stderr or result.stdout or "").strip().splitlines()
+            return False, (detail[-1][:120] if detail else
+                           f"rc_{result.returncode}")
         except subprocess.TimeoutExpired:
-            errors.append("timeout")
-            continue
-        if result.returncode == 0:
+            return False, "timeout"
+
+    raw_env = os.environ.get("QQ_BRIDGE_GITHUB_IPS", "").strip()
+    env_ips = [part.strip() for part in raw_env.split(",") if part.strip()]
+    if env_ips:
+        candidates = env_ips
+    else:
+        candidates = discover_github_ips(state_dir)[:3]
+    tried: set[str] = set()
+
+    def attempt(ips: list[str]) -> tuple[bool, str, str]:
+        nonlocal errors
+        for ip in ips:
+            if ip in tried:
+                continue
+            tried.add(ip)
+            per_timeout = min(max(float(timeout), 2.0), 5.0)
+            try:
+                result = git(
+                    project, ["fetch", "--no-tags", remote, refspec],
+                    timeout=per_timeout,
+                    config=(f"http.curloptResolve=github.com:443:{ip}",))
+            except subprocess.TimeoutExpired:
+                errors.append(f"{ip}:timeout")
+                continue
+            if result.returncode == 0:
+                _remember_github_ip(project, ip)
+                return True, ip, ""
+            detail = (result.stderr or result.stdout or "").strip().splitlines()
+            errors.append(f"{ip}:" + (detail[-1][:80] if detail
+                                      else f"rc_{result.returncode}"))
+        return False, "", ""
+
+    ok, ip, _ = attempt(candidates)
+    if ok:
+        return True, ""
+    if not env_ips:
+        fresh = discover_github_ips(state_dir, force=True)
+        ok, ip, _ = attempt(fresh[:3])
+        if ok:
             return True, ""
-        detail = (result.stderr or result.stdout or "").strip().splitlines()
-        errors.append(detail[-1][:120] if detail else f"rc_{result.returncode}")
     return False, (errors[-1] if errors else "fetch_failed")[:160]
 
 
@@ -210,7 +336,7 @@ class FakeNoopOps:
 
 def deploy_once(project: Path, *, remote: str = DEFAULT_REMOTE,
                 branch: str = DEFAULT_BRANCH, state_dir: Path | None = None,
-                ops=None, fetch_timeout: float = 20.0,
+                ops=None, fetch_timeout: float = 8.0,
                 poll_seconds: float = 0.05, wait_seconds: float = 1.0,
                 now_fn=time.time) -> dict:
     project = Path(project)
@@ -247,7 +373,7 @@ def deploy_once(project: Path, *, remote: str = DEFAULT_REMOTE,
 
         try:
             fetched, fetch_error = fetch_branch(
-                project, remote, branch, fetch_timeout)
+                project, remote, branch, fetch_timeout, state_dir=state_dir)
         except Exception as exc:
             fetched, fetch_error = False, type(exc).__name__
         if not fetched:
@@ -276,6 +402,7 @@ def deploy_once(project: Path, *, remote: str = DEFAULT_REMOTE,
             except Exception as exc:
                 state["last_error"] = type(exc).__name__
             if healthy:
+                state.pop("pending_sha", None)
                 return save("baseline_synced", deployed_sha=target,
                             previous_sha=state.get("previous_sha", ""),
                             last_error="")
@@ -317,6 +444,7 @@ def deploy_once(project: Path, *, remote: str = DEFAULT_REMOTE,
         except Exception as exc:
             restart_error = type(exc).__name__
         if healthy:
+            state.pop("pending_sha", None)
             return save("deployed", deployed_sha=target, previous_sha=head,
                         deployed_at=float(now_fn()), last_error="",
                         blocked_sha=None)
@@ -336,6 +464,7 @@ def deploy_once(project: Path, *, remote: str = DEFAULT_REMOTE,
         detail = restart_error or "health_check_failed"
         if rollback_error:
             detail = f"{detail};rollback={rollback_error}"
+        state.pop("pending_sha", None)
         return save("rolled_back", deployed_sha=head, previous_sha=head,
                     blocked_sha=target, last_rollback_at=float(now_fn()),
                     last_error=detail[:180],
@@ -357,7 +486,7 @@ def main(argv: list[str] | None = None) -> int:
                         default=os.environ.get("QQ_BRIDGE_DEPLOY_BRANCH",
                                                DEFAULT_BRANCH))
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--fetch-timeout", type=float, default=20.0)
+    parser.add_argument("--fetch-timeout", type=float, default=8.0)
     parser.add_argument("--wait-seconds", type=float,
                         default=float(os.environ.get(
                             "QQ_BRIDGE_DEPLOY_WAIT_SECONDS",
@@ -371,7 +500,7 @@ def main(argv: list[str] | None = None) -> int:
     state_dir = Path(args.state_dir)
     if args.dry_run:
         fetched, err = fetch_branch(project, args.remote, args.branch,
-                                    args.fetch_timeout)
+                                    args.fetch_timeout, state_dir=state_dir)
         print(json.dumps({"fetched": fetched, "error": err}, ensure_ascii=False))
         return 0
     ops = LiveOps(project, wait_seconds=args.wait_seconds,
