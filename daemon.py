@@ -119,7 +119,8 @@ from features import (
     format_identity_card, format_timestamp, observe_identity,
     extract_markers, parse_memory_command, parse_silence_command,
     strip_null_leak, parse_dsml_tool_calls, strip_tool_markup,
-    parse_unsilence_command, run_tool, tool_definitions, diagnose_web_fetch,
+    parse_unsilence_command, run_tool, tool_definitions,
+    natural_tool_definitions, diagnose_web_fetch,
     _write_json_atomic, read_queue_json,
     SilenceStreak, annotate_context, assess_social,
     already_answered, classify_question_target, decide_prob,
@@ -1592,13 +1593,17 @@ class Bridge(OutboundSender):
             if recall_candidate:
                 identity = json.dumps([event.chat_scope, event.chat_id, msg_id]).encode()
                 target = INBOX / ('recall-' + hashlib.sha256(identity).hexdigest() + '.json')
-        if target.exists() or (DONE / target.name).exists():
-            if recall_candidate and target.exists():
+        if (DONE / target.name).exists():
+            return
+        if target.exists():
+            if recall_candidate:
                 saved = _read_json(target, {})
                 if saved.get('recall_authorized') and saved.get('user_openid') == sender:
                     await self._resume_recall(target, saved)
             return  # duplicate delivery
         record: dict = {
+            'task_type': 'retract_command' if recall_candidate else 'message',
+            'task_state': 'pending',
             "msg_id": msg_id,
             "scene": event.chat_scope,
             "event_type": event_type,
@@ -2435,7 +2440,8 @@ class Bridge(OutboundSender):
                     "at": datetime.now(timezone.utc).isoformat(),
                     "sender": record.get("sender_label"),
                     "hit": {"source": hit.get("source")},
-                    "recalled": recalled, "error": error,
+                    "recalled": recalled, "cleanup_pending": error == 'pending_cleanup',
+                    "error": error,
                 }, ensure_ascii=False) + "\n")
         except Exception:
             pass
@@ -2567,20 +2573,20 @@ class Bridge(OutboundSender):
                 "如UTC+8，调回中国填Asia/Shanghai）；没人提就别"
                 "乱调，默认中国时区。回复里别提时间戳和工具。")
         # Feedback tool: appended unless the configured prompt
-        # already teaches it; before the [记住 early return so old
-        # live configs gain it on update too.
+        # already teaches the Problem.md workflow; before the [记住
+        # early return so old live configs gain it on update too.
         if self.cfg.get("feedback_tool_enabled", True) \
-                and "feature_feedback" not in system:
+                and "Problem.md" not in system:
             parts.append(
-                "你能向维护你的Claude反馈：有人问你想要什么功能、"
-                "你发现自己缺某个工具/能力、做某事出错或做不到时，"
-                "自己调feature_feedback工具把需求说清楚（kind选"
-                "feature/bug/limitation，title一句话说清想要什么，"
-                "detail写什么场景需要、reason写为什么需要）。"
-                "反馈记进队列，Claude定期查看并转给主人审，批准了"
-                "才会做，不是实时直达：调完告诉对方已记下会转达"
-                "就行，不要承诺一定做，不要编造Claude本人已经"
-                "实时收到。普通闲聊不要乱调用，一件事只反馈一次。")
+                "你能用feature_feedback工具把遇到的问题、做不到的事或"
+                "口述想要的新功能记进本地工作区 Problem.md（由自治巡检"
+                "计划任务读取并针对性彻底修复；不是实时直达，别承诺"
+                "马上完成）。当群友或主人明确口述希望制作、添加什么"
+                "功能时，先想清楚需求，再自己调feature_feedback记录"
+                "（kind选feature/bug/limitation，title一句话说清，"
+                "detail写具体场景，reason写为什么需要）；调完告诉对方"
+                "已记下会安排处理，不要承诺一定做或编造已经修好。"
+                "普通闲聊不要乱调用，一件事只反馈一次。")
         # Stickers: appended unless the configured prompt already
         # teaches send_sticker; before the [记住 early return so
         # old live configs gain it on update too.
@@ -3161,8 +3167,24 @@ class Bridge(OutboundSender):
     async def _resume_recall(self, path, record):
         if record.get('recall_authorized') is not True or not self.cfg.get('recall_own_enabled', True):
             return
-        status = await self._recall_last_own(record)
-        if status in ('recalled', 'duplicate', 'pending_cleanup', 'empty') and path.exists():
+        if not path.exists() or (DONE / path.name).exists():
+            return
+        if record.get('task_state') == 'done':
+            path.replace(DONE / path.name)
+            return
+
+        def bound(target):
+            record.update(task_type='retract_command', task_state='bound_target', bound_target=target)
+            _write_json_atomic(path, record)
+
+        status = await self._recall_last_own(record, on_bound=bound)
+        if status == 'in_progress' or not path.exists():
+            return
+        terminal = status in ('recalled', 'duplicate', 'pending_cleanup', 'empty')
+        record.update(task_type='retract_command', task_state='done' if terminal else status,
+                      recall_result=status)
+        _write_json_atomic(path, record)
+        if terminal:
             path.replace(DONE / path.name)
 
     async def _recover_inbox(self) -> None:
@@ -3183,13 +3205,19 @@ class Bridge(OutboundSender):
                 record = json.loads(path.read_text(encoding="utf-8"))
             except Exception:
                 continue
+            recall = (record.get('task_type') == 'retract_command' or record.get('recall_authorized')
+                      or record.get('recall_candidate'))
+            # Only existing bindings may outlive the passive reply window.
+            if recall and (record.get('bound_target') or record.get('task_state') == 'done'):
+                await self._resume_recall(path, record)
+                continue
             received = _parse_iso(str(record.get("received_at", "")))
             if received is None:
                 continue
             window = 270 if record.get("scene") == "group" else 3300
             if now - received > window:
                 continue
-            if record.get('recall_authorized') or record.get('recall_candidate'):
+            if recall:
                 await self._resume_recall(path, record)
                 continue
             if record.get("quick_command"):
@@ -4095,8 +4123,22 @@ class Bridge(OutboundSender):
                         str(record.get("group_openid") or ""))
                 from plugin_core import approved_call
                 _approval = approved_call(record.get('content'))
-                _tools = [d for d in tool_definitions(self.cfg, _bot_role_tools, _scene_tools)
-                          if _approval and d['function']['name'] == _approval[0]] or None
+                _definitions = tool_definitions(
+                    self.cfg, _bot_role_tools, _scene_tools)
+                _natural_names = set()
+                if _approval:
+                    _tools = [d for d in _definitions
+                              if d['function']['name'] == _approval[0]] or None
+                else:
+                    _natural_defs = natural_tool_definitions(
+                        self.cfg, _bot_role_tools, _scene_tools,
+                        str(record.get("user_openid") or ""))
+                    _tools = _natural_defs or None
+                    _natural_names = {
+                        d['function']['name'] for d in _natural_defs}
+                    if _natural_names:
+                        # Never stream a speculative reply before a tool call.
+                        _stream_state = None
                 _memory_scopes = {}
                 if record.get("group_openid"):
                     _memory_scopes["group"] = \
@@ -4371,10 +4413,17 @@ class Bridge(OutboundSender):
                                 _fn.get("arguments") or "{}")
                         except Exception:
                             _args = None
+                        _call_name = str(_fn.get("name") or "")
                         _grant, _approval = _approval, None
+                        if (_grant is None and _call_name in _natural_names
+                                and isinstance(_args, dict)):
+                            # The tool was offered to the model this turn;
+                            # the registry still re-checks enabled/policy,
+                            # sender allowlist and argument schema.
+                            _grant = (_call_name, _args)
                         logger.info('tool dispatch: explicit_request=%s', bool(_grant))
                         _result = await asyncio.to_thread(
-                            run_tool, str(_fn.get("name") or ""),
+                            run_tool, _call_name,
                             _args, self.cfg,
                             self.memories, _memory_scopes,
                             self.timezones, _chat,
@@ -4697,13 +4746,13 @@ class Bridge(OutboundSender):
             )
         return None
 
-    async def _recall_last_own(self, record: dict) -> str:
+    async def _recall_last_own(self, record: dict, *, on_bound=None) -> str:
         """Recall the bot's own most recent message in this chat.
         Success is silent (the message disappearing is the feedback);
         failure gets one short honest reply instead of silence."""
         scene = str(record.get("scene") or "")
         chat_id = str(record.get("chat_id") or "")
-        status = await self._retractions.recall_last_own(record)
+        status = await self._retractions.recall_last_own(record, on_bound=on_bound)
         if status in ("empty", "failed"):
             await self._send_text_part(
                 scene, chat_id, "撤不回了，可能发太久了" if status == "failed"
@@ -5141,8 +5190,10 @@ class Bridge(OutboundSender):
             try:
                 value = await self._dispatch_action(name, args)
                 result.update({"ok": True, "result": value})
+                if name.startswith('recall_'):
+                    result.update(recalled=True, cleanup_pending=False)
             except PendingCleanup:
-                result.update(ok=True, pending_cleanup=True)
+                result.update(ok=True, recalled=True, cleanup_pending=True, pending_cleanup=True)
             except UncertainRecall:
                 result.update(ok=False, error='uncertain')
             except Exception as exc:
@@ -5341,6 +5392,8 @@ class Bridge(OutboundSender):
                         continue  # a reply is queued; outbox loop owns it
                     try:
                         record = json.loads(path.read_text(encoding="utf-8"))
+                        if record.get('recall_authorized') and record.get('bound_target'):
+                            continue  # only recall recovery can archive a bound command
                         received_ts = _parse_iso(str(record.get("received_at", "")))
                     except (json.JSONDecodeError, OSError):
                         received_ts = None

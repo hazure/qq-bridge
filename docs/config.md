@@ -128,6 +128,7 @@
 - `feedback_api_enabled` = `true`
 - `feedback_max_per_hour` = `5`
 - `feedback_tool_enabled` = `true`
+- `Problem.md`（本地工作区根目录，默认是 `state/` 的上级目录；无额外路径配置项）：由 `feature_feedback` 追加，包含编号、优先级、kind、标题、来源短码、详情、理由与验收/修复状态；自治巡检任务读取待处理条目，修复后标 `[x]` + `done` 并写补丁/测试结果。自然调用需要 `plugins.feedback.enabled=true` 且 `allowFrom` 包含 `*` 或发送者 OpenID。
 
 ### gateway_*
 
@@ -349,7 +350,7 @@
 
 ## 安全相关开关（新增）
 
-工具默认关闭。启用示例：`"plugins":{"web":{"enabled":true,"allowFrom":["具体发送者 OpenID"]}}`，并开启对应功能开关。仅当前 QQ 消息整条为 `/tool web_search {"query":"示例"}` 时允许这一轮执行一次同名、同参数的调用。网页、OCR、记忆、模型和工具返回都不能追加授权。缺失或空名单、未知群管身份均拒绝。普通聊天不再自动调用工具。旧配置升级须显式授权；紧急关闭用 `plugins: {}`。
+工具默认关闭（`feature_feedback` 在配置启用 `plugins.feedback` 后会自然提供给模型，用于记录问题/口述功能需求到 `Problem.md`，仍受发送者与参数 schema 约束）。启用示例：`"plugins":{"web":{"enabled":true,"allowFrom":["具体发送者 OpenID"]}}`，并开启对应功能开关。仅当前 QQ 消息整条为 `/tool web_search {"query":"示例"}` 时允许这一轮执行一次同名、同参数的调用。网页、OCR、记忆、模型和工具返回都不能追加授权。缺失或空名单、未知群管身份均拒绝。普通聊天不再自动调用工具。旧配置升级须显式授权；紧急关闭用 `plugins: {}`。
 
 `media_allowed_hosts` 独立限制图片、语音及文件下载，空或未配置时禁用下载；语音和图片共用归档大小、超时上限且拒绝跳转。语音下载失败仍可使用 QQ 事件自带的识别文字。`action_allowlist` 只授权可信本机动作队列中的明确动作名，缺失或空数组时拒绝。不要对群成员开放队列写权限。模型不能通过 `send_media` 读取 state 中的业务数据。
 
@@ -375,7 +376,9 @@
 
 撤回候选使用场景、会话和命令 ID 的摘要命名。仅持久化已授权的命令可在重投或重连时恢复。群主控身份依据 `allow_openids` 的平台 ID，昵称不能授权。普通非撤回队列仍使用消息 ID。
 
-在线心跳扫描 `pending_cleanup` 和有独立成功回执的 `requesting`，只补本地清理。未取得回执的 `requesting`（超时或中断）禁止自动重发。停机备份后由运维对照 QQ 核实：已撤改为 `pending_cleanup`，明确未撤改为 `bound` 后重试原任务，无法确定则保持原状。不能保证远端严格恰好一次。已完成和空命令去重保留至少 30 天，按会话下次变更清理；未完成不淘汰。`retracted_sources.json` 同样至少保留 30 天，下一次撤回清理过期标记。写前在决策或记忆锁内查标记，先发布标记再分别扫描存储，不反向嵌套锁。迟到决策脱敏、记忆写入拒绝。
+INBOX `task_type=retract_command` 的 `task_state` 从 `pending` 进入 `bound_target`，明确拒绝记 `failed`，结果不明记 `uncertain`。已绑定任务不受被动回复窗口清扫；重连只允许恢复原目标。`done` 表示命令归档，`recall_result=pending_cleanup` 表示本地联动还在排队。动作和群管结果的 `recalled=true, cleanup_pending=true` 同义，动作兼容旧字段 `pending_cleanup`。
+
+目标日志以 `bound` 表示未请求或明确拒绝，发出前写 `uncertain`（兼容旧 `requesting`）。在线心跳首轮及每轮只补 `pending_cleanup` 和有有效独立成功回执的未决项。未取得回执禁止自动重发。停机备份后由运维对照 QQ 核实：已撤改为 `pending_cleanup`，明确未撤改为 `bound` 后重试原任务，无法确定则保持原状。不能保证远端严格恰好一次。已完成和空命令去重保留至少 30 天，按会话下次变更清理；未完成不淘汰。`retracted_sources.json` 同样至少保留 30 天，下一次撤回清理过期标记。迟到决策脱敏、记忆写入拒绝。锁顺序见 [架构](architecture.md)。
 
 沿用 `recall_own_enabled`、`recall_own_trigger` 及上述轮转配置。队列撤回还需要 `actions_enabled` 和 `action_allowlist` 显式授权。
 

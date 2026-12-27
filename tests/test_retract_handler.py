@@ -169,7 +169,7 @@ class Retraction(unittest.IsolatedAsyncioTestCase):
         self.track()
         self.write()
         self.store.path.write_text(json.dumps({'group:g': [self.memory('m')]}))
-        self.qq.recall_group.side_effect = [OSError('offline'), {}]
+        self.qq.recall_group.side_effect = [ConnectionRefusedError('offline'), {}]
         await self.b._recall_last_own(self.cmd)
         self.b.api.post_group_message.assert_awaited_once()
         self.assertFalse(self.rows()[0].get('retracted'))
@@ -365,7 +365,7 @@ class Retraction(unittest.IsolatedAsyncioTestCase):
         event.content, event.message_id = '撤回上一条', 'command'
         event.user_id, event.message_type = 'owner', 'text'
         event.attachments, event.msg_elements = [], []
-        self.qq.recall_group.side_effect = [OSError('offline'), {}, {}]
+        self.qq.recall_group.side_effect = [ConnectionRefusedError('offline'), {}, {}]
         for chat in ('g', 'other', 'g', 'g'):
             event.chat_id = chat
             await b.on_message_event('GROUP_AT_MESSAGE_CREATE', {'author': {'username': 'sender'}})
@@ -381,7 +381,7 @@ class Retraction(unittest.IsolatedAsyncioTestCase):
         record = dict(self.cmd, recall_authorized=True, mentions_bot=True,
                       received_at=datetime.now(timezone.utc).isoformat())
         path.write_text(json.dumps(record))
-        self.qq.recall_group.side_effect = [OSError('offline'), {}]
+        self.qq.recall_group.side_effect = [ConnectionRefusedError('offline'), {}]
         await self.b._resume_recall(path, record)
         self.track('later', 'different')
         restarted = self.bridge()
@@ -440,6 +440,9 @@ class Retraction(unittest.IsolatedAsyncioTestCase):
                                                    dict(number=number, msg_id=msg, content='keep'))
                 barrier.wait()
 
+                writers[index]._write_decision(dict(chat_id='g', msg_id=f'source{batch}'),
+                                               dict(late=index, content='late'))
+
         with ThreadPoolExecutor(max_workers=6) as pool:
             futures = [pool.submit(produce, i) for i in range(6)]
             try:
@@ -461,6 +464,9 @@ class Retraction(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sorted(r['number'] for r in numbered), list(range(600)))
         self.assertTrue(all(r['content'] == 'keep' and not r.get('retracted') for r in numbered))
         targets = [r for r in rows if 'number' not in r]
-        self.assertCountEqual([r['msg_id'] for r in targets], [f'source{i}' for i in range(10)])
+        self.assertCountEqual([r['msg_id'] for r in targets if 'late' not in r],
+                              [f'source{i}' for i in range(10)])
+        self.assertCountEqual([(r['msg_id'], r['late']) for r in targets if 'late' in r],
+                              [(f'source{i}', j) for i in range(10) for j in range(6)])
         self.assertTrue(all(r['retracted'] and r['content'] == '[retracted]' for r in targets))
         self.assertEqual(self.qq.recall_group.await_count, 10)

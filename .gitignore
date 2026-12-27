@@ -17,3 +17,12 @@ __pycache__/
 deploy_key*
 .env.gpg
 .coverage
+# local operator/agent tooling and live feedback state (not production code)
+/.agents/
+/.awesome-python-dev/
+/.opencode/
+/.openchamber/
+/.python-skills/
+/AGENTS.md
+/opencode.json
+/Problem.md

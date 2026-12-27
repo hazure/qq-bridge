@@ -15,12 +15,23 @@ set -u
 umask 077
 BRIDGE_DIR="${BRIDGE_DIR:-/root/qq-bridge}"
 REPO_DIR="${REPO_DIR:-/root/qq-bridge-repo}"
+if [ "${QQ_BRIDGE_DISABLE_AUTO_UPDATE:-0}" = "1" ] \
+   || [ -e /etc/qq-bridge/AUTO_UPDATE_DISABLED ]; then
+  echo "[$(date '+%F %T')] automatic updates disabled by operator; refusing update"
+  exit 0
+fi
 HEALTH_TIMEOUT="${HEALTH_TIMEOUT_S:-180}"
 KILL_GRACE="${KILL_GRACE_S:-5}"
 cd "$BRIDGE_DIR" || exit 1
 mkdir -p logs state releases
 renice -n -5 -p $$ >/dev/null 2>&1 || true
 log(){ echo "[$(date '+%F %T')] $*"; }
+if [ "${QQ_BRIDGE_DISABLE_AUTO_UPDATE:-0}" = "1" ] \
+   || [ -e /etc/qq-bridge/AUTO_UPDATE_DISABLED ] \
+   || [ -e state/AUTO_UPDATE_DISABLED ]; then
+  log "automatic updates disabled by operator; refusing update"
+  exit 0
+fi
 SHARED="state logs inbox outbox events actions proactive done .venv .venv-decision .env .env.gpg config.json"
 START_CMD="${START_CMD:-cd $BRIDGE_DIR/current && setsid $BRIDGE_DIR/.venv/bin/python bootstrap.py >> $BRIDGE_DIR/logs/bridge.log 2>&1 & echo \$! > $BRIDGE_DIR/state/bridge.pid}"
 

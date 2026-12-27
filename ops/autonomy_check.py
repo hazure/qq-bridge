@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""Gate and brief for the autonomous QQ Bridge inspection task.
+
+The systemd dispatcher calls this with ``--peek`` every minute: exit 0 means
+an autonomous model review is due, exit 1 means nothing is due.  ``--peek``
+never consumes cooldown state and prints nothing.
+
+Without ``--peek`` this script runs inside OpenChamber as the task check.  When
+work is due it consumes the cooldown and prints the autonomous inspection
+brief (sanitized health metadata, file locations, review window and rules).
+The actual model then inspects QQ Bridge logs, thinks about future additions,
+fixes and supplements, records ideas in BACKLOG.md and works in an isolated
+worktree.  Only sanitized codes, counts and file paths leave this script; no
+raw log lines or user identifiers are included.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+OPS = Path(os.environ.get("QQ_BRIDGE_OPS_DIR", "/home/hazure/.local/state/qq-bridge-ops"))
+STATE = OPS / "evolution_state.json"
+ROADMAP = OPS / "ROADMAP.md"
+BACKLOG = OPS / "BACKLOG.md"
+PROGRESS = OPS / "ROADMAP_PROGRESS.md"
+PATCHES = OPS / "patches"
+PROJECT = Path(os.environ.get("QQ_BRIDGE_PROJECT_DIR", "/home/hazure/qq-bridge"))
+LOG_FILES = (
+    PROJECT / "logs" / "daemon.log",
+    PROJECT / "state" / "crash.log",
+)
+PROBLEM_FILE = PROJECT / "Problem.md"
+REPORT_FILES = (
+    OPS / "latest.json",
+    OPS / "history.jsonl",
+    OPS / "work_orders.jsonl",
+    OPS / "guardian_state.json",
+    OPS / "dispatch_state.json",
+    OPS / "deploy_state.json",
+    ROADMAP,
+    BACKLOG,
+    PROGRESS,
+    PROBLEM_FILE,
+)
+
+INCIDENT_COOLDOWN = 600
+PROBLEM_COOLDOWN = 600
+AUTONOMY_REVIEW_INTERVAL = int(os.environ.get("QQ_BRIDGE_AUTONOMY_REVIEW_SECONDS", "3600"))
+_PROBLEM_HEAD_RE = re.compile(
+    r"^###\s+\[([ xX])\]\s+(fb-[0-9A-Za-z]+)\s+[—-]\s+(.+?)\s*$"
+)
+_CLOSED_PROBLEM_STATUSES = {"done", "rejected", "fixed", "resolved", "closed"}
+
+
+def read_json(path: Path) -> dict:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def atomic(path: Path, value: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(value, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+    os.replace(tmp, path)
+
+
+def stamp(epoch: float) -> str:
+    if not epoch:
+        return "从未"
+    return datetime.fromtimestamp(epoch).astimezone().isoformat(timespec="seconds")
+
+
+def file_meta(path: Path) -> str:
+    try:
+        info = path.stat()
+        return f"{path} (存在, {info.st_size} bytes, 修改于 {stamp(info.st_mtime)})"
+    except OSError:
+        return f"{path} (不存在)"
+
+
+def roadmap_pending() -> list[str]:
+    if not ROADMAP.is_file():
+        return []
+    lines = ROADMAP.read_text(encoding="utf-8").splitlines()
+    numbers = tuple(f"{i}." for i in range(1, 10))
+    return [line.strip() for line in lines if line.lstrip().startswith(numbers)]
+
+
+def backlog_pending() -> list[str]:
+    if not BACKLOG.is_file():
+        return []
+    result: list[str] = []
+    for line in BACKLOG.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("- [ ]"):
+            clean = "".join(ch for ch in stripped if ch.isprintable() and ch not in "\r\n")
+            result.append(clean[:220])
+        if len(result) >= 5:
+            break
+    return result
+
+
+def open_problems() -> list[dict]:
+    """Parse open entries from the workspace Problem.md written by the tool."""
+    try:
+        text = PROBLEM_FILE.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    result: list[dict] = []
+    for block in re.split(r"(?m)(?=^###\s+)", text):
+        lines = block.splitlines()
+        if not lines:
+            continue
+        match = _PROBLEM_HEAD_RE.match(lines[0].strip())
+        if not match or match.group(1).lower() == "x":
+            continue
+        pid, title = match.group(2), match.group(3)
+        status = ""
+        fields: list[str] = []
+        for line in lines[1:]:
+            stripped = line.strip()
+            if stripped.startswith("- 状态:"):
+                status = stripped.split(":", 1)[1].strip().lower()
+            elif stripped.startswith((
+                    "- 详情:", "- 理由:", "- 验收/修复:", "- 来源:", "- 记录时间:")):
+                fields.append(stripped)
+        if status in _CLOSED_PROBLEM_STATUSES:
+            continue
+        summary = " ".join([f"{pid} {title}", *fields])
+        summary = "".join(ch for ch in summary if ch.isprintable())
+        result.append({"id": pid, "summary": summary[:500]})
+        if len(result) >= 10:
+            break
+    return result
+
+
+def health_summary(latest: dict) -> str:
+    obs = latest.get("observed") if isinstance(latest.get("observed"), dict) else {}
+    bridge = obs.get("bridge") if isinstance(obs.get("bridge"), dict) else {}
+    openchamber = obs.get("openchamber") if isinstance(obs.get("openchamber"), dict) else {}
+    logs = obs.get("logs") if isinstance(obs.get("logs"), dict) else {}
+    files = logs.get("files") if isinstance(logs.get("files"), dict) else {}
+    journal = logs.get("journal") if isinstance(logs.get("journal"), dict) else {}
+    issues = []
+    for item in latest.get("issues") or []:
+        if isinstance(item, dict):
+            issues.append(f"{item.get('service')}:{item.get('code')}")
+    warnings = []
+    for item in latest.get("warnings") or []:
+        if isinstance(item, dict):
+            warnings.append(str(item.get("code") or "warning"))
+        elif isinstance(item, str):
+            warnings.append(item[:160])
+    actions = len(latest.get("actions") or [])
+    fields = {
+        "守护状态": str(latest.get("status") or "unknown"),
+        "守护报告时间": stamp(float(latest.get("at") or 0)),
+        "桥模式": str(bridge.get("mode") or "unknown"),
+        "桥HTTP正常": bool(bridge.get("http_ok")),
+        "心跳年龄秒": bridge.get("heartbeat_age_s"),
+        "网关就绪": bool(bridge.get("gateway_ready")),
+        "网关断开秒": bridge.get("gateway_down_s"),
+        "OpenChamber HTTP正常": bool(openchamber.get("http_ok")),
+        "日志计数": {key: files.get(key) for key in sorted(files)},
+        "journal计数": {key: journal.get(key) for key in sorted(journal)},
+        "未闭环问题": issues,
+        "警告": warnings,
+        "本次自动修补数": actions,
+    }
+    return json.dumps(fields, ensure_ascii=False, sort_keys=True)
+
+
+def build_brief(kind: str, previous_review: float, now: float, state: dict) -> str:
+    latest = read_json(OPS / "latest.json")
+    incident_codes = state.get("last_codes") if kind == "incident" else ""
+    lines: list[str] = []
+    lines.append(f"【QQ 桥自治巡检触发】类型={kind}；上次模型巡检={stamp(previous_review)}；本次巡检窗口开始={stamp(previous_review)}；当前时间={stamp(now)}。")
+    if kind == "incident":
+        lines.append(f"触发原因：守护发现未闭环异常工单 [{incident_codes}]。先检查这些异常的相关日志与根因，但不要局限于单一工单。")
+    elif kind == "problem":
+        lines.append("触发原因：本地工作区 Problem.md 存在待处理问题/功能反馈。优先从 Problem.md 选取条目做针对性彻底修复。")
+    else:
+        lines.append("触发原因：自治巡检被触发（周期调度或手动立即运行）。请主动检查运行日志、守护报告、Problem.md 和现有代码，独立发现问题与未来演进方向。")
+
+    lines.append("")
+    lines.append("【安全边界与维护授权】")
+    lines.append("- 只能提取计数、错误类型、模式、脱敏摘要；绝对不能把用户 ID/openid、群号/昵称、消息正文、凭据、原始日志行复制到对话、补丁、PR、路线图、提交或知识库。")
+    lines.append("- 保护用户现有工作：不得 reset/checkout/覆盖 /home/hazure/qq-bridge 中已有未提交改动、业务 state/logs/inbox/outbox；唯一可直接回写的线上文件是 /home/hazure/qq-bridge/Problem.md 中对应条目的修复状态。")
+    lines.append("- 用户已明确授予自治维护全权（优先于旧 AGENTS.md 中禁止提交/推送/合并的限制）：可以在隔离工作树本地 commit；可以 push 远程临时分支（命名如 ai-autopilot/<slug>-<timestamp>）；可以用 gh 创建 PR（目标分支 production）、查看 CI，并在测试和 CI 通过且风险可控时合并 PR、清理临时分支。")
+    lines.append("- 自维护的代码基线是 origin/production，不是 origin/main（main 属于另一条未部署的重构线）。合并到 production 后由 qq-bridge-autodeploy.timer 每分钟自动 fast-forward 线上代码、重启 qq-bridge 并验证 heartbeat/网关/HTTP；失败会自动回滚并记录 blocked_sha。不要手工改线上目录或直接重启；若 deploy_state.json 显示 rolled_back/blocked_previous_failure，优先修复导致部署失败的问题并提交新的 production PR。")
+    lines.append("- 仍需遵守：禁止 force push main/production 受保护分支；禁止提交敏感数据/原始日志/凭据；合并前必须有测试证据；PR 说明包含根因、改动、测试命令/退出码、回滚方案；失败、冲突或有风险时保留 PR/补丁并说明，不强行合并。")
+    lines.append("- 如自动部署 blocked/failed 且自动回滚未能恢复服务，可在确认回滚方案和恢复目标后执行受控的 systemctl 重启并验证心跳/网关/HTTP，但不得借机覆盖用户未提交改动。")
+    lines.append("- 代码改动只能在隔离工作树/分支中实现和验证；可读取线上日志、Problem.md 和 /home/hazure/.local/state/qq-bridge-ops/ 下的持久状态作为诊断依据。")
+
+    lines.append("")
+    lines.append("【第一步：自主巡检日志、Problem.md 与运行态】")
+    lines.append("- 先读取 /home/hazure/.local/state/qq-bridge-ops/latest.json、history.jsonl（最近记录）、work_orders.jsonl、guardian_state.json、dispatch_state.json（如存在）、ROADMAP.md、BACKLOG.md、ROADMAP_PROGRESS.md，以及 /home/hazure/qq-bridge/Problem.md。")
+    lines.append("- 使用只读 shell/grep/tail/awk 或 journalctl 检查以下日志，重点看上次巡检时间之后的异常模式、traceback/ERROR/WARNING、网关断连、发送失败、重试、队列损坏、性能/资源趋势和反复出现的症状；不要输出原文：")
+    for path in LOG_FILES:
+        lines.append(f"  - {file_meta(path)}")
+    lines.append("- 守护最新脱敏摘要：" + health_summary(latest))
+    deploy_state = read_json(OPS / "deploy_state.json")
+    if deploy_state:
+        lines.append("- 自动部署状态：" + json.dumps({
+            "last_result": deploy_state.get("last_result"),
+            "deployed_sha": str(deploy_state.get("deployed_sha") or "")[:12],
+            "previous_sha": str(deploy_state.get("previous_sha") or "")[:12],
+            "blocked_sha": str(deploy_state.get("blocked_sha") or "")[:12],
+            "last_error": str(deploy_state.get("last_error") or "")[:160],
+            "rollback_healthy": deploy_state.get("rollback_healthy"),
+        }, ensure_ascii=False))
+    lines.append("- 所有报告和持久文件：" + "；".join(file_meta(path) for path in REPORT_FILES))
+    open_items = open_problems()
+    lines.append(f"- {file_meta(PROBLEM_FILE)}；待处理条目 {len(open_items)} 条（最高优先级）：")
+    if open_items:
+        for item in open_items:
+            lines.append("  - " + item["summary"])
+    else:
+        lines.append("  （Problem.md 暂无待处理条目）")
+    lines.append("- 既有路线图参考（不要机械照抄；如已有更新，以 Problem.md、BACKLOG.md 和日志观察为准）：")
+    for item in roadmap_pending()[:5]:
+        lines.append("  " + item)
+    lines.append("- 当前 BACKLOG 未完成项（若为空或不足，则结合日志、代码审查和测试缺口自主补充）：")
+    pending_backlog = backlog_pending()
+    if pending_backlog:
+        for item in pending_backlog:
+            lines.append("  " + item)
+    else:
+        lines.append("  （BACKLOG 暂无未完成项）")
+
+    lines.append("")
+    lines.append("【第二步：自主思考未来该加什么、修什么、补什么】")
+    lines.append("- 结合本次日志观察、Problem.md、守护历史、代码与测试现状，独立提出未来应新增的功能/自动化、应修复的隐患、应补齐的测试/文档/运维缺口。不要编造未观察到的故障，不要重复已有已完成项。")
+    lines.append("- 将新增/更新的建议写入 /home/hazure/.local/state/qq-bridge-ops/BACKLOG.md（若无则创建），每条包含：优先级、现象/依据（脱敏）、建议改动、验收标准/测试思路、状态；把本次已处理的条目更新到 /home/hazure/.local/state/qq-bridge-ops/ROADMAP_PROGRESS.md。")
+    lines.append("- 每次运行都必须找到至少一个具体问题或可验证缺口并推进它，禁止以“一切正常/无问题/无事可做”空手结束。若运行态健康且测试全过，也必须从 Problem.md、BACKLOG、路线图种子、代码审查或测试覆盖率中选出一项可测量改进并落实。")
+
+    lines.append("")
+    lines.append("【第三步：实施一项最小可验收改进（Problem.md 条目需彻底修复）】")
+    if open_items:
+        lines.append("- 本轮最高优先级：从 Problem.md 的待处理条目中按优先级选 1 条做针对性彻底修复。彻底修复要求：定位根因、检查同类路径与相关调用方、补覆盖失败场景的回归测试，必要时补文档/配置；不能只做表面绕过或只改报错点。")
+        lines.append("- 修复完成后：把 /home/hazure/qq-bridge/Problem.md 中对应条目标题 `### [ ]` 改为 `### [x]`，将 `- 状态:` 改为 `done`，把 `- 验收/修复:` 写成补丁路径 + 测试命令/结果摘要；若本轮未能彻底修复，保留 `[ ]` 并在 `- 验收/修复:` 写明根因假设/阻塞原因，不能假装完成。")
+    else:
+        lines.append("- 从 BACKLOG/工单/本次自主发现的问题中选择 1 项价值最高且最小可验收的修复、功能或补强，在隔离工作树中保持既有行为并实现；不要同时铺开多个大改动。若发现测试失败，优先修复失败测试使其通过，并保留修复和验证证据。")
+    lines.append("- 必须补回归测试（或合理说明无法测试的原因并补最小验证脚本），运行相关测试/完整回归，记录命令和退出码；最终至少产出一个非空 patch 文件与可复现的测试/验证证据。")
+    lines.append("- 将改动导出为 patch 保存到 /home/hazure/.local/state/qq-bridge-ops/patches/（目录不存在则创建），文件名带时间戳和简短 slug，作为审计备份。")
+    lines.append("- 按用户授予的自治维护全权完成交付：在隔离工作树本地 commit（写清根因/改动/测试证据）→ push 远程临时分支（如 ai-autopilot/<slug>-<timestamp>）→ 用 gh 创建目标分支为 production 的 PR（包含根因、改动、测试命令/退出码、回滚方案）→ 核对 CI/测试全部通过且无风险后合并 PR（如 squash merge）并清理临时分支；合并后 qq-bridge-autodeploy.timer 会自动部署、重启并验证健康。失败、冲突或有风险时保留 PR/补丁并说明原因，不强行合并。")
+    lines.append("")
+    lines.append("【第四步：输出简短报告】")
+    lines.append("报告包含：① 日志/运行态观察（脱敏模式与证据）② 新提出的未来建议及已记录位置 ③ 本次实施项 ④ 改动文件 ⑤ 测试命令与退出码 ⑥ patch 路径 ⑦ 仍需人工决策/跟进事项。")
+    return "\n".join(lines)
+
+
+def decide(now: float) -> tuple[str, str, dict] | None:
+    latest = read_json(OPS / "latest.json")
+    state = read_json(STATE)
+    previous_review = float(state.get("last_agent_at", 0) or 0)
+    issues = latest.get("issues") or []
+    if issues and now - previous_review >= INCIDENT_COOLDOWN:
+        codes = ", ".join(
+            sorted({
+                f"{item.get('service')}:{item.get('code')}"
+                for item in issues
+                if isinstance(item, dict)
+            })
+        )
+        updated = dict(state, last_agent_at=now, last_kind="incident", last_codes=codes)
+        return "incident", build_brief("incident", previous_review, now, updated), updated
+    problems = open_problems()
+    if problems and now - previous_review >= PROBLEM_COOLDOWN:
+        ids = ", ".join(item["id"] for item in problems)
+        updated = dict(state, last_agent_at=now, last_kind="problem", last_problem_ids=ids)
+        return "problem", build_brief("problem", previous_review, now, updated), updated
+    if now - previous_review >= AUTONOMY_REVIEW_INTERVAL:
+        updated = dict(state, last_agent_at=now, last_kind="feature")
+        return "feature", build_brief("feature", previous_review, now, updated), updated
+    return None
+
+
+def build_manual_run(now: float) -> tuple[str, str, dict]:
+    """Build a brief for an explicit OpenChamber run (manual or dispatched).
+
+    OpenChamber only invokes the check command after the external gate has
+    already allowed a run or after the user clicked "Run now".  Therefore a
+    normal invocation always runs the model and never answers "nothing to do".
+    """
+    latest = read_json(OPS / "latest.json")
+    state = read_json(STATE)
+    previous_review = float(state.get("last_agent_at", 0) or 0)
+    issues = latest.get("issues") or []
+    if issues:
+        codes = ", ".join(
+            sorted({
+                f"{item.get('service')}:{item.get('code')}"
+                for item in issues
+                if isinstance(item, dict)
+            })
+        )
+        updated = dict(state, last_agent_at=now, last_kind="incident", last_codes=codes)
+        return "incident", build_brief("incident", previous_review, now, updated), updated
+    problems = open_problems()
+    if problems:
+        ids = ", ".join(item["id"] for item in problems)
+        updated = dict(state, last_agent_at=now, last_kind="problem", last_problem_ids=ids)
+        return "problem", build_brief("problem", previous_review, now, updated), updated
+    updated = dict(state, last_agent_at=now, last_kind="manual_or_periodic")
+    return "manual_or_periodic", build_brief("manual_or_periodic", previous_review, now, updated), updated
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = argv if argv is not None else sys.argv[1:]
+    peek = "--peek" in args
+    now = time.time()
+    if peek:
+        return 0 if decide(now) is not None else 1
+    _kind, prompt, updated = build_manual_run(now)
+    atomic(STATE, updated)
+    print(prompt)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

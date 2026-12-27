@@ -3470,6 +3470,119 @@ def test_feedback_concurrency(tmp):
           and len(entries) == 1 + 2 * 150)
 
 
+def test_problem_md_feedback(tmp):
+    from features import FeedbackStore, FEEDBACK_TOOLS
+    state = Path(tmp) / "problem_state"
+    store = FeedbackStore(state)
+    problem = Path(tmp) / "Problem.md"
+    check("problem md initialized",
+          problem.exists() and "Problem.md" in problem.read_text(
+              encoding="utf-8"))
+    ctx = {"scene": "group", "group_openid": "GROUPOID123456",
+           "speaker_label": "星野梓の猫喵",
+           "speaker_openid": "USEROID1234567"}
+    args = {"kind": "feature", "title": "口述想做每日签到功能",
+            "detail": "群友希望每天签到攒积分",
+            "reason": "增加群聊互动和回访", "priority": "high"}
+    cfg = {"feedback_max_per_hour": 99}
+    out = run_feedback_tool("feature_feedback", args, cfg, store, ctx)
+    entry = store.entries()[0]
+    text = problem.read_text(encoding="utf-8")
+    check("problem md records feedback entry",
+          "已记录反馈编号fb-" in out
+          and f"### [ ] {entry['id']} — [P1][feature] 口述想做每日签到功能"
+          in text
+          and "- 状态: new" in text
+          and "群友希望每天签到攒积分" in text
+          and "增加群聊互动和回访" in text
+          and "待自治巡检处理" in text)
+    check("problem md avoids full openid",
+          "USEROID1234567" not in text
+          and "GROUPOID123456" not in text
+          and "oid-USEROI" in text)
+    check("feedback description names Problem.md",
+          "Problem.md" in FEEDBACK_TOOLS[0]["function"]["description"])
+    dup = run_feedback_tool("feature_feedback", args, cfg, store, ctx)
+    check("duplicate feedback does not duplicate problem md",
+          "已经记录过了" in dup
+          and problem.read_text(encoding="utf-8").count(
+              f"### [ ] {entry['id']}") == 1)
+    updated, _missing = store.ack([entry["id"]], "seen")
+    text_seen = problem.read_text(encoding="utf-8")
+    seen_block = text_seen[text_seen.index(f"### [ ] {entry['id']}"):]
+    check("problem md seen keeps open checkbox",
+          updated == [entry["id"]]
+          and "- 状态: seen" in seen_block)
+    store.ack([entry["id"]], "done")
+    text_done = problem.read_text(encoding="utf-8")
+    done_block = text_done[text_done.index(f"### [x] {entry['id']}"):]
+    check("problem md done closes checkbox and status",
+          "### [x] " + entry["id"] in text_done
+          and "- 状态: done" in done_block)
+    # Existing JSONL-only feedback migrates into Problem.md on store open.
+    old_state = Path(tmp) / "problem_migrate_state"
+    old_state.mkdir(parents=True)
+    (old_state / "feedback.jsonl").write_text(json.dumps({
+        "id": "fb-migrate1", "at": "2026-12-27T00:00:00+00:00",
+        "at_ts": 1.0, "kind": "bug", "title": "旧队列问题",
+        "detail": "旧详情", "reason": "旧理由", "priority": "low",
+        "scene": "private", "group_openid_short": "",
+        "speaker_label": "旧用户", "speaker_openid_short": "oid-OLDUS",
+        "status": "new"}) + "\n", encoding="utf-8")
+    FeedbackStore(old_state)
+    migrated = (Path(tmp) / "Problem.md").read_text(encoding="utf-8")
+    check("problem md migrates existing jsonl entries",
+          "### [ ] fb-migrate1 — [P3][bug] 旧队列问题" in migrated)
+    # Natural tool offering: only feedback, authorized sender, enabled plugin.
+    from features import natural_tool_definitions
+    on_cfg = {"feedback_tool_enabled": True,
+              "plugins": {"feedback": {"enabled": True,
+                                       "allowFrom": ["*"]}}}
+    defs = natural_tool_definitions(on_cfg, bot_role="member",
+                                    scene="group", sender="any-user")
+    check("natural feedback tool offered with enabled wildcard plugin",
+          [d["function"]["name"] for d in defs] == ["feature_feedback"])
+    check("natural feedback hidden when plugin disabled",
+          natural_tool_definitions({"plugins": {}}, "member", "group",
+                                   "any-user") == [])
+    check("natural feedback respects sender allowlist",
+          natural_tool_definitions(
+              {"feedback_tool_enabled": True,
+               "plugins": {"feedback": {"enabled": True,
+                                        "allowFrom": ["allowed"]}}},
+              "member", "group", "denied") == [])
+    # Wildcard allowFrom authorizes natural dispatch through the real gate.
+    natural_args = {"kind": "limitation", "title": "不会做某件事",
+                    "detail": "需要新能力", "reason": "现有能力不够"}
+    natural_out = dispatch(
+        "feature_feedback", natural_args,
+        {"feedback_tool_enabled": True,
+         "plugins": {"feedback": {"enabled": True,
+                                  "allowFrom": ["*"]}}},
+        feedback_store=FeedbackStore(Path(tmp) / "natural_state"),
+        feedback_context=ctx, sender="any-user",
+        approval=("feature_feedback", natural_args))
+    check("wildcard plugin dispatch writes problem md",
+          "已记录反馈编号fb-" in natural_out
+          and "不会做某件事" in (
+              Path(tmp) / "Problem.md").read_text(encoding="utf-8"))
+    # Prompt wiring: capability/daemon/config mention Problem.md & oral requests.
+    cap = capability_prompt({})
+    check("capability teaches Problem.md feedback",
+          "Problem.md" in cap and "口述" in cap
+          and "feature_feedback" in cap)
+    root = Path(__file__).resolve().parent.parent
+    daemon_src = (root / "daemon.py").read_text(encoding="utf-8")
+    check("daemon wires natural feedback offering",
+          "natural_tool_definitions" in daemon_src
+          and "_natural_names" in daemon_src)
+    check("daemon prompt mentions Problem.md",
+          '"Problem.md" not in system' in daemon_src)
+    # Deployment config.json is intentionally not asserted here: test.sh
+    # restores the committed config in its temp copy; the live workspace
+    # config is verified separately during rollout.
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         test_memory(tmp)
@@ -3479,6 +3592,7 @@ def main():
         test_timezone(tmp)
         test_aliases(tmp)
         test_feedback(tmp)
+        test_problem_md_feedback(tmp)
         test_feedback_concurrency(tmp)
         test_stickers(tmp)
         test_cost_ledger_and_trim(tmp)

@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+"""Automatic production deployment for QQ Bridge.
+
+The autonomous maintenance workflow merges fixes into the remote
+``production`` branch.  This timer-driven script watches that branch,
+fast-forwards the live checkout in ``/home/hazure/qq-bridge``, restarts
+``qq-bridge.service``, verifies heartbeat/gateway/HTTP health, and rolls
+back to the previous commit if verification fails.
+
+Safety properties:
+- only fast-forward merges from the configured production branch;
+- refuses to overwrite tracked local modifications;
+- blocks a failed target SHA from retry loops until a new commit arrives;
+- serialises deployments with a file lock;
+- records sanitized state/history under the persistent ops state dir.
+
+Local-only files (state/, logs/, Problem.md, .env, skill dirs) are never
+touched by the fast-forward merge.
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+DEFAULT_PROJECT = Path("/home/hazure/qq-bridge")
+DEFAULT_STATE_DIR = Path("/home/hazure/.local/state/qq-bridge-ops")
+DEFAULT_REMOTE = "origin"
+DEFAULT_BRANCH = "production"
+DEFAULT_HEALTH_URL = "http://127.0.0.1:8000/"
+DEFAULT_WAIT_SECONDS = 45.0
+DEFAULT_POLL_SECONDS = 1.0
+GIT_TIMEOUT = 30
+# The host's DNS may return an unreachable github.com address; try known
+# GitHub HTTPS edge IPs when fetching over HTTPS.  Override with env.
+DEFAULT_GITHUB_IPS = (
+    "20.6.7.17",
+    "20.87.245.0",
+    "4.237.22.38",
+    "20.207.73.82",
+    "20.27.177.113",
+    "20.200.245.247",
+)
+
+
+def read_json(path: Path) -> dict:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def atomic_write(path: Path, value: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(value, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+    os.replace(tmp, path)
+
+
+def append_history(path: Path, row: dict) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+
+def git(project: Path, args: list[str], *, timeout: float = GIT_TIMEOUT,
+        config: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
+    cmd = ["git", "-C", str(project)]
+    for item in config:
+        cmd.extend(["-c", item])
+    cmd.extend(args)
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return subprocess.run(cmd, capture_output=True, text=True,
+                          timeout=timeout, check=False, env=env)
+
+
+def _github_ips() -> list[str]:
+    raw = os.environ.get("QQ_BRIDGE_GITHUB_IPS", "").strip()
+    if raw:
+        return [part.strip() for part in raw.split(",") if part.strip()]
+    return list(DEFAULT_GITHUB_IPS)
+
+
+def fetch_branch(project: Path, remote: str, branch: str,
+                 timeout: float) -> tuple[bool, str]:
+    refspec = f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"
+    url_proc = git(project, ["remote", "get-url", remote], timeout=8)
+    url = (url_proc.stdout or "").strip() if url_proc.returncode == 0 else ""
+    attempts: list[tuple[str, ...]] = []
+    if url.startswith("https://github.com/"):
+        attempts.extend(
+            (f"http.curloptResolve=github.com:443:{ip}",)
+            for ip in _github_ips())
+    attempts.append(())
+    errors: list[str] = []
+    for cfg in attempts:
+        try:
+            result = git(project, ["fetch", "--no-tags", remote, refspec],
+                         timeout=timeout, config=cfg)
+        except subprocess.TimeoutExpired:
+            errors.append("timeout")
+            continue
+        if result.returncode == 0:
+            return True, ""
+        detail = (result.stderr or result.stdout or "").strip().splitlines()
+        errors.append(detail[-1][:120] if detail else f"rc_{result.returncode}")
+    return False, (errors[-1] if errors else "fetch_failed")[:160]
+
+
+def rev_parse(project: Path, rev: str) -> str | None:
+    try:
+        result = git(project, ["rev-parse", "--verify", rev], timeout=8)
+    except subprocess.TimeoutExpired:
+        return None
+    if result.returncode != 0:
+        return None
+    sha = (result.stdout or "").strip()
+    return sha if sha else None
+
+
+class LiveOps:
+    """Real systemd restart + heartbeat/gateway/HTTP verification."""
+
+    def __init__(self, project: Path, *, wait_seconds: float = DEFAULT_WAIT_SECONDS,
+                 poll_seconds: float = DEFAULT_POLL_SECONDS,
+                 health_url: str = DEFAULT_HEALTH_URL) -> None:
+        self.project = Path(project)
+        self.wait_seconds = float(wait_seconds)
+        self.poll_seconds = float(poll_seconds)
+        self.health_url = health_url
+        self._restart_started = 0.0
+        self.last_detail = ""
+
+    def restart(self, project: Path) -> None:
+        self._restart_started = time.time()
+        result = subprocess.run(
+            ["sudo", "-n", "systemctl", "restart", "qq-bridge.service"],
+            capture_output=True, text=True, timeout=40, check=False)
+        if result.returncode != 0:
+            raise RuntimeError(f"systemctl_restart_rc_{result.returncode}")
+
+    def health_ok(self, project: Path) -> bool:
+        project = Path(project)
+        deadline = time.monotonic() + self.wait_seconds
+        started = self._restart_started or (time.time() - 1.0)
+        detail = "timeout"
+        while time.monotonic() < deadline:
+            try:
+                active = subprocess.run(
+                    ["systemctl", "is-active", "--quiet", "qq-bridge.service"],
+                    timeout=5, check=False)
+                pid_proc = subprocess.run(
+                    ["systemctl", "show", "qq-bridge.service",
+                     "-p", "MainPID", "--value"],
+                    capture_output=True, text=True, timeout=5, check=False)
+                main_pid = int((pid_proc.stdout or "0").strip() or 0)
+                heartbeat = read_json(project / "state" / "heartbeat.json")
+                hb_ts = float(heartbeat.get("ts") or 0)
+                hb_pid = int(heartbeat.get("pid") or 0)
+                if (active.returncode != 0 or main_pid <= 0
+                        or hb_pid != main_pid
+                        or hb_ts < started - 2
+                        or heartbeat.get("gateway_ready") is not True):
+                    time.sleep(self.poll_seconds)
+                    continue
+                with urllib.request.urlopen(self.health_url, timeout=3) as response:
+                    status = response.status
+                    body = response.read(128).decode("utf-8", "replace")
+                if status == 200 and "qq-bridge alive" in body:
+                    self.last_detail = "healthy"
+                    return True
+                detail = f"http_{status}"
+            except Exception as exc:
+                detail = type(exc).__name__
+            time.sleep(self.poll_seconds)
+        self.last_detail = detail
+        return False
+
+
+class FakeNoopOps:
+    """Used by --dry-run / tests that do not touch systemd."""
+
+    def restart(self, project: Path) -> None:
+        return None
+
+    def health_ok(self, project: Path) -> bool:
+        return True
+
+
+def deploy_once(project: Path, *, remote: str = DEFAULT_REMOTE,
+                branch: str = DEFAULT_BRANCH, state_dir: Path | None = None,
+                ops=None, fetch_timeout: float = 20.0,
+                poll_seconds: float = 0.05, wait_seconds: float = 1.0,
+                now_fn=time.time) -> dict:
+    project = Path(project)
+    state_dir = Path(state_dir) if state_dir is not None else DEFAULT_STATE_DIR
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    state_path = state_dir / "deploy_state.json"
+    history_path = state_dir / "deploy_history.jsonl"
+    lock_path = state_dir / "deploy.lock"
+    ops = ops if ops is not None else LiveOps(
+        project, wait_seconds=wait_seconds or DEFAULT_WAIT_SECONDS,
+        poll_seconds=poll_seconds or DEFAULT_POLL_SECONDS)
+    with lock_path.open("a+", encoding="utf-8") as lock_handle:
+        try:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"last_result": "busy"}
+        now = float(now_fn())
+        state = read_json(state_path)
+        state.update({"version": 1, "updated_at": now, "last_check_at": now})
+
+        def save(result: str, **fields) -> dict:
+            state["last_result"] = result
+            state.update(fields)
+            state["updated_at"] = float(now_fn())
+            atomic_write(state_path, state)
+            append_history(history_path, {
+                "at": state["updated_at"], "result": result,
+                "from": fields.get("previous_sha", state.get("previous_sha")),
+                "to": fields.get("deployed_sha", state.get("deployed_sha")),
+                "blocked": fields.get("blocked_sha"),
+                "error": fields.get("last_error"),
+            })
+            return state
+
+        try:
+            fetched, fetch_error = fetch_branch(
+                project, remote, branch, fetch_timeout)
+        except Exception as exc:
+            fetched, fetch_error = False, type(exc).__name__
+        if not fetched:
+            return save("fetch_failed", last_error=(fetch_error or "fetch")[:160])
+
+        target_ref = f"refs/remotes/{remote}/{branch}"
+        target = rev_parse(project, target_ref)
+        if not target:
+            return save("fetch_failed", last_error="missing_remote_ref")
+        branch_proc = git(project, ["symbolic-ref", "--short", "HEAD"], timeout=8)
+        current_branch = (branch_proc.stdout or "").strip()
+        if branch_proc.returncode != 0 or current_branch != branch:
+            return save("blocked_wrong_branch",
+                        last_error=f"head={current_branch or 'detached'}"[:80])
+        head_proc = git(project, ["rev-parse", "--verify", "HEAD"], timeout=8)
+        head = (head_proc.stdout or "").strip() if head_proc.returncode == 0 else ""
+        if not head:
+            return save("blocked_missing_head", last_error="no_local_head")
+
+        if target == head:
+            if state.get("deployed_sha") == target:
+                return save("idle")
+            healthy = False
+            try:
+                healthy = bool(ops.health_ok(project))
+            except Exception as exc:
+                state["last_error"] = type(exc).__name__
+            if healthy:
+                return save("baseline_synced", deployed_sha=target,
+                            previous_sha=state.get("previous_sha", ""),
+                            last_error="")
+            return save("baseline_unhealthy", deployed_sha=state.get(
+                "deployed_sha", ""), last_error=state.get(
+                    "last_error", "health_check_failed"))
+
+        if state.get("blocked_sha") == target:
+            return save("blocked_previous_failure",
+                        last_error=state.get("last_error", "blocked_sha"))
+
+        dirty = git(project, ["status", "--porcelain", "--untracked-files=no"],
+                    timeout=10)
+        if dirty.returncode != 0 or (dirty.stdout or "").strip():
+            return save("blocked_dirty_worktree",
+                        last_error="tracked_worktree_changes")
+
+        ancestor = git(project, ["merge-base", "--is-ancestor", head, target],
+                       timeout=10)
+        if ancestor.returncode != 0:
+            return save("blocked_non_fast_forward",
+                        last_error="target_not_descendant")
+
+        try:
+            merged = git(project, ["merge", "--ff-only", target], timeout=20)
+        except subprocess.TimeoutExpired:
+            return save("merge_failed", last_error="merge_timeout")
+        if merged.returncode != 0:
+            return save("merge_failed", last_error="fast_forward_failed")
+        state["pending_sha"] = target
+        state["previous_sha"] = head
+        save("restarting")
+
+        restart_error = ""
+        healthy = False
+        try:
+            ops.restart(project)
+            healthy = bool(ops.health_ok(project))
+        except Exception as exc:
+            restart_error = type(exc).__name__
+        if healthy:
+            return save("deployed", deployed_sha=target, previous_sha=head,
+                        deployed_at=float(now_fn()), last_error="",
+                        blocked_sha=None)
+
+        # Roll back the fast-forward merge and restart the previous code.
+        rollback_error = ""
+        rollback_healthy = False
+        try:
+            reset = git(project, ["reset", "--hard", head], timeout=20)
+            if reset.returncode != 0:
+                rollback_error = "reset_failed"
+            else:
+                ops.restart(project)
+                rollback_healthy = bool(ops.health_ok(project))
+        except Exception as exc:
+            rollback_error = type(exc).__name__
+        detail = restart_error or "health_check_failed"
+        if rollback_error:
+            detail = f"{detail};rollback={rollback_error}"
+        return save("rolled_back", deployed_sha=head, previous_sha=head,
+                    blocked_sha=target, last_rollback_at=float(now_fn()),
+                    last_error=detail[:180],
+                    rollback_healthy=rollback_healthy)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--project-dir",
+                        default=os.environ.get("QQ_BRIDGE_DEPLOY_PROJECT",
+                                               str(DEFAULT_PROJECT)))
+    parser.add_argument("--state-dir",
+                        default=os.environ.get("QQ_BRIDGE_DEPLOY_STATE_DIR",
+                                               str(DEFAULT_STATE_DIR)))
+    parser.add_argument("--remote",
+                        default=os.environ.get("QQ_BRIDGE_DEPLOY_REMOTE",
+                                               DEFAULT_REMOTE))
+    parser.add_argument("--branch",
+                        default=os.environ.get("QQ_BRIDGE_DEPLOY_BRANCH",
+                                               DEFAULT_BRANCH))
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--fetch-timeout", type=float, default=20.0)
+    parser.add_argument("--wait-seconds", type=float,
+                        default=float(os.environ.get(
+                            "QQ_BRIDGE_DEPLOY_WAIT_SECONDS",
+                            DEFAULT_WAIT_SECONDS)))
+    parser.add_argument("--poll-seconds", type=float,
+                        default=float(os.environ.get(
+                            "QQ_BRIDGE_DEPLOY_POLL_SECONDS",
+                            DEFAULT_POLL_SECONDS)))
+    args = parser.parse_args(argv)
+    project = Path(args.project_dir)
+    state_dir = Path(args.state_dir)
+    if args.dry_run:
+        fetched, err = fetch_branch(project, args.remote, args.branch,
+                                    args.fetch_timeout)
+        print(json.dumps({"fetched": fetched, "error": err}, ensure_ascii=False))
+        return 0
+    ops = LiveOps(project, wait_seconds=args.wait_seconds,
+                  poll_seconds=args.poll_seconds)
+    state = deploy_once(project, remote=args.remote, branch=args.branch,
+                        state_dir=state_dir, ops=ops,
+                        fetch_timeout=args.fetch_timeout,
+                        poll_seconds=args.poll_seconds,
+                        wait_seconds=args.wait_seconds)
+    print("deploy:", state.get("last_result"),
+          "sha=", str(state.get("deployed_sha") or "")[:12],
+          "error=", state.get("last_error", ""))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

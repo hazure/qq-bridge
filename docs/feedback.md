@@ -2,17 +2,16 @@
 
 两条渠道严格分流，永不混队列：
 
-## feature_feedback（想要什么 → 主人审）
+## feature_feedback（问题/功能需求 → Problem.md）
 
-机器人被问想要什么功能、或发现自己缺能力/出错时，调用 `feature_feedback(kind, title, detail, reason, priority)` 记进 `state/feedback.jsonl`（status=new，带场景与发言人短码）。同标题近似去重、每小时限频。不是实时送达：主人侧通过连接器 API 读队列、审批准后才开发，机器人只说「已记下会转达」，不承诺一定做。
+机器人被问想要什么功能、发现缺能力/出错，或前台群友/主人明确口述要制作什么功能时，先思考需求，再调用：
+`feature_feedback(kind, title, detail, reason, priority)`。
 
-连接器 API 挂健康端口（默认 8000）：
-
-- `GET /api/status`：版本/心跳/READY/未读反馈数/今日 token 账本
-- `GET /api/feedback?since=<id或时间>&status=new`
-- `POST /api/feedback/ack {ids, status:seen|done|rejected}`
-
-鉴权 Bearer token 读 `.env` 的 `FEEDBACK_API_TOKEN`；未配置或 `feedback_api_enabled=false` 时 `/api/*` 全部 403。限流、只收 JSON、body 上限 16KB、不返回配置/密钥。
+- 写入本地工作区 `Problem.md`（默认相对 `state/` 的上级目录，即仓库根）与 `state/feedback.jsonl` 队列（status=new，带来源与发言人短码）
+- 同标题近似去重、每小时限频；`Problem.md` 只记录脱敏摘要，不写完整 openid、原始消息或凭据
+- 特色格式：`### [ ] fb-xxxxxxxx — [P1][feature] 标题`，附状态/时间/来源/详情/理由/验收修复；修复后把 `[ ]` 改 `[x]`、状态改 `done` 并补补丁与测试结果
+- 自治巡检计划任务会优先读取 `Problem.md` 待处理条目，做针对性彻底修复
+- 不是实时直达：机器人不承诺马上完成，不编造已修好；连接器 API（`GET /api/feedback`、`POST /api/feedback/ack`）仍可读写 `state/feedback.jsonl`
 
 ## api_issue_log（API 哪里坏了 → 官方）
 

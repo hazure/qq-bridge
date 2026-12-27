@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,6 +17,15 @@ _CHAT_KEYS = {'group': 'group_openid', 'c2c': 'openid',
 _META = '__retractions__'
 _locks = WeakValueDictionary()
 _RETENTION = 30 * 86400
+
+
+def _definitely_rejected(exc):
+    # SDK 1.2.2 wraps timeouts in RuntimeError too. Only retry a refused
+    # connection or an explicit client rejection, never an ambiguous result.
+    if isinstance(exc, ConnectionRefusedError):
+        return True
+    match = re.match(r'^QQ Bot API error \[(4\d\d)\] ', str(exc))
+    return isinstance(exc, RuntimeError) and match is not None and match[1] != '408'
 
 
 def _entries(data, chat_id):
@@ -153,7 +163,7 @@ class RetractHandler:
         key = (asyncio.get_running_loop(), self.path, scene, chat_id, phase)
         return _locks.setdefault(key, asyncio.Lock())
 
-    async def recall_last_own(self, record):
+    async def recall_last_own(self, record, *, on_bound=None):
         scene, chat_id, command = (record.get(k) for k in ('scene', 'chat_id', 'msg_id'))
         self._validate(scene, chat_id, command)
         # Coalesce even when the in-flight request fails. A later, independent
@@ -170,6 +180,9 @@ class RetractHandler:
                     if command in journal['empty']:
                         return 'duplicate'
                     target = commands.get(command)
+                    if record.get('bound_target') and target != record['bound_target']:
+                        # Missing/expired journal must never rebind a persisted task.
+                        return 'uncertain'
                     if target is None:
                         last = next((e for e in reversed(_entries(data, chat_id))
                                      if e.get('scene') == scene), None)
@@ -183,6 +196,8 @@ class RetractHandler:
                         _write_json_atomic(self.path, data)
                     if targets[target]['status'] == 'done':
                         return 'duplicate'
+                if on_bound:
+                    on_bound(target)
                 await self.recall(scene, chat_id, target)
                 return 'recalled'
             except PendingCleanup:
@@ -209,33 +224,31 @@ class RetractHandler:
             if job['status'] == 'done':
                 return None
             result = None
-            if job['status'] == 'requesting':
+            if job['status'] in ('requesting', 'uncertain'):
                 logger.error('recall outcome unknown; operator reconciliation required')
                 raise UncertainRecall()
+            if job['status'] not in ('bound', 'pending_cleanup'):
+                raise ValueError('unknown recall state')
             if job['status'] == 'bound':
                 method = getattr(self.qq, 'recall_' + scene)
                 kwargs = {'hidetip': hidetip} if scene in ('guild', 'dm') else {}
-                self._confirm(scene, chat_id, msg_id, 'requesting')
+                self._confirm(scene, chat_id, msg_id, 'uncertain')
                 try:
                     result = await method(chat_id, msg_id, **kwargs)
-                except TimeoutError as exc:
-                    raise UncertainRecall() from exc
-                except Exception:
+                except Exception as exc:
+                    if not _definitely_rejected(exc):
+                        raise UncertainRecall() from exc
                     self._confirm(scene, chat_id, msg_id, 'bound')
                     raise
             try:
                 if job['status'] == 'bound':
                     try:
                         self._confirm(scene, chat_id, msg_id, 'pending_cleanup')
-                    except OSError:
+                    except Exception:
                         # Independent receipt if replacing the tracking file failed.
                         _write_json_atomic(self._receipt(scene, chat_id, msg_id), {'ok': True})
                         raise
-                source_msg_id = job.get('source_msg_id')
-                if isinstance(source_msg_id, str) and source_msg_id.strip():
-                    retract_turn(self.state_dir, None, chat_id=chat_id,
-                                 msg_id=source_msg_id, reason='user_recall')
-                self._confirm(scene, chat_id, msg_id, 'done')
+                self._cleanup(scene, chat_id, msg_id, job)
             except Exception as exc:
                 logger.error('recall cleanup pending: %s', type(exc).__name__)
                 raise PendingCleanup('local recall cleanup pending') from None
@@ -253,22 +266,30 @@ class RetractHandler:
         for scene, chats in meta.items():
             for chat, journal in chats.items():
                 for target, job in journal['targets'].items():
-                    if job['status'] not in ('pending_cleanup', 'requesting'):
+                    if job['status'] not in ('pending_cleanup', 'requesting', 'uncertain'):
                         continue
                     lock = self._lock(scene, chat, 'execution')
                     if lock.locked():
                         continue
                     receipt = self._receipt(scene, chat, target)
-                    if job['status'] == 'requesting':
-                        if not receipt.exists():
-                            logger.error('unconfirmed QQ recall; reconcile requesting journal entry')
-                            continue
-                        self._confirm(scene, chat, target, 'pending_cleanup')
                     try:
-                        await self.recall(scene, chat, target)
-                    except PendingCleanup:
-                        continue
-                    receipt.unlink(missing_ok=True)
+                        async with lock:
+                            if job['status'] != 'pending_cleanup':
+                                if (not receipt.is_file() or receipt.is_symlink() or
+                                        json.loads(receipt.read_text(encoding='utf-8')) != {'ok': True}):
+                                    logger.error('unconfirmed QQ recall; operator review required')
+                                    continue
+                                self._confirm(scene, chat, target, 'pending_cleanup')
+                            self._cleanup(scene, chat, target, job)
+                            receipt.unlink(missing_ok=True)
+                    except (OSError, ValueError, PendingCleanup):
+                        logger.exception('local recall recovery deferred')
+
+    def _cleanup(self, scene, chat, target, job):
+        source_msg_id = job.get('source_msg_id')
+        if isinstance(source_msg_id, str) and source_msg_id.strip():
+            retract_turn(self.state_dir, None, chat_id=chat, msg_id=source_msg_id, reason='user_recall')
+        self._confirm(scene, chat, target, 'done')
 
     def _confirm(self, scene, chat_id, target, status):
         with _state_lock(self.path):

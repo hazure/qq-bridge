@@ -74,12 +74,20 @@ Acceptance requires offline tests with temporary state and mock QQ:
    AST prohibitions and M1 non-recall delivery regression tests.
 6. Verify patched `daemon.STATE`, rotation/latency and old-reader compatibility;
    `tests/test_retract_handler.py` covers these cases and six concurrent
-   writers (600 numbered records), rotation and retraction in `bash test.sh`.
+   writers (600 numbered records plus 60 late same-source writes), rotation
+   and retraction in `bash test.sh`. `tests/test_retract_process.py` exercises
+   real SDK parsing, duplicate delivery, SIGKILL, restart, action and moderator
+   recovery, interrupted confirmation, wrapped SDK timeouts and stream flush.
 
-Residual: a crash between QQ success and durable local confirmation leaves
-the platform outcome unknown. Reconcile with QQ before retrying that target.
-Unconfirmed requests are isolated for operator review; confirmed receipts
-resume via heartbeat. Completed bindings and source tombstones have a 30-day
+No remote exactly-once guarantee: the SDK exposes neither a verified recall
+idempotency key nor a result lookup. Before dispatch, persist `uncertain`.
+A crash before the call, a lost response, or success before either local
+confirmation or receipt is durable can look identical. Do not infer success
+from a missing message. Only connection refusal or explicit SDK 4xx rejection
+(except 408) allows retry of the same target. Otherwise isolate for operator
+review; do not retry on timeout, cancellation, 5xx, or restart. Valid receipts
+resume local cleanup via heartbeat. Revisit when QQ documents reconciliation
+semantics. Completed bindings and source tombstones have a 30-day
 minimum window. Before high-volume use, measure write latency and journal size.
 Manual L10 (not run): check QQ rendering with zero-width, combining, RTL,
 fullwidth and long unterminated tags; retract a remembered test message and

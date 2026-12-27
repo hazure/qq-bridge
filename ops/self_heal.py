@@ -1,0 +1,569 @@
+#!/usr/bin/env python3
+"""Minute-level guardian for the local QQ bridge deployment.
+
+Only observes, writes redacted operational reports, and performs bounded
+systemd restarts for proven service failures. It never edits bridge state
+files, messages, code, or credentials. A non-empty work order is emitted for
+conditions that need a human or an isolated coding worker.
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+VERSION = 1
+DEFAULT_PROJECT = Path("/home/hazure/qq-bridge")
+DEFAULT_STATE = Path("/home/hazure/.local/state/qq-bridge-ops")
+MAX_REPAIRS_PER_HOUR = 10  # same ceiling as OpenChamber's documented retry budget
+MIN_REPAIR_GAP = 120
+PAUSE_AFTER_FAILURES = 2
+PAUSE_SECONDS = 600
+HTTP_ATTEMPTS = 3
+HTTP_TIMEOUT = 2.5
+STARTUP_GRACE = 90
+
+LOG_PATTERNS = {
+    "traceback": re.compile(r"Traceback \(most recent call last\)"),
+    "critical": re.compile(r"\b(?:CRITICAL|FATAL)\b"),
+    "api_error": re.compile(r"deepseek reply failed|deepseek http [45]\d\d|API\b.*\bstatus=4\d\d\b", re.I),
+    "send_failure": re.compile(r"send failed|failed to send|API POST .*status=5\d\d", re.I),
+    "queue_corrupt": re.compile(r"\.corrupt\b|record .* corrupt|INVALID\b", re.I),
+    "gateway": re.compile(r"gateway (?:down|disconnected|stalled|timed out)|immediate gateway reconnect", re.I),
+}
+JOURNAL_PATTERNS = {
+    "error": re.compile(r"\b(?:error|exception|failed|fatal|unavailable|timed? out)\b", re.I),
+    "retry": re.compile(r"\bretry(?:ing)?\b", re.I),
+}
+
+
+def _http_open(url: str, timeout: float = HTTP_TIMEOUT) -> tuple[int, bytes]:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(url, timeout=timeout) as response:
+        return int(response.status), response.read(256)
+
+
+def _safe_read_json(path: Path) -> object:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _run(cmd: list[str], timeout: float = 15) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def _root_systemctl(args: list[str], timeout: float = 25) -> subprocess.CompletedProcess:
+    cmd = ["systemctl", *args] if os.geteuid() == 0 else ["sudo", "-n", "systemctl", *args]
+    return _run(cmd, timeout=timeout)
+
+
+def _monotonic() -> float:
+    try:
+        return float(Path("/proc/uptime").read_text(encoding="ascii").split()[0])
+    except (OSError, ValueError, IndexError):
+        return time.monotonic()
+
+
+def _unit(service: str) -> dict:
+    props = "ActiveState,SubState,MainPID,NRestarts,ActiveEnterTimestampMonotonic,ExecMainStatus"
+    result = _run(["systemctl", "show", service, f"--property={props}", "--no-pager"], timeout=8)
+    data = {"service": service, "active": False, "state": "unavailable", "substate": "", "pid": 0,
+            "uptime_s": 0.0, "restarts": 0, "error": ""}
+    if result.returncode != 0:
+        data["error"] = "systemctl_unavailable"
+        return data
+    parsed = {}
+    for line in result.stdout.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            parsed[key.strip()] = value.strip()
+    data.update(state=parsed.get("ActiveState", "unknown"), substate=parsed.get("SubState", ""),
+                restarts=int(parsed.get("NRestarts", "0") or 0))
+    try:
+        data["pid"] = int(parsed.get("MainPID", "0") or 0)
+    except ValueError:
+        data["pid"] = 0
+    data["active"] = data["state"] == "active" and data["pid"] > 0 and Path(f"/proc/{data['pid']}").is_dir()
+    try:
+        entered = int(parsed.get("ActiveEnterTimestampMonotonic", "0") or 0) / 1_000_000
+        if entered > 0:
+            data["uptime_s"] = max(0.0, _monotonic() - entered)
+    except (ValueError, OSError):
+        pass
+    return data
+
+
+def _port_for(service: str, pid: int, fallback: int) -> int:
+    if pid <= 0:
+        return fallback
+    try:
+        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        for index, item in enumerate(argv):
+            if item == b"--port" and index + 1 < len(argv):
+                value = int(argv[index + 1].decode("ascii", "ignore"))
+                if 0 < value < 65536:
+                    return value
+    except (OSError, ValueError):
+        pass
+    try:
+        environ = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        for item in environ:
+            if item.startswith(b"PORT="):
+                value = int(item.split(b"=", 1)[1].decode("ascii", "ignore"))
+                if 0 < value < 65536:
+                    return value
+    except (OSError, ValueError):
+        pass
+    return fallback
+
+
+def _probe_http(url: str, expected: bytes | None = None) -> dict:
+    last = "unreachable"
+    for attempt in range(1, HTTP_ATTEMPTS + 1):
+        try:
+            status, body = _http_open(url)
+            if status == 200 and (expected is None or expected in body):
+                return {"ok": True, "attempts": attempt, "http_status": status}
+            last = f"unexpected_status_{status}"
+        except urllib.error.HTTPError as exc:
+            last = f"http_{exc.code}"
+        except Exception as exc:
+            last = type(exc).__name__
+        if attempt < HTTP_ATTEMPTS:
+            time.sleep(0.35)
+    return {"ok": False, "attempts": HTTP_ATTEMPTS, "error": last}
+
+
+def _read_heartbeat(project: Path) -> tuple[dict | None, str]:
+    value = _safe_read_json(project / "state" / "heartbeat.json")
+    if not isinstance(value, dict):
+        return None, "unreadable"
+    try:
+        float(value["ts"])
+        int(value["pid"])
+    except (KeyError, TypeError, ValueError):
+        return None, "invalid_shape"
+    return value, ""
+
+
+def _scan_logs(project: Path, state: dict) -> tuple[dict, dict]:
+    offsets = state.setdefault("log_offsets", {})
+    counts = {key: 0 for key in LOG_PATTERNS}
+    files = [project / "logs" / "daemon.log", project / "state" / "crash.log"]
+    for path in files:
+        rel = str(path.relative_to(project))
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        previous = offsets.get(rel)
+        if not isinstance(previous, dict):
+            # Baseline old history on first sight; count only new output.
+            offsets[rel] = {"inode": stat.st_ino, "offset": stat.st_size}
+            continue
+        if previous.get("inode") != stat.st_ino or stat.st_size < int(previous.get("offset", 0)):
+            previous = {"inode": stat.st_ino, "offset": 0}
+        offset = int(previous.get("offset", 0))
+        if stat.st_size <= offset:
+            offsets[rel] = {"inode": stat.st_ino, "offset": stat.st_size}
+            continue
+        try:
+            with path.open("rb") as handle:
+                handle.seek(offset)
+                chunk = handle.read(1_048_576)
+        except OSError:
+            continue
+        end = offset + len(chunk)
+        end -= len(chunk.rsplit(b"\n", 1)[-1]) if chunk and not chunk.endswith(b"\n") else 0
+        if end < offset:
+            end = offset
+        valid = chunk[:end - offset].decode("utf-8", "replace")
+        for line in valid.splitlines():
+            if not line:
+                continue
+            for name, pattern in LOG_PATTERNS.items():
+                if pattern.search(line):
+                    counts[name] += 1
+        offsets[rel] = {"inode": stat.st_ino, "offset": end}
+    return counts, offsets
+
+
+def _scan_journal(now: float, state: dict) -> dict:
+    since = int(float(state.get("last_run", now - 60)))
+    since = max(since, int(now - 120))
+    counts = {key: 0 for key in JOURNAL_PATTERNS}
+    result = _run(["journalctl", "--no-pager", "-o", "cat", "-n", "200", "-p", "warning",
+                   "--since", f"@{since}", "-u", "qq-bridge.service", "-u", "openchamber.service"], timeout=7)
+    if result.returncode != 0:
+        return counts
+    for line in result.stdout.splitlines():
+        if not line.strip():
+            continue
+        for name, pattern in JOURNAL_PATTERNS.items():
+            if pattern.search(line):
+                counts[name] += 1
+    return counts
+
+
+def _load_state(path: Path) -> dict:
+    state = _safe_read_json(path)
+    if not isinstance(state, dict):
+        state = {}
+    state.setdefault("version", VERSION)
+    state.setdefault("repairs", [])
+    state.setdefault("repair_failures", {})
+    state.setdefault("paused_until", {})
+    state.setdefault("streaks", {})
+    state.setdefault("log_offsets", {})
+    state.setdefault("work_orders", {})
+    return state
+
+
+def _issue(service: str, code: str, severity: str, repairable: bool, detail: str) -> dict:
+    return {"service": service, "code": code, "severity": severity,
+            "repairable": repairable, "detail": detail}
+
+
+def _observe(project: Path, state: dict, now: float) -> tuple[list[dict], dict, list[str]]:
+    issues: list[dict] = []
+    warnings: list[str] = []
+    bridge_unit = _unit("qq-bridge.service")
+    chamber_unit = _unit("openchamber.service")
+    config = _safe_read_json(project / "config.json")
+    config = config if isinstance(config, dict) else {}
+    try:
+        heartbeat_seconds = float(config.get("heartbeat_seconds", 20))
+        liveness = float(config.get("liveness_timeout_seconds", 90))
+        gateway_recover = float(config.get("gateway_recover_seconds", 20))
+    except (TypeError, ValueError):
+        heartbeat_seconds, liveness, gateway_recover = 20.0, 90.0, 20.0
+    stale_after = max(90.0, heartbeat_seconds * 3, liveness + 15)
+    gateway_threshold = max(120.0, gateway_recover * 3)
+
+    heartbeat, heartbeat_error = _read_heartbeat(project) if bridge_unit["active"] else (None, "service_inactive")
+    runtime = _safe_read_json(project / "state" / "runtime_mode.json")
+    runtime = runtime if isinstance(runtime, dict) else {}
+    mode = str(runtime.get("runtime_mode") or runtime.get("mode") or "online")
+    hb_age = None
+    gateway_ready = False
+    gateway_down_s = 0
+    hb_pid = 0
+    if heartbeat is not None:
+        hb_age = max(0.0, now - float(heartbeat["ts"]))
+        gateway_ready = bool(heartbeat.get("gateway_ready"))
+        try:
+            gateway_down_s = int(heartbeat.get("gateway_down_s") or 0)
+        except (TypeError, ValueError):
+            gateway_down_s = 0
+        hb_pid = int(heartbeat.get("pid") or 0)
+
+    bridge_port = _port_for("qq-bridge", bridge_unit["pid"], 8000)
+    chamber_port = _port_for("openchamber", chamber_unit["pid"], 23333)
+    bridge_probe = {"ok": False, "error": "service_inactive", "attempts": 0}
+    chamber_probe = {"ok": False, "error": "service_inactive", "attempts": 0}
+    bridge_http_down = False
+    chamber_http_down = False
+
+    if not bridge_unit["active"]:
+        if bridge_unit["state"] in ("activating", "deactivating", "reloading"):
+            warnings.append("qq-bridge 正在切换状态")
+        else:
+            issues.append(_issue("qq-bridge", "service_inactive", "critical", True,
+                                 "服务未运行或主进程不存在"))
+    else:
+        bridge_probe = _probe_http(f"http://127.0.0.1:{bridge_port}/", b"qq-bridge alive")
+        warming = bridge_unit["uptime_s"] < STARTUP_GRACE
+        if heartbeat is None:
+            if not warming:
+                issues.append(_issue("qq-bridge", "heartbeat_missing", "critical", True,
+                                     f"心跳文件{heartbeat_error}，启动已超过 {STARTUP_GRACE} 秒"))
+            else:
+                warnings.append("qq-bridge 正在启动，暂未要求心跳")
+        else:
+            if hb_pid != bridge_unit["pid"]:
+                issues.append(_issue("qq-bridge", "pid_mismatch", "critical", True,
+                                     "心跳 PID 与 systemd 主进程不一致"))
+            if hb_age is not None and hb_age > stale_after:
+                issues.append(_issue("qq-bridge", "heartbeat_stale", "critical", True,
+                                     f"心跳已 {hb_age:.0f} 秒未更新，阈值 {stale_after:.0f} 秒"))
+            if mode != "offline_safe" and not gateway_ready and gateway_down_s >= gateway_threshold:
+                issues.append(_issue("qq-bridge", "gateway_stalled", "critical", True,
+                                     f"网关在线模式但未就绪 {gateway_down_s} 秒"))
+            if not bridge_probe["ok"]:
+                bridge_http_down = True
+                if not warming:
+                    streak = int(state["streaks"].get("qq_bridge_http", 0)) + 1
+                    state["streaks"]["qq_bridge_http"] = streak
+                    if streak >= 2:
+                        issues.append(_issue("qq-bridge", "http_unhealthy", "critical", True,
+                                             f"本机健康探针连续 {streak} 分钟失败 ({bridge_probe.get('error', 'unknown')})"))
+                    else:
+                        warnings.append("qq-bridge 本机健康探针首次失败，等待下一分钟确认")
+            else:
+                state["streaks"]["qq_bridge_http"] = 0
+        if heartbeat is not None and hb_age is not None and hb_age <= stale_after:
+            # A fresh heartbeat proves the process loop is alive regardless of HTTP timing.
+            state["streaks"]["qq_bridge_http"] = 0 if bridge_probe["ok"] else state["streaks"].get("qq_bridge_http", 0)
+
+    if not chamber_unit["active"]:
+        if chamber_unit["state"] in ("activating", "deactivating", "reloading"):
+            warnings.append("OpenChamber 正在切换状态")
+        else:
+            issues.append(_issue("openchamber", "service_inactive", "critical", True,
+                                 "OpenChamber 服务未运行或主进程不存在"))
+    else:
+        chamber_probe = _probe_http(f"http://127.0.0.1:{chamber_port}/")
+        if not chamber_probe["ok"] and chamber_unit["uptime_s"] >= STARTUP_GRACE:
+            streak = int(state["streaks"].get("openchamber_http", 0)) + 1
+            state["streaks"]["openchamber_http"] = streak
+            if streak >= 3:
+                issues.append(_issue("openchamber", "http_unhealthy", "critical", True,
+                                     f"OpenChamber 本机探针连续 {streak} 分钟失败 ({chamber_probe.get('error', 'unknown')})"))
+            else:
+                warnings.append("OpenChamber 本机探针失败，等待连续确认")
+        elif chamber_probe["ok"]:
+            state["streaks"]["openchamber_http"] = 0
+
+    log_counts, _ = _scan_logs(project, state)
+    journal_counts = _scan_journal(now, state)
+    severe_logs = log_counts["traceback"] + log_counts["critical"]
+    if severe_logs:
+        issues.append(_issue("qq-bridge", "runtime_traceback", "warning", False,
+                             f"新增日志中检测到 {severe_logs} 条 traceback/critical，待代码复核"))
+    elif any(log_counts[key] for key in ("api_error", "send_failure", "queue_corrupt")):
+        warnings.append("新增日志包含 API/发送/队列异常，已计数待后续核对")
+    if journal_counts["error"] or journal_counts["retry"]:
+        warnings.append(f"系统日志新增 warning 级异常 {journal_counts['error']} 条，重试提及 {journal_counts['retry']} 条")
+
+    observation = {
+        "bridge": {
+            "service": bridge_unit, "mode": mode,
+            "heartbeat_age_s": round(hb_age, 1) if hb_age is not None else None,
+            "heartbeat_count": 1 if heartbeat is not None else 0,
+            "gateway_ready": gateway_ready, "gateway_down_s": gateway_down_s,
+            "http_ok": bool(bridge_probe["ok"]), "http_attempts": bridge_probe.get("attempts", 0),
+            "http_error": bridge_probe.get("error", ""),
+        },
+        "openchamber": {
+            "service": chamber_unit,
+            "http_ok": bool(chamber_probe["ok"]), "http_attempts": chamber_probe.get("attempts", 0),
+            "http_error": chamber_probe.get("error", ""),
+        },
+        "logs": {"files": log_counts, "journal": journal_counts},
+    }
+    return issues, observation, warnings
+
+
+def _repair_allowed(state: dict, service: str, now: float) -> tuple[bool, str]:
+    paused = float(state["paused_until"].get(service, 0) or 0)
+    if paused > now:
+        return False, "paused_after_failures"
+    if int(state["repair_failures"].get(service, 0)) >= PAUSE_AFTER_FAILURES:
+        state["paused_until"][service] = now + PAUSE_SECONDS
+        state["repair_failures"][service] = 0
+        return False, "paused_after_failures"
+    history = [row for row in state["repairs"] if isinstance(row, dict) and now - float(row.get("at", 0)) <= 3600]
+    state["repairs"] = history
+    same = [row for row in history if row.get("service") == service]
+    if same and now - float(same[-1].get("at", 0)) < MIN_REPAIR_GAP:
+        return False, "cooldown"
+    if len(same) >= MAX_REPAIRS_PER_HOUR:
+        return False, "hourly_retry_cap"
+    return True, ""
+
+
+def _wait_healthy(service: str, project: Path, started: float) -> tuple[bool, str]:
+    deadline = time.monotonic() + (30 if service == "qq-bridge" else 15)
+    while time.monotonic() < deadline:
+        unit = _unit(f"{service}.service")
+        if unit["active"]:
+            if service == "qq-bridge":
+                heartbeat, _ = _read_heartbeat(project)
+                if heartbeat is not None and float(heartbeat.get("ts", 0)) >= started - 2:
+                    if time.time() - float(heartbeat.get("ts", 0)) <= 30:
+                        return True, "active_heartbeat_fresh"
+            else:
+                port = _port_for(service, unit["pid"], 23333)
+                probe = _probe_http(f"http://127.0.0.1:{port}/")
+                if probe["ok"]:
+                    return True, "active_http_ok"
+        time.sleep(1.5)
+    return False, "post_repair_verification_timeout"
+
+
+def _repair(service: str, reason: str, project: Path, state: dict) -> dict:
+    now = time.time()
+    allowed, blocked = _repair_allowed(state, service, now)
+    if not allowed:
+        return {"service": service, "requested": True, "executed": False,
+                "action": "skipped", "reason": reason, "blocked_by": blocked}
+    unit_name = f"{service}.service"
+    before = _unit(unit_name)
+    action = "restart" if before["active"] else "start"
+    result = _root_systemctl(["reset-failed", unit_name], timeout=10)
+    result = _root_systemctl([action, unit_name], timeout=30)
+    rc = result.returncode
+    ok, proof = (False, "command_failed")
+    if rc == 0:
+        ok, proof = _wait_healthy(service, project, now)
+    record = {"service": service, "requested": True, "executed": True, "action": action,
+              "reason": reason, "at": now, "rc": rc, "ok": ok, "proof": proof,
+              "rollback": "未修改文件或状态；仅由 systemd 重启服务"}
+    state["repairs"].append(record)
+    if ok:
+        state["repair_failures"][service] = 0
+    else:
+        state["repair_failures"][service] = int(state["repair_failures"].get(service, 0)) + 1
+        if state["repair_failures"][service] >= PAUSE_AFTER_FAILURES:
+            state["paused_until"][service] = time.time() + PAUSE_SECONDS
+            state["repair_failures"][service] = 0
+    return record
+
+
+def _make_work_orders(issues: list[dict], state: dict, now: float) -> list[dict]:
+    orders = []
+    seen = state["work_orders"]
+    for issue in issues:
+        if issue["repairable"]:
+            continue
+        signature = f"{issue['service']}:{issue['code']}"
+        last = float(seen.get(signature, 0) or 0)
+        if now - last < 300:
+            continue
+        seen[signature] = now
+        order = {**issue, "at": now, "signature": signature,
+                 "suggested_plan": "在隔离工作树复现并补回归测试；通过后由评审决定合并，禁止直接改线上状态"}
+        orders.append(order)
+    return orders
+
+
+def run(args: argparse.Namespace) -> dict:
+    project = Path(args.project_dir).resolve()
+    state_dir = Path(args.state_dir).resolve()
+    state_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(state_dir, 0o700)
+    except OSError:
+        pass
+    lock_path = state_dir / "guardian.lock"
+    with lock_path.open("a") as lock_handle:
+        try:
+            fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"status": "skipped", "reason": "previous_run_active"}
+        now = time.time()
+        state = _load_state(state_dir / "guardian_state.json")
+        issues, observation, warnings = _observe(project, state, now)
+        if not args.dry_run:
+            state["last_run"] = now
+        plan = []
+        actions = []
+        # One repair per service; choose the first critical issue for that service.
+        handled = set()
+        for issue in issues:
+            if issue["repairable"] and issue["service"] not in handled:
+                handled.add(issue["service"])
+                if args.dry_run:
+                    allowed, blocked = _repair_allowed(state, issue["service"], now)
+                    plan.append({"step": "restart_service", "service": issue["service"],
+                                 "reason": issue["code"], "would_execute": allowed,
+                                 "blocked_by": blocked})
+                else:
+                    action = _repair(issue["service"], issue["code"], project, state)
+                    actions.append(action)
+                    if action["executed"]:
+                        plan.append({"step": "restart_service", "service": issue["service"],
+                                     "reason": issue["code"], "proof": action["proof"],
+                                     "ok": action["ok"]})
+            elif not issue["repairable"]:
+                plan.append({"step": "queue_code_investigation", "service": issue["service"],
+                             "reason": issue["code"]})
+        if not plan:
+            plan.append({"step": "no_op", "detail": "healthy; observe again in 60s"})
+        orders = [] if args.dry_run else _make_work_orders(issues, state, now)
+        failed_actions = [a for a in actions if a.get("executed") and not a.get("ok")]
+        blocked_actions = [a for a in actions if not a.get("executed")]
+        if failed_actions or blocked_actions:
+            status = "repair_failed" if failed_actions else "degraded"
+        elif any(a.get("ok") for a in actions):
+            status = "repaired"
+        elif issues:
+            status = "degraded"
+        else:
+            status = "healthy"
+        report = {
+            "version": VERSION, "at": now, "status": status,
+            "observed": observation, "issues": issues, "warnings": warnings,
+            "plan": plan, "actions": actions, "work_orders": orders,
+            "next_check_seconds": 60,
+            "limits": {"max_repairs_per_hour": MAX_REPAIRS_PER_HOUR,
+                       "max_http_attempts_per_probe": HTTP_ATTEMPTS},
+        }
+        if not args.dry_run:
+            latest = state_dir / "latest.json"
+            _atomic_write(latest, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+            history = state_dir / "history.jsonl"
+            try:
+                if history.exists() and history.stat().st_size > 2_000_000:
+                    history.replace(state_dir / "history.jsonl.1")
+                with history.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(report, ensure_ascii=False) + "\n")
+            except OSError:
+                pass
+            if orders:
+                with (state_dir / "work_orders.jsonl").open("a", encoding="utf-8") as handle:
+                    for order in orders:
+                        handle.write(json.dumps(order, ensure_ascii=False) + "\n")
+            _atomic_write(state_dir / "guardian_state.json", json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+        return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="QQ bridge minute-level self-healing guardian")
+    parser.add_argument("--project-dir", default=str(DEFAULT_PROJECT))
+    parser.add_argument("--state-dir", default=str(DEFAULT_STATE))
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--print-report", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        report = run(args)
+    except Exception as exc:
+        print(f"[qq-bridge-guardian] internal_error={type(exc).__name__}", file=sys.stderr)
+        return 1
+    if args.print_report:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(f"[qq-bridge-guardian] status={report['status']} issues={len(report.get('issues', []))} actions={len(report.get('actions', []))}")
+    return 0 if report["status"] in ("healthy", "repaired", "skipped") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

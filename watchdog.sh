@@ -14,6 +14,9 @@ STALE="${HEARTBEAT_STALE_S:-300}"
 GRACE="${START_GRACE_S:-180}"
 MAXR="${MAX_RESTARTS_PER_HOUR:-5}"
 UPDATE_EVERY="${UPDATE_INTERVAL_S:-3600}"
+auto_update_disabled(){ [ "${QQ_BRIDGE_DISABLE_AUTO_UPDATE:-0}" = "1" ] \
+  || [ -e /etc/qq-bridge/AUTO_UPDATE_DISABLED ] \
+  || [ -e state/AUTO_UPDATE_DISABLED ]; }
 START_CMD="${START_CMD:-cd $BRIDGE_DIR/current && setsid $BRIDGE_DIR/.venv/bin/python bootstrap.py >> $BRIDGE_DIR/logs/bridge.log 2>&1 & echo \$! > $BRIDGE_DIR/state/bridge.pid}"
 log(){ echo "[$(date '+%F %T')] $*" >> "$LOG"; }
 
@@ -120,7 +123,7 @@ while true; do
       restart_bridge "heartbeat stale ${hb}s (dead-loop suspected, cpu_ticks=$cpu)"
     fi
   fi
-  if [ $((now-last_update)) -ge "$UPDATE_EVERY" ] && [ -x ./updater.sh ]; then
+  if ! auto_update_disabled && [ $((now-last_update)) -ge "$UPDATE_EVERY" ] && [ -x ./updater.sh ]; then
     last_update=$now; echo "$now" > state/last_update_check
     log "running updater"
     BRIDGE_DIR="$BRIDGE_DIR" setsid nice -n -5 bash ./updater.sh >> logs/updater.log 2>&1 \

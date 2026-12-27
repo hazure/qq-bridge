@@ -91,7 +91,7 @@ import urllib.request
 import uuid
 import unicodedata
 from http.server import BaseHTTPRequestHandler
-from plugin_core import Tool, ToolContext, ToolRegistry
+from plugin_core import Tool, ToolContext, ToolRegistry, plugin_config
 import public_transport
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -303,9 +303,15 @@ def capability_prompt(cfg: dict, bot_role: str = "unknown",
             "纯闲聊和主观感受不用查")
     if cfg.get("feedback_tool_enabled", True):
         items.append(
-            "你能用feature_feedback工具向维护你的Claude反馈"
-            "想要的功能和遇到的问题（进队列定期转给主人审，"
-            "不是实时直达）")
+            "你能用feature_feedback工具把遇到的问题、做不到的事或口述"
+            "想要的新功能记进本地工作区 Problem.md（由自治巡检计划任务"
+            "读取并针对性彻底修复；不是实时直达，别承诺马上完成）。"
+            "有人口述要你制作或新增功能、问你想要什么、你缺工具/能力、"
+            "做某事出错或做不到时，先想清楚需求，再自己调"
+            "feature_feedback记录（kind选feature/bug/limitation，"
+            "title一句话说清，detail写具体场景，reason写为什么需要）；"
+            "调完告诉对方已记下会安排处理，不要编造已经修好。普通闲聊"
+            "别乱调，一件事只反馈一次。")
     if cfg.get("sticker_tool_enabled", True):
         items.append(
             "你能用send_sticker工具发表情包图片（只发不看，"
@@ -4212,21 +4218,33 @@ def run_memory_tool(name: str, arguments: dict, cfg: dict,
 # approve — never pretend real-time delivery.
 FEEDBACK_KINDS = ("feature", "bug", "limitation")
 FEEDBACK_PRIORITIES = ("low", "normal", "high")
+PROBLEM_MD_NAME = "Problem.md"
+PROBLEM_MD_HEADER = (
+    "# QQ Bridge Problem.md\n\n"
+    "> 本文件由 QQ 桥 `feature_feedback` 工具自动追加，供自治巡检"
+    "计划任务读取并做针对性彻底修复。\n"
+    "> 只记录脱敏摘要；禁止写入完整 openid、用户消息原文或凭据。\n"
+    "> 修复完成后把对应条目标题里的 `[ ]` 改成 `[x]`，`- 状态:` "
+    "改成 `done`，并在 `- 验收/修复:` 写明补丁路径和测试结果。\n\n"
+    "## 问题列表\n\n"
+)
+_PROBLEM_PRIORITY = {"high": "P1", "normal": "P2", "low": "P3"}
 
 FEEDBACK_TOOLS = [
     {
         "type": "function",
         "function": {
             "name": "feature_feedback",
-            "description": "把想要的功能、遇到的bug、做不到的事反馈给"
-                           "维护你的Claude。有人问你想要什么功能、你"
-                           "缺工具/能力、出错或做不到时自己调用：kind"
-                           "选feature/bug/limitation，title一句话，detail"
-                           "写具体场景，reason写为什么需要。反馈进队列"
-                           "定期查看并转给主人审、批准才做，不是实时直达：不要"
-                           "承诺一定做、不要编造Claude已实时收到。调完"
-                           "告诉对方已记下会转达。闲聊别乱调，一件事"
-                           "只反馈一次。",
+            "description": "把遇到的问题、做不到的事或想要的新功能记录到"
+                           "本地工作区 Problem.md，供自治巡检计划任务读取并"
+                           "针对性彻底修复。有人口述希望你制作/新增功能、问你"
+                           "想要什么功能、你缺工具/能力、出错或做不到时自己"
+                           "调用：kind选feature/bug/limitation，title一句话，"
+                           "detail写具体场景，reason写为什么需要。反馈写入"
+                           "Problem.md 并进入队列，由巡检任务定期读取修复，"
+                           "不是实时直达：不要承诺一定做或马上完成、不要编造"
+                           "已经修好；调完告诉对方已记下会安排处理。普通闲聊"
+                           "别乱调，一件事只反馈一次。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -4277,9 +4295,155 @@ class FeedbackStore:
     dispatch, never typed by the model.  Deduped on similar title,
     rate-limited per hour so members cannot spam the queue."""
 
-    def __init__(self, state_dir: Path) -> None:
+    def __init__(self, state_dir: Path, problem_path: Optional[Path] = None) -> None:
         self.state_dir = Path(state_dir)
         self.path = self.state_dir / "feedback.jsonl"
+        self.problem_path = (Path(problem_path)
+                             if problem_path is not None else
+                             self.state_dir.parent / PROBLEM_MD_NAME)
+        self._ensure_problem_file()
+
+    @staticmethod
+    def _problem_one_line(value, limit: int = 1000) -> str:
+        clean = redact_secrets(str(value or ""))
+        return re.sub(r"\s+", " ", clean).strip()[:limit]
+
+    def _render_problem_entry(self, entry: dict) -> str:
+        status = str(entry.get("status") or "new")
+        checkbox = "x" if status in ("done", "rejected") else " "
+        priority = _PROBLEM_PRIORITY.get(
+            str(entry.get("priority") or "normal"), "P2")
+        kind = str(entry.get("kind") or "bug")
+        title = self._problem_one_line(entry.get("title"), 80)
+        scene = "群聊" if str(entry.get("scene") or "") == "group" else "私聊"
+        speaker = self._problem_one_line(entry.get("speaker_label"), 60) or "未知用户"
+        oid = self._problem_one_line(entry.get("speaker_openid_short"), 32)
+        group = self._problem_one_line(entry.get("group_openid_short"), 32)
+        source = f"{scene} / {speaker}"
+        if oid:
+            source += f" ({oid})"
+        if group:
+            source += f" / 群 {group}"
+        return "\n".join([
+            f"### [{checkbox}] {entry.get('id')} — [{priority}][{kind}] {title}",
+            f"- 状态: {status}",
+            f"- 记录时间: {self._problem_one_line(entry.get('at'), 64)}",
+            f"- 来源: {source}",
+            f"- 详情: {self._problem_one_line(entry.get('detail'), 1000)}",
+            f"- 理由: {self._problem_one_line(entry.get('reason'), 300)}",
+            "- 验收/修复: 待自治巡检处理",
+        ])
+
+    def _write_problem_text(self, text: str) -> None:
+        self.problem_path.parent.mkdir(parents=True, exist_ok=True)
+        with _state_lock(self.problem_path):
+            tmp = self.problem_path.with_name(
+                f".{self.problem_path.name}.tmp{threading.get_ident()}")
+            tmp.write_text(text, encoding="utf-8")
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, self.problem_path)
+            try:
+                os.chmod(self.problem_path, 0o600)
+            except OSError:
+                pass
+
+    def _ensure_problem_file(self) -> None:
+        with _state_lock(self.problem_path):
+            try:
+                exists = self.problem_path.exists()
+                text = (self.problem_path.read_text(encoding="utf-8")
+                        if exists else "")
+            except OSError:
+                return
+            if not exists or not text.strip():
+                text = PROBLEM_MD_HEADER
+            if "## 问题列表" not in text:
+                text = PROBLEM_MD_HEADER + text.lstrip("\n")
+            known = set(re.findall(
+                r"^### \[[ xX]\] (fb-[0-9A-Za-z]+)\b", text, re.M))
+            missing = [e for e in self.entries()
+                       if str(e.get("id") or "") not in known]
+            if missing:
+                if not text.endswith("\n\n"):
+                    text = text.rstrip("\n") + "\n\n"
+                text += "\n\n".join(
+                    self._render_problem_entry(e) for e in missing) + "\n"
+            self._write_problem_text(text)
+
+    def _append_problem_entry(self, entry: dict) -> None:
+        pid = str(entry.get("id") or "")
+        if not pid:
+            return
+        with _state_lock(self.problem_path):
+            try:
+                text = (self.problem_path.read_text(encoding="utf-8")
+                        if self.problem_path.exists() else "")
+            except OSError:
+                text = ""
+            if not text.strip():
+                text = PROBLEM_MD_HEADER
+            if re.search(rf"^### \[[ xX]\] {re.escape(pid)}\b", text, re.M):
+                return
+            if not text.endswith("\n\n"):
+                text = text.rstrip("\n") + "\n\n"
+            text += self._render_problem_entry(entry) + "\n"
+            self._write_problem_text(text)
+
+    def _update_problem_entries(self, entries: list, updated_ids: list) -> None:
+        by_id = {str(e.get("id") or ""): e for e in entries}
+        wanted = {str(i) for i in updated_ids}
+        if not wanted:
+            return
+        with _state_lock(self.problem_path):
+            try:
+                text = (self.problem_path.read_text(encoding="utf-8")
+                        if self.problem_path.exists() else "")
+            except OSError:
+                text = ""
+            if not text.strip():
+                text = PROBLEM_MD_HEADER
+            parts = re.split(r"(?m)(?=^### )", text)
+            out = []
+            found = set()
+            for part in parts:
+                m = re.match(r"^### \[[ xX]\] (fb-[0-9A-Za-z]+)\b", part)
+                if not m or m.group(1) not in wanted or m.group(1) not in by_id:
+                    out.append(part)
+                    continue
+                pid = m.group(1)
+                found.add(pid)
+                entry = by_id[pid]
+                status = str(entry.get("status") or "new")
+                checkbox = "x" if status in ("done", "rejected") else " "
+                lines = part.splitlines(keepends=True)
+                lines[0] = re.sub(
+                    r"^### \[[ xX]\]", f"### [{checkbox}]",
+                    lines[0], count=1)
+                status_found = False
+                for i, line in enumerate(lines):
+                    if line.startswith("- 状态:"):
+                        lines[i] = f"- 状态: {status}\n"
+                        status_found = True
+                    elif (line.startswith("- 验收/修复:")
+                          and "待自治巡检处理" in line
+                          and status in ("done", "rejected")):
+                        lines[i] = (
+                            f"- 验收/修复: 已标记 {status}"
+                            "（修复结果以巡检补丁和测试为准）\n")
+                if not status_found:
+                    lines.insert(1, f"- 状态: {status}\n")
+                out.append("".join(lines))
+            text = "".join(out)
+            for pid in updated_ids:
+                if str(pid) in found or str(pid) not in by_id:
+                    continue
+                if not text.endswith("\n\n"):
+                    text = text.rstrip("\n") + "\n\n"
+                text += self._render_problem_entry(by_id[str(pid)]) + "\n"
+            self._write_problem_text(text)
 
     def entries(self) -> list:
         out = []
@@ -4344,6 +4508,7 @@ class FeedbackStore:
             self.state_dir.mkdir(parents=True, exist_ok=True)
             with self.path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            self._append_problem_entry(entry)
         logger.info("feedback recorded %s [%s] %s",
                     entry["id"], kind, title[:80])
         return "recorded", entry
@@ -4405,6 +4570,7 @@ class FeedbackStore:
                     "".join(json.dumps(e, ensure_ascii=False) + "\n"
                             for e in entries), encoding="utf-8")
                 os.replace(tmp, self.path)
+                self._update_problem_entries(entries, updated)
         logger.info("feedback ack %s -> %s", updated, status)
         missing = [i for i in wanted if i not in found]
         return updated, missing
@@ -4432,9 +4598,10 @@ def run_feedback_tool(name: str, arguments: dict, cfg: dict,
             return (f"没记下：kind只能是feature/bug/limitation，"
                     f"你给的是「{kind}」。想清楚是哪类再反馈。")
         def _clean(key, limit):
-            return re.sub(r"\s+", " ",
-                          str(arguments.get(key) or "")
-                          ).strip()[:limit]
+            return re.sub(
+                r"\s+", " ",
+                redact_secrets(str(arguments.get(key) or ""))
+            ).strip()[:limit]
         title = _clean("title", 80)
         detail = _clean("detail", 1000)
         reason = _clean("reason", 300)
@@ -4442,8 +4609,8 @@ def run_feedback_tool(name: str, arguments: dict, cfg: dict,
             return "没记下：title太短或为空，一句话说清想要什么再反馈。"
         if not detail or not reason:
             return ("没记下：detail（什么场景需要）和reason"
-                    "（为什么需要）都要写，Claude和主人要靠"
-                    "这些判断做不做。")
+                    "（为什么需要）都要写，巡检任务要靠这些判断"
+                    "做什么、怎么验收。")
         priority = str(arguments.get("priority")
                        or "normal").strip()
         if priority not in FEEDBACK_PRIORITIES:
@@ -4458,18 +4625,18 @@ def run_feedback_tool(name: str, arguments: dict, cfg: dict,
             max_per_hour=max_per_hour)
         if status == "duplicate":
             return (f"这条已经记录过了（编号{entry.get('id')}："
-                    f"「{entry.get('title')}」），不用重复反馈。"
-                    "告诉对方这条之前记过、还在队列里等审就行，"
-                    "不要承诺一定做。")
+                    f"「{entry.get('title')}」），Problem.md 里已有记录，"
+                    "不用重复反馈。告诉对方这条之前记过、会由自治巡检"
+                    "安排处理就行，不要承诺一定做。")
         if status == "rate_limited":
             return (f"没记下：这一小时反馈已经记满{max_per_hour}条"
                     "了，防刷屏限频。告诉对方这条先没记上，"
                     "过阵子再说，不要反复重试。")
         return (f"已记录反馈编号{entry['id']}：「{title}」。"
-                "它进了反馈队列，Claude定期查看并转给主人审，"
-                "批准了才会做，不是实时直达。告诉对方已记下"
-                "会转达就行，不要承诺一定做，也不要说Claude"
-                "本人已经实时收到了。")
+                "已写入本地工作区 Problem.md（并进入反馈队列），"
+                "自治巡检计划任务会读取并安排针对性修复；不是实时"
+                "直达，不要承诺一定做或马上做完，也不要说已经修好了，"
+                "告诉对方已记下会安排处理就行。")
     except Exception as exc:
         return f"工具调用失败：{exc}"
 
@@ -6843,6 +7010,31 @@ def tool_registry() -> ToolRegistry:
 def tool_definitions(cfg: dict, bot_role: str = "unknown",
                      scene: str = "private") -> list:
     return tool_registry().definitions(cfg or {}, bot_role, scene)
+
+
+def natural_tool_definitions(cfg: dict, bot_role: str = "unknown",
+                             scene: str = "private",
+                             sender: str = "") -> list:
+    """Action tools the model may call in a normal (non-/tool) reply.
+
+    Kept deliberately narrow for now: the local feedback tool may be
+    offered naturally so a spoken feature request can be recorded into
+    Problem.md.  Role, enabled switch, plugin policy, sender allowlist
+    and argument schema are still re-checked by the registry gate.
+    """
+    sender = str(sender or "").strip()
+    if not sender:
+        return []
+    defs = [d for d in tool_definitions(cfg or {}, bot_role, scene)
+            if d["function"]["name"] == "feature_feedback"]
+    if not defs:
+        return []
+    policy = plugin_config(cfg or {}, "feedback")
+    allowed = policy.get("allowFrom")
+    if not isinstance(allowed, list) or ("*" not in allowed
+                                         and sender not in allowed):
+        return []
+    return defs
 
 
 def run_tool(name: str, arguments: dict, cfg: dict,

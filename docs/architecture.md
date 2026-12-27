@@ -18,13 +18,37 @@ QQ 事件 → 解析成 event(record) → 判定链 pre_judge → 决策 → 生
 
 ### 模块接口
 
-- `daemon.Bridge` 保留命令识别、权限、群管判断、动作白名单、队列和反馈。保留 `async _recall_last_own(record) -> None`、`_write_decision(record, row) -> None`、`_track_own_message(scene, chat_id, result, text="", source_msg_id="") -> None` 薄委托；后者同时保留 `daemon` 模块入口。`daemon._pop_last_own_message(chat_id)` 仅兼容旧调用，生产撤回不得用它选目标。
+- `daemon.Bridge` 保留命令识别、权限、群管判断、动作白名单、队列和反馈。`async _recall_last_own(record, *, on_bound=None) -> str` 返回处理状态；绑定回调在目标日志持久化后、QQ 请求前写入 INBOX。`_write_decision(record, row)` 和 `_track_own_message(scene, chat_id, result, text="", source_msg_id="")` 是薄委托；后者同时保留 `daemon` 模块入口。`daemon._pop_last_own_message(chat_id)` 仅兼容旧调用，生产撤回不得用它选目标。
 - `retract_handler.RetractHandler(state_dir, cfg, qq)` 由 Bridge 惰性取得；调用时解析 `daemon.STATE`，按目录隔离实例和 writer，支持测试替换状态目录和纯存储调用。
 - 同步 `track_own_message(...)`、`write_decision(record, row)` 对应上述参数；`own_messages(scene, chat_id)` 返回引用解析所需的追踪快照，`latency_stats()` 供心跳读取。发送成功后由 M1 调追踪入口，追踪失败不得重发。普通发送、交互唤醒和撤回提示仍走 `OutboundSender`。
 - `async recall_last_own(record)` 返回 `recalled / duplicate / empty / failed / pending_cleanup`，前两者静默；无目标或平台失败由 Bridge 短提示，提示不得入候选。`pending_cleanup` 表示平台已成功，只重试本地联动。
 - `async recall(scene, chat_id, msg_id, *, hidetip=False)` 是自撤、群管和动作的共同执行入口，保留显式目标调用的 QQ 返回值和平台异常。动作在既有开关、白名单和参数检查后，先把 `recall_group/c2c/guild/dm` 的 `group_openid/openid/channel_id/guild_id` 和 `message_id` 映射到该入口，频道和私信透传 `hidetip`。只允许非撤回动作进入 M1 通用分发。所有入口都执行 `offline_safe` 检查，未知场景拒绝。
 
-### 边界门禁（`tests/test_retract_handler.py`）
+### 锁顺序（单进程、单事件循环）
+
+| 路径 | 允许的嵌套顺序（从左到右） |
+|---|---|
+| 自撤 | 命令锁 → 会话选择锁 → 会话执行锁；显式撤回、心跳只取执行锁 |
+| 追踪和绑定 | 异步锁 → `own_messages.json` 文件锁；释放文件锁后才写 INBOX、等待 QQ 或清理 |
+| 决策追加与轮转 | Writer 缓冲锁 → `decisions.jsonl` 主锁 → `retracted_sources.json` 锁 |
+| 记忆写入 | `memories.json` 锁 → `retracted_sources.json` 锁 |
+| 撤回清理 | 先发布来源标记并释放锁，然后分别取决策主锁、记忆锁，最后单独取追踪锁确认完成 |
+
+禁止反向持锁，尤其不能持来源锁等待 Writer。文件锁为进程内可重入锁；跨文件不具备事务性，局部失败从 `pending_cleanup` 幂等重做。
+
+### 重启行为清单
+
+| 状态 | 重启后的依据与限制 |
+|---|---|
+| 命令去重、追踪、空目标 | INBOX/DONE 和 `own_messages.json`；异步锁只合并并发。追踪落盘失败不能重发原消息，也无法补推丢失的 ID |
+| 群管、撤回动作 | 动作结果写完才删队列；独立目标日志与成功回执可在无原文件时恢复清理。群管频控为内存窗口，重启重置 |
+| 流式发送、决策缓冲 | 首个返回 ID 持久追踪；流位置不续传。进程内失败重刷检查来源，崩溃会丢失尚未写盘的缓冲，不能当成持久队列 |
+| 普通回复、主动发送、其他动作、提醒 | 依赖队列、`send_progress.json` 和提醒状态；平台成功到本地标记之间仍有重复风险，扩展前需平台幂等键或对账 |
+| 合并窗口、近期上下文、判定缓存、别名、模型进程 | 重启丢弃或重建；会话锁、在途计数不作已发送凭据。普通 INBOX 仅在被动回复窗口内恢复 |
+
+### 边界门禁（`tests/test_retract_handler.py`、`tests/test_retract_process.py`）
+
+子进程使用临时状态、真实 SDK 解析器和 Bridge，屏蔽网络并注入 QQ 替身。入站生成真实队列文件，SIGKILL 后新解释器读取同一目录。生产 `offline_safe` 不创建 Bridge，单独由 `tests/lifecycle_offline.sh` 验收。
 
 并发中的同命令返回 `in_progress`，不能提前归档。`uncertain` 隔离平台结果不明的请求；恢复消费者随在线心跳启动，凭成功记录只做本地联动。
 
@@ -50,7 +74,7 @@ QQ 事件 → 解析成 event(record) → 判定链 pre_judge → 决策 → 生
 ## 状态归属
 
 - 核心：`state/identities.json`（身份）、`state/memories.json`（记忆）、`state/bot_roles.json`、`state/decisions.jsonl`
-- 插件：反馈队列 `state/feedback.jsonl`、API 故障 `state/api_issues.jsonl`（与反馈分流，永不混队列）、提醒/禁言/好感度/存档等各自文件
+- 插件：反馈队列 `state/feedback.jsonl` 与工作区 `Problem.md`（供自治巡检任务读取修复）、API 故障 `state/api_issues.jsonl`（与反馈分流，永不混队列）、提醒/禁言/好感度/存档等各自文件
 - 规则：插件只写自己的状态；跨插件读走公开接口（如记忆工具）。状态写统一 per-file 锁 + 原子替换，防并发写坏 JSON。
 - 状态格式兼容：当前没有自动兼容性校验。改动状态结构时须保证旧版能读新版写的数据（回滚路径），并在本地验证；updater 切换前备份 state 只作最后兜底。
 
