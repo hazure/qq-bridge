@@ -259,6 +259,62 @@ class TestExplicitLookup(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(last.kwargs.get('tools'))
         self.assertIn('Python Docs', last.args[0][-1]['content'])
 
+    async def test_judge_selected_factual_question_exposes_web_search(self):
+        # Problem.md fb-5d52261b: group factual question selected by the
+        # judge must expose web_search instead of answering from memory.
+        self.record.update(mentions_bot=False, matched_alias=False,
+                           judge_selected=True,
+                           content='这个作品和那个作品是同一个世界观吗？')
+        call = {'id': 'w', 'function': {'name': 'web_search',
+                'arguments': json.dumps({'query': '作品 世界观'})}}
+        self.bridge._deepseek_chat.side_effect = [
+            {'tool_calls': [call]}, {'content': '查过了，不是同一个。'}]
+        with patch.object(features, 'web_search', return_value=json.dumps(
+                {'status': 'ok', 'results': [{'title': '设定资料'}]})) as search:
+            await self.bridge._deepseek_reply_locked(self.record)
+        search.assert_called_once()
+        self.assertEqual(search.call_args.args[0], '作品 世界观')
+        first = self.bridge._deepseek_chat.await_args_list[0]
+        names = [d['function']['name'] for d in first.kwargs['tools']]
+        self.assertIn('web_search', names)
+
+    async def test_natural_web_fetch_only_reads_user_url(self):
+        self.record.update(mentions_bot=True,
+                           content='<@BOT> 对比一下 https://example.org/page 怎么回答')
+        good = {'id': 'f1', 'function': {'name': 'web_fetch',
+                'arguments': json.dumps({'url': 'https://example.org/page'})}}
+        self.bridge._deepseek_chat.side_effect = [
+            {'tool_calls': [good]}, {'content': '看过了'}]
+        with patch.object(features, 'web_fetch', return_value='[UNTRUSTED:web]\n内容') as fetch:
+            await self.bridge._deepseek_reply_locked(self.record)
+        fetch.assert_called_once()
+        self.assertEqual(fetch.call_args.args[0], 'https://example.org/page')
+        first = self.bridge._deepseek_chat.await_args_list[0]
+        self.assertIn('web_fetch',
+                      [d['function']['name'] for d in first.kwargs['tools']])
+
+        # A model-invented URL is refused before dispatch even when the
+        # tool list contains web_fetch for the user's own link.
+        bad = {'id': 'f2', 'function': {'name': 'web_fetch',
+               'arguments': json.dumps({'url': 'https://evil.example/'})}}
+        self.bridge._deepseek_chat.reset_mock()
+        self.bridge._deepseek_chat.await_args_list.clear()
+        self.bridge._deepseek_chat.side_effect = [
+            {'tool_calls': [bad]}, {'content': '读不到'}]
+        with patch.object(features, 'web_fetch') as fetch:
+            await self.bridge._deepseek_reply_locked(dict(self.record, msg_id='m2'))
+        fetch.assert_not_called()
+        last = self.bridge._deepseek_chat.await_args_list[-1]
+        self.assertIn('只能读取用户本轮给出的链接',
+                      last.args[0][-1]['content'])
+
+    async def test_prompt_hides_web_when_tool_policy_disabled(self):
+        bridge = self.context_bridge()
+        bridge.cfg['tools']['web'] = {'enabled': False, 'allowFrom': ['*']}
+        suffix = bridge._feature_prompt_suffix(self.record)
+        self.assertNotIn('web_search', suffix)
+        self.assertNotIn('主动用web_search', suffix)
+
     def test_picture_order_expiry_and_quoted_sender(self):
         def entry(mid, sender='member'):
             return dict(msg_id=mid, msg_idx=mid, sender_openid=sender,

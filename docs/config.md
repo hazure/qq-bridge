@@ -338,7 +338,7 @@
 
 - 仓库配置各工具组 `enabled=true`、`allowFrom=["*"]`，群聊与私聊所有用户都可触发对应工具。限定账号时把 `*` 替换为具体发送者 OpenID，紧急停用设 `enabled=false`。已有部署使用共享 `config.json`，升级代码不会覆盖这份文件。
 - Web 的 `allowed_senders` 与 `allowFrom` 同义，同时设置时优先使用 `allowed_senders`。`/tool web_search {"query":"DeepSeek"}` 优先请求 DuckDuckGo Lite，空页、挑战或异常时最多回退一次 HTML 端点，无需 API Key。打开结果须另发命令。
-- `web_search_allowed_hosts` 默认含 `lite.duckduckgo.com`、`html.duckduckgo.com`。`web_fetch_allowed_hosts` 是已知站点名单，兼容 `web_allowed_hosts`。新键优先。
+- `web_search_allowed_hosts` 默认含 `lite.duckduckgo.com`、`html.duckduckgo.com`。`web_fetch_allowed_hosts` 是已知站点名单，兼容 `web_allowed_hosts`。新键优先。`tools.web.enabled`/`allowFrom`、`web_tools_enabled` 与离线模式共同决定 `web_search`/`web_fetch` 是否暴露；能力清单和提示词不会在策略关闭或空名单时继续宣称可上网。
 - `web_fetch_initial_allow_any_public=true` 允许直接指定公网域名和公网 IP。关闭时首个请求查抓取名单。`web_search_follow_result_redirects=true` 允许用户选择 DuckDuckGo 包装链接。`web_follow_unknown_after_trusted` 默认为 `verify`，未知站外跳转先检查仿冒域名。`block` 禁止未知跳转，`allow` 允许并保留告警。任何模式都校验协议与地址。
 - `web_allow_fake_ip_for_whitelist=true`（旧键 `web_allow_proxy_fake_ip`）。仅在可信代理环境使用，要求每跳域名精确命中对应名单且所有地址均在 `198.18.0.0/15`。媒体不适用。
 
