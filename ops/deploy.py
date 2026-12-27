@@ -146,7 +146,7 @@ class LiveOps:
         self.wait_seconds = float(wait_seconds)
         self.poll_seconds = float(poll_seconds)
         self.health_url = health_url
-        self._restart_started = 0.0
+        self._restart_started: float | None = None
         self.last_detail = ""
 
     def restart(self, project: Path) -> None:
@@ -160,7 +160,7 @@ class LiveOps:
     def health_ok(self, project: Path) -> bool:
         project = Path(project)
         deadline = time.monotonic() + self.wait_seconds
-        started = self._restart_started or (time.time() - 1.0)
+        since = self._restart_started
         detail = "timeout"
         while time.monotonic() < deadline:
             try:
@@ -175,9 +175,12 @@ class LiveOps:
                 heartbeat = read_json(project / "state" / "heartbeat.json")
                 hb_ts = float(heartbeat.get("ts") or 0)
                 hb_pid = int(heartbeat.get("pid") or 0)
+                freshness_ok = (
+                    hb_ts >= since - 2 if since is not None
+                    else hb_ts >= time.time() - 300)
                 if (active.returncode != 0 or main_pid <= 0
                         or hb_pid != main_pid
-                        or hb_ts < started - 2
+                        or not freshness_ok
                         or heartbeat.get("gateway_ready") is not True):
                     time.sleep(self.poll_seconds)
                     continue
