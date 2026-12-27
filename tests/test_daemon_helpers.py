@@ -5,6 +5,7 @@ import unittest
 import asyncio
 import base64
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -49,6 +50,16 @@ class TestDaemonHelpers(unittest.TestCase):
         self.assertEqual(cfg["web_search_retries"], 2)
         _cfg, bad_errors = daemon.sanitize_config(
             {"web_search_retries": "2"})
+        self.assertTrue(bad_errors)
+        self.assertEqual(
+            daemon.DEFAULT_CONFIG["member_info_backoff_seconds"], 3600)
+        self.assertIn("member_info_backoff_seconds", daemon._INT_KEYS)
+        cfg, errors = daemon.sanitize_config(
+            {"member_info_backoff_seconds": 120})
+        self.assertEqual(errors, [])
+        self.assertEqual(cfg["member_info_backoff_seconds"], 120)
+        _cfg, bad_errors = daemon.sanitize_config(
+            {"member_info_backoff_seconds": "120"})
         self.assertTrue(bad_errors)
 
     def test_media_allowlist_config_keys_validate(self):
@@ -503,6 +514,68 @@ class TestInboundLogRedaction(unittest.IsolatedAsyncioTestCase):
         self.assertIn('member info lookup failed', output2)
         for leaked in (group, member, group[:8], member[:8]):
             self.assertNotIn(leaked, output2)
+
+    def test_member_info_failure_backoff_ttl_and_classification(self):
+        group = 'SECRET-GROUP-ID-9876543210'
+        member = 'SECRET-MEMBER-OPENID-123456'
+        other = 'SECRET-MEMBER-OTHER-654321'
+        bridge = self._bridge(
+            identity_tracking_enabled=False,
+            member_info_backoff_seconds=300)
+        bridge._identities = {}
+        bridge._save_identity_registry = Mock()
+        bridge.qq = Mock()
+        bridge.qq._req = AsyncMock(side_effect=RuntimeError(
+            f'400 11253 permission denied for {group} {member}'))
+        fail_logs = []
+        handler = logging.Handler()
+        handler.emit = lambda record: fail_logs.append(record.getMessage())
+        handler.setLevel(logging.DEBUG)
+        daemon.logger.addHandler(handler)
+        old_level = daemon.logger.level
+        daemon.logger.setLevel(logging.DEBUG)
+        try:
+            with patch.object(
+                    daemon, '_monotonic_now',
+                    side_effect=[100.0, 101.0, 399.0, 400.0]):
+                # First failure arms a 300s backoff; calls inside the
+                # window are skipped; another member still probes.
+                asyncio.run(bridge._learn_member_name(group, member))
+                asyncio.run(bridge._learn_member_name(group, member))
+                asyncio.run(bridge._learn_member_name(group, other))
+                self.assertEqual(bridge.qq._req.await_count, 2)
+                asyncio.run(bridge._learn_member_name(group, member))
+                self.assertEqual(bridge.qq._req.await_count, 3)
+            # Failed lookups log only fixed classification and fingerprints.
+            lookup_logs = [
+                line for line in fail_logs
+                if 'member info lookup failed' in line]
+            self.assertEqual(len(lookup_logs), 3)
+            for line in lookup_logs:
+                self.assertIn('error_kind=permission_denied', line)
+                self.assertIn('group_len=%d' % len(group), line)
+                self.assertIn('member_fp=', line)
+                for leaked in (group, member, other, group[:8],
+                               member[:8], '11253', 'permission denied for'):
+                    self.assertNotIn(leaked, line)
+            # TTL expiry allows a retry; success clears the backoff.
+            bridge.qq._req = AsyncMock(return_value={
+                'username': 'SecretNick'})
+            with patch.object(daemon, '_monotonic_now', return_value=701.0):
+                asyncio.run(bridge._learn_member_name(group, member))
+                self.assertEqual(bridge.qq._req.await_count, 1)
+                self.assertEqual(
+                    bridge._identities.get(f'g:{group}:{member}'),
+                    'SecretNick')
+                self.assertNotIn(
+                    hashlib.sha256(
+                        f'{group}\x00{member}'.encode('utf-8')).hexdigest(),
+                    bridge._member_info_backoff)
+                asyncio.run(bridge._learn_member_name(group, member))
+                self.assertEqual(bridge.qq._req.await_count, 1)
+        finally:
+            daemon.logger.removeHandler(handler)
+            daemon.logger.setLevel(old_level)
 
     def test_id_digest_is_irreversible_shape(self):
         secret = 'SENSITIVE-OPENID-1234567890'
