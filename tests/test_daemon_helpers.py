@@ -618,5 +618,186 @@ class TestInboundLogRedaction(unittest.IsolatedAsyncioTestCase):
             self.assertIn(f'target_len={len(secret_target)}', joined)
 
 
+class TestSDKLogRedaction(unittest.TestCase):
+    GROUP = "SECRET-GROUP-OPENID-0123456789ABCDEF"
+    MEMBER = "SECRET-MEMBER-OPENID-FEDCBA9876543210"
+    TOKEN = "secret_access_token_value_1234567890"
+
+    def _record(self, msg, args=(), level=logging.ERROR, exc_info=None,
+                name="qqbot_agent_sdk.api_client"):
+        return logging.LogRecord(name, level, __file__, 1, msg, args,
+                                 exc_info)
+
+    def test_sdk_path_and_identifier_redaction_preserves_diagnostics(self):
+        path = f"/v2/groups/{self.GROUP}/members/{self.MEMBER}"
+        trace = "ABCDEF0123456789ABCDEF0123456789"
+        rec = self._record(
+            "[%s] API %s %s failed: status=%d trace_id=%s",
+            ("bot", "GET", path, 403, trace))
+        self.assertTrue(daemon._SDKLogRedactionFilter().filter(rec))
+        out = rec.getMessage()
+        for leaked in (self.GROUP, self.MEMBER, trace, "SECRET-"):
+            self.assertNotIn(leaked, out)
+        self.assertIn("API GET", out)
+        self.assertIn("/v2/groups/{id}/members/{id}", out)
+        self.assertIn("status=403", out)
+        self.assertIn("trace_id={id}", out)
+
+    def test_sdk_url_query_and_credentials_redacted(self):
+        msg = (
+            f"GET https://api.sgroup.qq.com/v2/groups/{self.GROUP}"
+            f"?access_token={self.TOKEN} via /v2/users/{self.MEMBER}"
+            f"?sig={self.TOKEN} token={self.TOKEN} QQBot {self.TOKEN}"
+        )
+        rec = self._record(msg)
+        self.assertTrue(daemon._SDKLogRedactionFilter().filter(rec))
+        out = rec.getMessage()
+        for leaked in (self.GROUP, self.MEMBER, self.TOKEN, "SECRET-"):
+            self.assertNotIn(leaked, out)
+        self.assertIn("{url}", out)
+        self.assertIn("?{query}", out)
+        self.assertIn("token={redacted}", out)
+        self.assertIn("QQBot {redacted}", out)
+
+    def test_sdk_traceback_is_redacted(self):
+        try:
+            raise RuntimeError(
+                f"QQ Bot API error [403] /v2/groups/{self.GROUP}"
+                f"/members/{self.MEMBER}: token={self.TOKEN}")
+        except RuntimeError:
+            exc_info = sys.exc_info()
+        rec = self._record("[bot] API GET failed", exc_info=exc_info)
+        self.assertTrue(daemon._SDKLogRedactionFilter().filter(rec))
+        formatted = logging.Formatter("%(levelname)s %(message)s").format(rec)
+        for leaked in (self.GROUP, self.MEMBER, self.TOKEN, "SECRET-"):
+            self.assertNotIn(leaked, formatted)
+        self.assertIn("RuntimeError", formatted)
+        self.assertIn("/{id}", formatted)
+        self.assertIsNone(rec.exc_info)
+        self.assertIn("RuntimeError", rec.exc_text)
+
+    def test_non_sdk_logger_untouched(self):
+        raw = f"bridge log {self.GROUP} {self.MEMBER}"
+        for name in ("qq-bridge", "qqbot_agent_sdk_extra"):
+            rec = self._record(raw, name=name)
+            self.assertTrue(daemon._SDKLogRedactionFilter().filter(rec))
+            self.assertEqual(rec.getMessage(), raw)
+
+    def test_quiet_context_downgrades_only_expected_permission_errors(self):
+        flt = daemon._SDKLogRedactionFilter()
+        path = f"/v2/groups/{self.GROUP}/members/{self.MEMBER}"
+        for expected_text in (
+                f"API GET {path} failed: status=403 trace_id=-",
+                f"API GET {path} error [403] 11253 permission denied"):
+            outside = self._record(expected_text)
+            flt.filter(outside)
+            self.assertEqual(outside.levelno, logging.ERROR)
+            self.assertNotIn(self.GROUP, outside.getMessage())
+            with daemon._sdk_quiet_expected():
+                inside = self._record(expected_text)
+                flt.filter(inside)
+            self.assertEqual(inside.levelno, logging.DEBUG)
+            self.assertEqual(inside.levelname, "DEBUG")
+            self.assertNotIn(self.GROUP, inside.getMessage())
+            self.assertNotIn(self.MEMBER, inside.getMessage())
+        with daemon._sdk_quiet_expected():
+            unexpected = self._record(
+                f"API POST {path} failed: status=500 trace_id=-")
+            flt.filter(unexpected)
+        self.assertEqual(unexpected.levelno, logging.ERROR)
+        self.assertIn("status=500", unexpected.getMessage())
+        self.assertNotIn(self.GROUP, unexpected.getMessage())
+
+    def test_probe_paths_enter_quiet_context(self):
+        group = self.GROUP
+        member = self.MEMBER
+        seen = []
+
+        async def fake_request(method, path, body):
+            seen.append(("role", daemon._SDK_QUIET_EXPECTED.get()))
+            raise RuntimeError(f"[403] 11253 permission denied {path}")
+
+        store = Mock()
+        store.get.return_value = "unknown"
+        store.should_probe.return_value = True
+        bridge = object.__new__(daemon.Bridge)
+        bridge.cfg = dict(
+            daemon.DEFAULT_CONFIG, bot_role_check_enabled=True,
+            bot_role_probe_ttl_seconds=3600,
+            bot_member_openids=[member])
+        bridge.bot_openids = set()
+        bridge.qq = SimpleNamespace(
+            c=SimpleNamespace(request=fake_request))
+        bridge._bot_role_store = lambda: store
+        with self.assertLogs(daemon.logger, "DEBUG"):
+            asyncio.run(bridge.get_bot_role(group, probe=True))
+        self.assertFalse(daemon._SDK_QUIET_EXPECTED.get())
+        store.record_failure.assert_called_once_with(group, 11253)
+
+        bridge2 = object.__new__(daemon.Bridge)
+        bridge2.cfg = dict(
+            daemon.DEFAULT_CONFIG, identity_tracking_enabled=False,
+            member_info_backoff_seconds=0)
+        bridge2._identities = {}
+        bridge2._save_identity_registry = Mock()
+
+        async def fake_req(method, path):
+            seen.append(("member", daemon._SDK_QUIET_EXPECTED.get()))
+            raise RuntimeError(f"[403] 11253 permission denied {path}")
+
+        bridge2.qq = SimpleNamespace(_req=fake_req)
+        with self.assertLogs(daemon.logger, "DEBUG"):
+            asyncio.run(bridge2._learn_member_name(group, member))
+        self.assertEqual(seen, [("role", True), ("member", True)])
+        self.assertFalse(daemon._SDK_QUIET_EXPECTED.get())
+
+    def test_install_sdk_log_filter_idempotent_and_setup_logging(self):
+        root = logging.getLogger()
+        handler = logging.Handler()
+        handler.emit = lambda record: None
+        root.addHandler(handler)
+        sdk_logger = logging.getLogger(
+            "qqbot_agent_sdk.test_redaction_install")
+        try:
+            daemon.install_sdk_log_filter()
+            self.assertEqual(sum(
+                isinstance(f, daemon._SDKLogRedactionFilter)
+                for f in handler.filters), 1)
+            self.assertEqual(sum(
+                isinstance(f, daemon._SDKLogRedactionFilter)
+                for f in sdk_logger.filters), 1)
+            daemon.install_sdk_log_filter()
+            self.assertEqual(sum(
+                isinstance(f, daemon._SDKLogRedactionFilter)
+                for f in handler.filters), 1)
+            self.assertEqual(sum(
+                isinstance(f, daemon._SDKLogRedactionFilter)
+                for f in sdk_logger.filters), 1)
+        finally:
+            root.removeHandler(handler)
+            for flt in list(sdk_logger.filters):
+                if isinstance(flt, daemon._SDKLogRedactionFilter):
+                    sdk_logger.removeFilter(flt)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            file_handler = Mock()
+            stream_handler = Mock()
+            with patch.object(daemon, "LOGS", Path(tmp)), \
+                    patch.object(
+                        daemon, "install_sdk_log_filter") as install, \
+                    patch.object(
+                        logging, "FileHandler",
+                        return_value=file_handler), \
+                    patch.object(
+                        logging, "StreamHandler",
+                        return_value=stream_handler), \
+                    patch.object(logging, "basicConfig") as basic:
+                daemon.setup_logging()
+            install.assert_called_once_with()
+            basic.assert_called_once()
+            file_handler.setLevel.assert_called_once_with(logging.INFO)
+            stream_handler.setLevel.assert_called_once_with(logging.INFO)
+
+
 if __name__ == "__main__":
     unittest.main()
