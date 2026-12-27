@@ -153,6 +153,7 @@ def health_summary(latest: dict) -> str:
     files = logs.get("files") if isinstance(logs.get("files"), dict) else {}
     journal = logs.get("journal") if isinstance(logs.get("journal"), dict) else {}
     search = logs.get("web_search") if isinstance(logs.get("web_search"), dict) else {}
+    plugins = logs.get("plugins") if isinstance(logs.get("plugins"), dict) else {}
     issues = []
     for item in latest.get("issues") or []:
         if isinstance(item, dict):
@@ -180,6 +181,12 @@ def health_summary(latest: dict) -> str:
             "failed_sources": search.get("failed_sources") or [],
             "full_failures": search.get("full_failures", 0),
             "alerted": bool(search.get("alerted")),
+        },
+        "插件失败窗口": {
+            "events": plugins.get("events", 0),
+            "categories": plugins.get("categories") or {},
+            "failed_plugins": plugins.get("failed_plugins") or [],
+            "alerted": bool(plugins.get("alerted")),
         },
         "未闭环问题": issues,
         "警告": warnings,

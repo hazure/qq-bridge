@@ -68,6 +68,19 @@ _SEARCH_INFO_RE = re.compile(r"\bweb_search sources=(\{[^{}]*\}) returned=(\d+)"
 _SEARCH_FAILED_RE = re.compile(
     r"\bweb_search failed sources=(\{[^{}]*\}) reasons=(\{[^{}]*\})"
 )
+PLUGIN_WINDOW_SECONDS = 900
+PLUGIN_FAILURE_THRESHOLD = 3
+PLUGIN_FAILURE_CATEGORIES = (
+    "manifest_invalid", "incompatible", "import_failed",
+    "register_failed", "other",
+)
+_PLUGIN_FAILURE_CATEGORIES = frozenset(PLUGIN_FAILURE_CATEGORIES)
+_PLUGIN_EVENT_RE = re.compile(
+    r"\bplugin_event stage=(discover|load) "
+    r"category=([a-z_]{1,32}) plugin=([a-z][a-z0-9_]{0,31}|-) "
+    r"index=(\d{1,6})\b"
+)
+_PLUGIN_KEY_RE = re.compile(r"^(?:[a-z][a-z0-9_]{0,31}|idx-\d{1,6})$")
 LOG_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 
 
@@ -486,6 +499,105 @@ def _update_search_window(state: dict, now: float) -> tuple[dict, list[dict]]:
     return metrics, notices
 
 
+def _plugin_window(state: dict) -> dict:
+    window = state.get("plugin_window")
+    if not isinstance(window, dict):
+        window = {}
+        state["plugin_window"] = window
+    events = window.get("events")
+    if not isinstance(events, list):
+        events = []
+        window["events"] = events
+    alerted = window.get("alerted_categories")
+    if not isinstance(alerted, list):
+        alerted = []
+    window["alerted_categories"] = list(dict.fromkeys(
+        name for name in alerted if name in _PLUGIN_FAILURE_CATEGORIES))
+    return window
+
+
+def _normalize_plugin_event(item: object) -> dict | None:
+    if not isinstance(item, dict):
+        return None
+    at = item.get("at")
+    category = item.get("category")
+    plugin = item.get("plugin")
+    if not isinstance(at, (int, float)):
+        return None
+    if not isinstance(category, str) or not isinstance(plugin, str):
+        return None
+    if category not in _PLUGIN_FAILURE_CATEGORIES:
+        category = "other"
+    if not _PLUGIN_KEY_RE.fullmatch(plugin):
+        return None
+    return {"at": float(at), "category": category, "plugin": plugin}
+
+
+def _record_plugin_line(state: dict, line: str, fallback_ts: float) -> None:
+    match = _PLUGIN_EVENT_RE.search(line)
+    if not match:
+        return
+    category = match.group(2)
+    if category not in _PLUGIN_FAILURE_CATEGORIES:
+        category = "other"
+    plugin_name = match.group(3)
+    plugin_key = plugin_name if plugin_name != "-" else f"idx-{match.group(4)}"
+    ts = _line_timestamp(line, fallback_ts)
+    window = _plugin_window(state)
+    window["events"].append({"at": float(ts), "category": category,
+                             "plugin": plugin_key})
+
+
+def _update_plugin_window(state: dict, now: float) -> tuple[dict, list[dict]]:
+    window = _plugin_window(state)
+    cutoff = now - PLUGIN_WINDOW_SECONDS
+    events = []
+    for item in window["events"]:
+        event = _normalize_plugin_event(item)
+        if event is not None and event["at"] >= cutoff:
+            events.append(event)
+    events.sort(key=lambda item: item["at"])
+    window["events"] = events
+    category_counts = {name: 0 for name in PLUGIN_FAILURE_CATEGORIES}
+    plugin_counts: dict[str, int] = {}
+    for event in events:
+        category_counts[event["category"]] += 1
+        plugin_counts[event["plugin"]] = plugin_counts.get(event["plugin"], 0) + 1
+    active = [
+        name for name in PLUGIN_FAILURE_CATEGORIES
+        if category_counts[name] >= PLUGIN_FAILURE_THRESHOLD
+    ]
+    previous = list(window["alerted_categories"])
+    notices: list[dict] = []
+    for name in active:
+        if name not in previous:
+            notices.append({
+                "type": "plugin_failure",
+                "category": name,
+                "count": category_counts[name],
+                "threshold": PLUGIN_FAILURE_THRESHOLD,
+            })
+    for name in previous:
+        if name not in active:
+            notices.append({"type": "plugin_recovered", "category": name})
+    window["alerted_categories"] = active
+    failed_plugins = [
+        name for name, count in sorted(plugin_counts.items())
+        if count >= PLUGIN_FAILURE_THRESHOLD
+    ]
+    metrics = {
+        "window_seconds": PLUGIN_WINDOW_SECONDS,
+        "events": len(events),
+        "categories": category_counts,
+        "failed_plugins": failed_plugins,
+        "alerted_categories": list(active),
+        "alerted": bool(active),
+    }
+    window["metrics"] = metrics
+    window["updated_at"] = now
+    return metrics, notices
+
+
 def _scan_logs(project: Path, state: dict, now: float | None = None) -> tuple[dict, dict]:
     offsets = state.setdefault("log_offsets", {})
     counts = {key: 0 for key in LOG_PATTERNS}
@@ -528,6 +640,7 @@ def _scan_logs(project: Path, state: dict, now: float | None = None) -> tuple[di
             if rel == "logs/daemon.log":
                 _record_gateway_line(state, line, fallback_ts)
                 _record_search_line(state, line, fallback_ts)
+                _record_plugin_line(state, line, fallback_ts)
         offsets[rel] = {"inode": stat.st_ino, "offset": end}
     return counts, offsets
 
@@ -562,6 +675,7 @@ def _load_state(path: Path) -> dict:
     state.setdefault("work_orders", {})
     state.setdefault("gateway_window", {"events": [], "pending_since": None, "alerted": False})
     state.setdefault("search_window", {"events": [], "alerted_sources": [], "full_alerted": False})
+    state.setdefault("plugin_window", {"events": [], "alerted_categories": []})
     return state
 
 
@@ -695,6 +809,17 @@ def _observe(project: Path, state: dict, now: float) -> tuple[list[dict], dict, 
             )
         elif kind == "search_recovered":
             warnings.append("联网搜索已恢复：最近一次调用至少一个源成功")
+    plugin_metrics, plugin_notices = _update_plugin_window(state, now)
+    for notice in plugin_notices:
+        kind = notice.get("type")
+        if kind == "plugin_failure":
+            warnings.append(
+                f"插件发现/加载失败告警：{notice['category']} 类失败 "
+                f"{notice['count']} 次（阈值 {notice['threshold']}，"
+                f"窗口 {PLUGIN_WINDOW_SECONDS // 60} 分钟）"
+            )
+        elif kind == "plugin_recovered":
+            warnings.append(f"插件失败已恢复：{notice['category']} 类")
     journal_counts = _scan_journal(now, state)
     severe_logs = log_counts["traceback"] + log_counts["critical"]
     if severe_logs:
@@ -721,7 +846,7 @@ def _observe(project: Path, state: dict, now: float) -> tuple[list[dict], dict, 
             "http_error": chamber_probe.get("error", ""),
         },
         "logs": {"files": log_counts, "journal": journal_counts,
-                 "web_search": search_metrics},
+                 "web_search": search_metrics, "plugins": plugin_metrics},
     }
     return issues, observation, warnings
 
