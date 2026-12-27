@@ -26,7 +26,7 @@ QQ 桥的生产代码分支是 `production`，线上运行目录为 `/home/hazur
 
 ## 网络连通性容错
 
-GitHub 的 `github.com` 解析地址在当前网络可能不可达；`deploy.py` 会通过可达的 GitHub API 元数据发现并探测可用 HTTPS edge IP，缓存到 `github_edge_cache.json`，并在 fetch 成功时同步更新仓库/全局 git 的 `http.curloptResolve`，供后续 git push/fetch 复用。若缓存失效会自动重新探测，单次 fetch 失败会记录到 `deploy_state.json` 而不阻塞下一次定时检查。
+GitHub 的 `github.com` 解析地址在当前网络可能不可达；`deploy.py` 会通过可达的 GitHub API 元数据发现并探测可用 HTTPS edge IP，缓存到 `github_edge_cache.json`，并在 fetch 成功时同步更新仓库/全局 git 的 `http.curloptResolve`（使用 `--replace-all` 覆盖旧值），供后续 git push/fetch 复用。探测不再只看首页 `HEAD /`，而是按远端仓库路径请求 git smart-HTTP 的 `/<owner>/<repo>.git/info/refs?service=git-upload-pack`（200/401/403 视为可达，单次探测超时 2 秒），避免把首页可通但 git fetch 卡死的边缘 IP 选入缓存。未通过 git 探测的默认种子 IP 不会以“已验证”身份写入缓存（全失败时清空缓存，下一轮继续重新发现）；fetch 成功的 IP 会被提升到缓存首位，失败过的 IP 从缓存剔除。若缓存失效会自动重新探测，单次 fetch 失败会记录到 `deploy_state.json` 而不阻塞下一次定时检查。
 
 为避免把偶发网络抖动与部署失败混在一起，`deploy_state.json` 额外记录脱敏的 fetch 健康字段：
 
