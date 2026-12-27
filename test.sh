@@ -35,7 +35,7 @@ case "${1:-all}" in
     run tests/test_security.py
     run tests/test_deploy_ops.py
     run -m unittest tests.test_web_fetch tests.test_log_redaction_static
-    run -m unittest tests.test_plugins tests.test_integration tests.test_tool_policy tests.test_daemon_helpers tests.test_outbound tests.test_retract_handler tests.test_retract_process tests.test_cve_watch
+    run -m unittest tests.test_plugins tests.test_integration tests.test_tool_policy tests.test_daemon_helpers tests.test_outbound tests.test_retract_handler tests.test_retract_process tests.test_cve_watch tests.test_self_heal
     run tests/replay.py
     ;;
   decision)

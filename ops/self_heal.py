@@ -44,6 +44,15 @@ JOURNAL_PATTERNS = {
     "error": re.compile(r"\b(?:error|exception|failed|fatal|unavailable|timed? out)\b", re.I),
     "retry": re.compile(r"\bretry(?:ing)?\b", re.I),
 }
+GATEWAY_WINDOW_SECONDS = 900
+GATEWAY_SLOW_RECOVERY_SECONDS = 20
+GATEWAY_REPEAT_THRESHOLD = 3
+GATEWAY_DISCONNECT_RE = re.compile(
+    r"gateway disconnected|immediate gateway reconnect|gateway (?:down|stalled|timed out)|\b4009\b",
+    re.I,
+)
+GATEWAY_RECOVERED_RE = re.compile(r"\bgateway connected\b", re.I)
+LOG_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 
 
 def _http_open(url: str, timeout: float = HTTP_TIMEOUT) -> tuple[int, bytes]:
@@ -174,9 +183,89 @@ def _read_heartbeat(project: Path) -> tuple[dict | None, str]:
     return value, ""
 
 
-def _scan_logs(project: Path, state: dict) -> tuple[dict, dict]:
+def _line_timestamp(line: str, fallback: float) -> float:
+    match = LOG_TS_RE.match(line)
+    if not match:
+        return fallback
+    try:
+        return time.mktime(time.strptime(match.group(1), "%Y-%m-%d %H:%M:%S"))
+    except (ValueError, OverflowError):
+        return fallback
+
+
+def _gateway_window(state: dict) -> dict:
+    gateway = state.get("gateway_window")
+    if not isinstance(gateway, dict):
+        gateway = {}
+        state["gateway_window"] = gateway
+    events = gateway.get("events")
+    if not isinstance(events, list):
+        events = []
+        gateway["events"] = events
+    if not isinstance(gateway.get("pending_since"), (int, float)):
+        gateway["pending_since"] = None
+    if not isinstance(gateway.get("alerted"), bool):
+        gateway["alerted"] = False
+    return gateway
+
+
+def _record_gateway_line(state: dict, line: str, fallback_ts: float) -> None:
+    disconnect = bool(GATEWAY_DISCONNECT_RE.search(line))
+    recovered = bool(GATEWAY_RECOVERED_RE.search(line))
+    if not disconnect and not recovered:
+        return
+    gateway = _gateway_window(state)
+    ts = _line_timestamp(line, fallback_ts)
+    pending = gateway.get("pending_since")
+    if disconnect and pending is None:
+        # The SDK often emits the 4009 close warning next to the daemon
+        # disconnect warning for the same outage; keep only the first start.
+        gateway["pending_since"] = float(ts)
+    elif recovered and pending is not None:
+        recovery = max(0.0, float(ts) - float(pending))
+        gateway["events"].append({
+            "at": float(pending),
+            "recovery_s": round(recovery, 1),
+        })
+        gateway["pending_since"] = None
+
+
+def _update_gateway_window(state: dict, now: float) -> tuple[dict, bool]:
+    gateway = _gateway_window(state)
+    pending = gateway.get("pending_since")
+    if pending is not None and now - float(pending) > GATEWAY_SLOW_RECOVERY_SECONDS:
+        gateway["events"].append({"at": float(pending), "recovery_s": None})
+        gateway["pending_since"] = None
+        pending = None
+    cutoff = now - GATEWAY_WINDOW_SECONDS
+    events = [item for item in gateway["events"]
+              if isinstance(item, dict) and float(item.get("at", 0)) >= cutoff]
+    gateway["events"] = events
+    recoveries = [item.get("recovery_s") for item in events]
+    slow = sum(1 for value in recoveries
+               if value is None or float(value) > GATEWAY_SLOW_RECOVERY_SECONDS)
+    timed = [float(value) for value in recoveries if isinstance(value, (int, float))]
+    metrics = {
+        "window_seconds": GATEWAY_WINDOW_SECONDS,
+        "reconnects": len(events),
+        "slow_recoveries": slow,
+        "max_recovery_s": round(max(timed), 1) if timed else None,
+        "pending": pending is not None,
+        "alerted": bool(gateway.get("alerted")),
+    }
+    active = len(events) >= GATEWAY_REPEAT_THRESHOLD or slow > 0
+    newly_alerted = active and not gateway.get("alerted")
+    gateway["alerted"] = bool(active)
+    metrics["alerted"] = bool(active)
+    gateway["metrics"] = metrics
+    gateway["updated_at"] = now
+    return metrics, newly_alerted
+
+
+def _scan_logs(project: Path, state: dict, now: float | None = None) -> tuple[dict, dict]:
     offsets = state.setdefault("log_offsets", {})
     counts = {key: 0 for key in LOG_PATTERNS}
+    fallback_ts = time.time() if now is None else float(now)
     files = [project / "logs" / "daemon.log", project / "state" / "crash.log"]
     for path in files:
         rel = str(path.relative_to(project))
@@ -212,6 +301,8 @@ def _scan_logs(project: Path, state: dict) -> tuple[dict, dict]:
             for name, pattern in LOG_PATTERNS.items():
                 if pattern.search(line):
                     counts[name] += 1
+            if rel == "logs/daemon.log":
+                _record_gateway_line(state, line, fallback_ts)
         offsets[rel] = {"inode": stat.st_ino, "offset": end}
     return counts, offsets
 
@@ -244,6 +335,7 @@ def _load_state(path: Path) -> dict:
     state.setdefault("streaks", {})
     state.setdefault("log_offsets", {})
     state.setdefault("work_orders", {})
+    state.setdefault("gateway_window", {"events": [], "pending_since": None, "alerted": False})
     return state
 
 
@@ -352,7 +444,14 @@ def _observe(project: Path, state: dict, now: float) -> tuple[list[dict], dict, 
         elif chamber_probe["ok"]:
             state["streaks"]["openchamber_http"] = 0
 
-    log_counts, _ = _scan_logs(project, state)
+    log_counts, _ = _scan_logs(project, state, now)
+    gateway_metrics, gateway_alert = _update_gateway_window(state, now)
+    if gateway_alert:
+        warnings.append(
+            f"网关重连窗口异常：{gateway_metrics['reconnects']} 次断连、"
+            f"{gateway_metrics['slow_recoveries']} 次慢恢复"
+            f"（窗口 {GATEWAY_WINDOW_SECONDS // 60} 分钟）"
+        )
     journal_counts = _scan_journal(now, state)
     severe_logs = log_counts["traceback"] + log_counts["critical"]
     if severe_logs:
@@ -369,6 +468,7 @@ def _observe(project: Path, state: dict, now: float) -> tuple[list[dict], dict, 
             "heartbeat_age_s": round(hb_age, 1) if hb_age is not None else None,
             "heartbeat_count": 1 if heartbeat is not None else 0,
             "gateway_ready": gateway_ready, "gateway_down_s": gateway_down_s,
+            "gateway_window": gateway_metrics,
             "http_ok": bool(bridge_probe["ok"]), "http_attempts": bridge_probe.get("attempts", 0),
             "http_error": bridge_probe.get("error", ""),
         },
