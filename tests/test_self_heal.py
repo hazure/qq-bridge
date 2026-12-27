@@ -1004,6 +1004,30 @@ class WorkOrderLifecycleTests(unittest.TestCase):
         self.assertEqual(unresolved, 0)
         self.assertEqual(unresolved, report["work_order_summary"]["unresolved"])
 
+    def test_seeded_existing_events_write_index_without_rotation(self):
+        state_dir = self.project / "seed-state"
+        state_dir.mkdir()
+        path = state_dir / "work_orders.jsonl"
+        event = {
+            "service": "qq-bridge", "code": "runtime_traceback",
+            "severity": "warning", "repairable": False,
+            "detail": "既有脱敏摘要", "at": BASE - 10,
+            "signature": "qq-bridge:runtime_traceback",
+            "status": "open", "event": "opened",
+            "suggested_plan": "在隔离工作树复核",
+        }
+        path.write_text(json.dumps(event) + "\n", encoding="utf-8")
+        info = self_heal._persist_work_order_events(state_dir, [], BASE)
+        self.assertFalse(info["rotated"])
+        self.assertEqual(info["index_signatures"], 1)
+        index_path = state_dir / "work_orders_index.json"
+        self.assertTrue(index_path.exists())
+        index = json.loads(index_path.read_text())
+        self.assertEqual(
+            index["signatures"]["qq-bridge:runtime_traceback"]["status"],
+            "open")
+        self.assertNotIn("既有脱敏摘要", index_path.read_text())
+
     def test_work_order_age_rotation_seeds_and_rebuilds_index(self):
         state_dir = self.project / "age-state"
         state_dir.mkdir()
