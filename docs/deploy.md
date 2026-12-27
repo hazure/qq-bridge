@@ -49,6 +49,8 @@ GitHub 的 `github.com` 解析地址在当前网络可能不可达；`deploy.py`
 
 `self_heal.py` 会读取 `deploy_state.json` 中的 `git_config.warnings`，对上述锁相关白名单警告码（`stale_*`、`active_*`、`resolve_update_blocked_by_lock`）做去重告警与恢复通知：首次出现时在 `latest.json` 的 `warnings` 追加一条固定文案，持续存在不重复告警；警告消失后追加一条恢复提示并清零，之后再次出现重新告警。未知警告码不会进入状态/日志；`deploy_state.json` 暂时缺失或旧版不含 `git_config` 时保持既有告警状态、不误报恢复。告警状态只保存固定警告码列表与时间戳。
 
+`self_heal.py` 每次非 dry-run 运行还会清理状态目录内超过 1 小时、文件名严格匹配已知运维状态文件前缀与数字 PID 的原子写入遗留临时文件（`.<latest.json|guardian_state.json|work_orders_index.json|evolution_state.json|dispatch_state.json|deploy_state.json>.<pid>.tmp`）；跳过当前进程、未超龄文件、符号链接、目录及任何其他文件，绝不触碰业务 state/logs。清理结果仅以固定计数字段写入报告 `tmp_cleanup`（`removed`/`kept_recent`/`kept_current`/`failed`/`error`，不含文件名或 PID）。
+
 如需人工清理陈旧锁，可在确认当前无活跃 `git` 进程后显式执行（默认拒绝，必须再次加 `--confirm-cleanup`）：
 
 ```bash

@@ -1129,6 +1129,98 @@ class WorkOrderLifecycleTests(unittest.TestCase):
         })
 
 
+class StateTmpCleanupTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.state_dir = self.root / "ops-state"
+        self.state_dir.mkdir(parents=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def touch(self, name, age):
+        path = self.state_dir / name
+        path.write_text("{}", encoding="utf-8")
+        stamp = BASE - age
+        os.utime(path, (stamp, stamp))
+        return path
+
+    def test_only_stale_known_tmp_is_removed(self):
+        stale = [
+            self.touch(".latest.json.100.tmp", 7200),
+            self.touch(".guardian_state.json.200.tmp", 7200),
+            self.touch(".deploy_state.json.300.tmp", 7200),
+        ]
+        fresh = self.touch(".latest.json.101.tmp", 60)
+        current = self.touch(f".latest.json.{os.getpid()}.tmp", 7200)
+        unknown = self.touch(".other.json.102.tmp", 7200)
+        malformed = self.touch(".latest.json.abc.tmp", 7200)
+        state_file = self.touch("latest.json", 7200)
+        directory = self.state_dir / ".evolution_state.json.103.tmp"
+        directory.mkdir()
+        os.utime(directory, (BASE - 7200, BASE - 7200))
+        target = self.state_dir / "target.json"
+        target.write_text("{}", encoding="utf-8")
+        symlink = self.state_dir / ".dispatch_state.json.104.tmp"
+        symlink.symlink_to(target)
+        os.utime(symlink, (BASE - 7200, BASE - 7200), follow_symlinks=False)
+
+        result = self_heal._cleanup_stale_state_tmp(self.state_dir, BASE)
+
+        self.assertEqual(result, {
+            "removed": 3, "kept_recent": 1, "kept_current": 1,
+            "failed": 0, "error": "",
+        })
+        for path in stale:
+            self.assertFalse(path.exists())
+        for path in (fresh, current, unknown, malformed, state_file,
+                     directory, symlink, target):
+            self.assertTrue(path.exists())
+        dumped = json.dumps(result, ensure_ascii=False)
+        self.assertNotIn(".tmp", dumped)
+        self.assertNotIn("latest.json", dumped)
+        self.assertNotIn(str(os.getpid()), dumped)
+
+    def test_dry_run_skips_cleanup_and_live_run_reports_counts(self):
+        stale = self.touch(".latest.json.500.tmp", 7200)
+        fresh = self.touch(".guardian_state.json.501.tmp", 30)
+        project = self.root / "project"
+        project.mkdir()
+        observation = {"bridge": {}, "openchamber": {}, "logs": {}}
+        args = argparse.Namespace(
+            project_dir=str(project), state_dir=str(self.state_dir),
+            dry_run=True)
+        with mock.patch.object(
+                self_heal, "_observe",
+                return_value=([], observation, [])), \
+             mock.patch.object(self_heal.time, "time", return_value=BASE):
+            report = self_heal.run(args)
+        self.assertTrue(stale.exists())
+        self.assertEqual(report["tmp_cleanup"], {
+            "removed": 0, "kept_recent": 0, "kept_current": 0,
+            "failed": 0, "error": "",
+        })
+
+        args.dry_run = False
+        with mock.patch.object(
+                self_heal, "_observe",
+                return_value=([], observation, [])), \
+             mock.patch.object(self_heal.time, "time", return_value=BASE):
+            report = self_heal.run(args)
+        self.assertFalse(stale.exists())
+        self.assertTrue(fresh.exists())
+        self.assertEqual(report["tmp_cleanup"], {
+            "removed": 1, "kept_recent": 1, "kept_current": 0,
+            "failed": 0, "error": "",
+        })
+        latest = json.loads((self.state_dir / "latest.json").read_text())
+        self.assertEqual(latest["tmp_cleanup"], report["tmp_cleanup"])
+        dumped = json.dumps(report, ensure_ascii=False)
+        self.assertNotIn(".tmp", dumped)
+        self.assertNotIn("guardian_state.json.501", dumped)
+
+
 def _vision_event(ts, stage, category):
     return _line(
         ts, "WARNING",

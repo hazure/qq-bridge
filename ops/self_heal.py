@@ -127,6 +127,12 @@ GIT_CONFIG_ALERT_CODES = (
 )
 _GIT_CONFIG_ALERT_CODES = frozenset(GIT_CONFIG_ALERT_CODES)
 LOG_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
+STATE_TMP_MAX_AGE_SECONDS = 3600
+_STATE_TMP_RE = re.compile(
+    r"^\.(?:latest\.json|guardian_state\.json|work_orders_index\.json|"
+    r"evolution_state\.json|dispatch_state\.json|deploy_state\.json)\."
+    r"(\d+)\.tmp$"
+)
 
 
 def _http_open(url: str, timeout: float = HTTP_TIMEOUT) -> tuple[int, bytes]:
@@ -157,6 +163,47 @@ def _atomic_write(path: Path, text: str) -> None:
             tmp.unlink()
         except FileNotFoundError:
             pass
+
+
+def _cleanup_stale_state_tmp(state_dir: Path, now: float,
+                             max_age: float = STATE_TMP_MAX_AGE_SECONDS,
+                             current_pid: int | None = None) -> dict:
+    """Remove only old atomic-write leftovers for known ops state files."""
+    active_pid = os.getpid() if current_pid is None else current_pid
+    result = {
+        "removed": 0, "kept_recent": 0, "kept_current": 0,
+        "failed": 0, "error": "",
+    }
+    try:
+        entries = list(os.scandir(state_dir))
+    except OSError:
+        result["error"] = "scan_failed"
+        return result
+    for entry in entries:
+        match = _STATE_TMP_RE.match(entry.name)
+        if not match:
+            continue
+        try:
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            if int(match.group(1)) == active_pid:
+                result["kept_current"] += 1
+                continue
+            mtime = entry.stat(follow_symlinks=False).st_mtime
+        except (OSError, ValueError):
+            result["failed"] += 1
+            continue
+        if now - mtime < max_age:
+            result["kept_recent"] += 1
+            continue
+        try:
+            os.unlink(entry.path)
+            result["removed"] += 1
+        except FileNotFoundError:
+            continue
+        except OSError:
+            result["failed"] += 1
+    return result
 
 
 def _run(cmd: list[str], timeout: float = 15) -> subprocess.CompletedProcess:
@@ -1510,6 +1557,12 @@ def run(args: argparse.Namespace) -> dict:
         except BlockingIOError:
             return {"status": "skipped", "reason": "previous_run_active"}
         now = time.time()
+        tmp_cleanup = {
+            "removed": 0, "kept_recent": 0, "kept_current": 0,
+            "failed": 0, "error": "",
+        }
+        if not args.dry_run:
+            tmp_cleanup = _cleanup_stale_state_tmp(state_dir, now)
         state = _load_state(state_dir / "guardian_state.json")
         issues, observation, warnings = _observe(
             project, state, now, state_dir)
@@ -1559,6 +1612,7 @@ def run(args: argparse.Namespace) -> dict:
             "observed": observation, "issues": issues, "warnings": warnings,
             "plan": plan, "actions": actions, "work_orders": orders,
             "work_order_summary": work_order_summary,
+            "tmp_cleanup": tmp_cleanup,
             "next_check_seconds": 60,
             "limits": {"max_repairs_per_hour": MAX_REPAIRS_PER_HOUR,
                        "max_http_attempts_per_probe": HTTP_ATTEMPTS},
