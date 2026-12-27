@@ -212,6 +212,8 @@ def build_brief(kind: str, previous_review: float, now: float, state: dict) -> s
     lines.append("- 守护最新脱敏摘要：" + health_summary(latest))
     deploy_state = read_json(OPS / "deploy_state.json")
     if deploy_state:
+        fetch_alert = deploy_state.get("fetch_alert")
+        fetch_alert = fetch_alert if isinstance(fetch_alert, dict) else {}
         lines.append("- 自动部署状态：" + json.dumps({
             "last_result": deploy_state.get("last_result"),
             "deployed_sha": str(deploy_state.get("deployed_sha") or "")[:12],
@@ -219,6 +221,16 @@ def build_brief(kind: str, previous_review: float, now: float, state: dict) -> s
             "blocked_sha": str(deploy_state.get("blocked_sha") or "")[:12],
             "last_error": str(deploy_state.get("last_error") or "")[:160],
             "rollback_healthy": deploy_state.get("rollback_healthy"),
+            "consecutive_fetch_failures": deploy_state.get(
+                "consecutive_fetch_failures", 0),
+            "fetch_alert": {
+                "state": fetch_alert.get("state"),
+                "failures": fetch_alert.get("failures", 0),
+                "threshold": fetch_alert.get("threshold"),
+                "error_kind": fetch_alert.get("error_kind"),
+                "alerted_at": fetch_alert.get("alerted_at"),
+                "recovered_at": fetch_alert.get("recovered_at"),
+            } if fetch_alert else None,
         }, ensure_ascii=False))
     lines.append("- 所有报告和持久文件：" + "；".join(file_meta(path) for path in REPORT_FILES))
     open_items = open_problems()

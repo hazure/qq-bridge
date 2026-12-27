@@ -27,3 +27,10 @@ QQ 桥的生产代码分支是 `production`，线上运行目录为 `/home/hazur
 ## 网络连通性容错
 
 GitHub 的 `github.com` 解析地址在当前网络可能不可达；`deploy.py` 会通过可达的 GitHub API 元数据发现并探测可用 HTTPS edge IP，缓存到 `github_edge_cache.json`，并在 fetch 成功时同步更新仓库/全局 git 的 `http.curloptResolve`，供后续 git push/fetch 复用。若缓存失效会自动重新探测，单次 fetch 失败会记录到 `deploy_state.json` 而不阻塞下一次定时检查。
+
+为避免把偶发网络抖动与部署失败混在一起，`deploy_state.json` 额外记录脱敏的 fetch 健康字段：
+
+- `consecutive_fetch_failures`：连续 fetch 失败次数，任一成功 fetch 清零；
+- `last_success_check_at`：最近一次成功 fetch 的时间戳；
+- `last_error`：仅保存固定分类（如 `timeout`、`network`、`dns`、`auth`、`tls`、`not_found`、`missing_remote_ref`、`fetch_failed`），不保存原始边缘 IP、URL 或 stderr 细节；
+- `fetch_alert`：`state` 在 `ok`/`watching`/`alerted`/`recovered` 之间流转，连续失败达到阈值（默认 3 次）时进入 `alerted` 且仅在首次升级时写 `alerted_at`，后续失败只累加计数；成功 fetch 后清零并记录 `recovered_at`/`recovered_from`，下一次新失败重新开始计数。告警状态会出现在自治巡检简报的自动部署状态中，`deploy_history.jsonl` 也记录脱敏后的 `fetch_failures` 与 `fetch_alert` 状态。

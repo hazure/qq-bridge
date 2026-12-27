@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -158,7 +159,86 @@ class DeployOpsTests(unittest.TestCase):
         ops = FakeOps([True])
         state = self.deploy(ops)
         self.assertEqual(state["last_result"], "fetch_failed")
+        self.assertEqual(state["consecutive_fetch_failures"], 1)
+        self.assertEqual(state["fetch_alert"]["state"], "watching")
+        self.assertIsNone(state["fetch_alert"]["alerted_at"])
         self.assertEqual(self.head(), old_sha)
+        self.assertEqual(ops.restarts, [])
+
+    def _deploy_with_fetch_error(self, error, ops=None):
+        with mock.patch.object(deploy_mod, "fetch_branch",
+                               return_value=(False, error)):
+            return self.deploy(ops or FakeOps([True]))
+
+    def test_single_timeout_counts_without_alert_and_redacts_detail(self):
+        self.deploy(FakeOps([True]))
+        old_sha = self.head()
+        state = self._deploy_with_fetch_error("48.202.248.40:timeout")
+        self.assertEqual(state["last_result"], "fetch_failed")
+        self.assertEqual(state["consecutive_fetch_failures"], 1)
+        self.assertEqual(state["last_error"], "timeout")
+        self.assertEqual(state["fetch_alert"]["state"], "watching")
+        self.assertEqual(state["fetch_alert"]["failures"], 1)
+        self.assertEqual(state["fetch_alert"]["threshold"],
+                         deploy_mod.FETCH_ALERT_THRESHOLD)
+        self.assertIsNone(state["fetch_alert"]["alerted_at"])
+        self.assertEqual(self.head(), old_sha)
+        state_text = (self.state_dir / "deploy_state.json").read_text(
+            encoding="utf-8")
+        history_text = (self.state_dir / "deploy_history.jsonl").read_text(
+            encoding="utf-8")
+        for text in (state_text, history_text):
+            self.assertNotIn("48.202.248.40", text)
+            self.assertNotIn("curl", text)
+        self.assertIn('"last_error": "timeout"', state_text)
+
+    def test_repeated_timeouts_alert_once_at_threshold_then_recover(self):
+        self.deploy(FakeOps([True]))
+        ops = FakeOps([True])
+        states = []
+        for _ in range(deploy_mod.FETCH_ALERT_THRESHOLD - 1):
+            states.append(self._deploy_with_fetch_error(
+                "48.202.248.40:timeout", ops))
+        self.assertTrue(all(item["last_result"] == "fetch_failed"
+                            for item in states))
+        self.assertTrue(all(item["fetch_alert"]["state"] == "watching"
+                            for item in states))
+        self.assertTrue(all(item["fetch_alert"]["alerted_at"] is None
+                            for item in states))
+        threshold_state = self._deploy_with_fetch_error(
+            "48.202.248.40:timeout", ops)
+        self.assertEqual(threshold_state["consecutive_fetch_failures"],
+                         deploy_mod.FETCH_ALERT_THRESHOLD)
+        self.assertEqual(threshold_state["fetch_alert"]["state"], "alerted")
+        alerted_at = threshold_state["fetch_alert"]["alerted_at"]
+        self.assertIsNotNone(alerted_at)
+        # Further failures keep counting but must not re-alert.
+        later = self._deploy_with_fetch_error(
+            "edge.example:timed out", ops)
+        self.assertEqual(later["consecutive_fetch_failures"],
+                         deploy_mod.FETCH_ALERT_THRESHOLD + 1)
+        self.assertEqual(later["fetch_alert"]["state"], "alerted")
+        self.assertEqual(later["fetch_alert"]["alerted_at"], alerted_at)
+        self.assertEqual(ops.restarts, [])
+        text = (self.state_dir / "deploy_state.json").read_text("utf-8")
+        self.assertNotIn("48.202.248.40", text)
+        self.assertNotIn("edge.example", text)
+        # A successful fetch resets the streak and records recovery.
+        recovered = self.deploy(ops)
+        self.assertEqual(recovered["last_result"], "idle")
+        self.assertEqual(recovered["consecutive_fetch_failures"], 0)
+        self.assertGreater(recovered["last_success_check_at"], 0)
+        self.assertEqual(recovered["fetch_alert"]["state"], "recovered")
+        self.assertEqual(
+            recovered["fetch_alert"]["recovered_from"],
+            deploy_mod.FETCH_ALERT_THRESHOLD + 1)
+        self.assertIsNotNone(recovered["fetch_alert"]["recovered_at"])
+        self.assertEqual(recovered["last_error"], "")
+        # A fresh streak after recovery can alert again once.
+        fresh = self._deploy_with_fetch_error("48.202.248.40:timeout", ops)
+        self.assertEqual(fresh["consecutive_fetch_failures"], 1)
+        self.assertEqual(fresh["fetch_alert"]["state"], "watching")
+        self.assertIsNone(fresh["fetch_alert"]["alerted_at"])
         self.assertEqual(ops.restarts, [])
 
 
