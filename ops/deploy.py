@@ -41,6 +41,7 @@ DEFAULT_HEALTH_URL = "http://127.0.0.1:8000/"
 DEFAULT_WAIT_SECONDS = 45.0
 DEFAULT_POLL_SECONDS = 1.0
 GIT_TIMEOUT = 30
+FETCH_ALERT_THRESHOLD = 3
 GITHUB_META_URL = "https://api.github.com/meta"
 EDGE_CACHE_NAME = "github_edge_cache.json"
 EDGE_CACHE_SECONDS = 1800
@@ -251,6 +252,81 @@ def fetch_branch(project: Path, remote: str, branch: str,
     return False, (errors[-1] if errors else "fetch_failed")[:160]
 
 
+def classify_fetch_error(error: str) -> str:
+    """Map raw fetch failures to a small fixed, sanitized category.
+
+    Raw git/transport messages can contain edge IPs, URLs or response
+    fragments, so only fixed categories are persisted to state/history.
+    """
+    raw = (error or "").strip().lower()
+    if raw == "missing_remote_ref":
+        return "missing_remote_ref"
+    if "timeout" in raw or "timed out" in raw:
+        return "timeout"
+    if "could not resolve" in raw or "resolve host" in raw or "name or service" in raw:
+        return "dns"
+    if "authentication" in raw or "permission denied" in raw or " 403" in raw:
+        return "auth"
+    if "not found" in raw or " 404" in raw:
+        return "not_found"
+    if "ssl" in raw or "certificate" in raw or "tls" in raw:
+        return "tls"
+    if "connect" in raw or "connection" in raw or "network" in raw or "unreachable" in raw:
+        return "network"
+    return "fetch_failed"
+
+
+def _record_fetch_success(state: dict, now: float) -> None:
+    alert = state.get("fetch_alert")
+    alert = dict(alert) if isinstance(alert, dict) else {}
+    previous = int(state.get("consecutive_fetch_failures") or 0)
+    state["consecutive_fetch_failures"] = 0
+    state["last_success_check_at"] = now
+    if previous > 0:
+        alert.update({
+            "state": "recovered",
+            "failures": 0,
+            "threshold": FETCH_ALERT_THRESHOLD,
+            "recovered_at": now,
+            "recovered_from": previous,
+        })
+        state["last_fetch_recovery_at"] = now
+    elif alert.get("state") != "recovered":
+        alert = {
+            "state": "ok",
+            "failures": 0,
+            "threshold": FETCH_ALERT_THRESHOLD,
+            "error_kind": "",
+            "alerted_at": None,
+            "recovered_at": alert.get("recovered_at"),
+        }
+    state["fetch_alert"] = alert
+
+
+def _record_fetch_failure(state: dict, kind: str, now: float) -> dict:
+    previous = int(state.get("consecutive_fetch_failures") or 0)
+    failures = previous + 1
+    alert = state.get("fetch_alert")
+    alert = dict(alert) if isinstance(alert, dict) else {}
+    if alert.get("state") not in ("watching", "alerted"):
+        alert = {
+            "state": "watching",
+            "since": now,
+            "threshold": FETCH_ALERT_THRESHOLD,
+            "error_kind": kind,
+            "alerted_at": None,
+            "recovered_at": alert.get("recovered_at"),
+        }
+    alert["failures"] = failures
+    alert["error_kind"] = kind
+    if failures >= FETCH_ALERT_THRESHOLD and alert.get("state") != "alerted":
+        alert["state"] = "alerted"
+        alert["alerted_at"] = now
+    state["consecutive_fetch_failures"] = failures
+    state["fetch_alert"] = alert
+    return alert
+
+
 def rev_parse(project: Path, rev: str) -> str | None:
     try:
         result = git(project, ["rev-parse", "--verify", rev], timeout=8)
@@ -359,8 +435,10 @@ def deploy_once(project: Path, *, remote: str = DEFAULT_REMOTE,
 
         def save(result: str, **fields) -> dict:
             state["last_result"] = result
+            state["last_error"] = fields.get("last_error", "")
             state.update(fields)
             state["updated_at"] = float(now_fn())
+            fetch_alert = state.get("fetch_alert")
             atomic_write(state_path, state)
             append_history(history_path, {
                 "at": state["updated_at"], "result": result,
@@ -368,6 +446,9 @@ def deploy_once(project: Path, *, remote: str = DEFAULT_REMOTE,
                 "to": fields.get("deployed_sha", state.get("deployed_sha")),
                 "blocked": fields.get("blocked_sha"),
                 "error": fields.get("last_error"),
+                "fetch_failures": int(state.get("consecutive_fetch_failures") or 0),
+                "fetch_alert": (fetch_alert.get("state")
+                                if isinstance(fetch_alert, dict) else None),
             })
             return state
 
@@ -377,11 +458,15 @@ def deploy_once(project: Path, *, remote: str = DEFAULT_REMOTE,
         except Exception as exc:
             fetched, fetch_error = False, type(exc).__name__
         if not fetched:
-            return save("fetch_failed", last_error=(fetch_error or "fetch")[:160])
+            kind = classify_fetch_error(fetch_error)
+            _record_fetch_failure(state, kind, float(now_fn()))
+            return save("fetch_failed", last_error=kind)
+        _record_fetch_success(state, float(now_fn()))
 
         target_ref = f"refs/remotes/{remote}/{branch}"
         target = rev_parse(project, target_ref)
         if not target:
+            _record_fetch_failure(state, "missing_remote_ref", float(now_fn()))
             return save("fetch_failed", last_error="missing_remote_ref")
         branch_proc = git(project, ["symbolic-ref", "--short", "HEAD"], timeout=8)
         current_branch = (branch_proc.stdout or "").strip()
@@ -501,7 +586,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         fetched, err = fetch_branch(project, args.remote, args.branch,
                                     args.fetch_timeout, state_dir=state_dir)
-        print(json.dumps({"fetched": fetched, "error": err}, ensure_ascii=False))
+        print(json.dumps({
+            "fetched": fetched,
+            "error": "" if fetched else classify_fetch_error(err),
+        }, ensure_ascii=False))
         return 0
     ops = LiveOps(project, wait_seconds=args.wait_seconds,
                   poll_seconds=args.poll_seconds)
