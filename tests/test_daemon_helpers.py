@@ -39,6 +39,14 @@ class TestDaemonHelpers(unittest.TestCase):
             daemon.DEFAULT_CONFIG["memory_inject_low_trust_max"], 1)
         self.assertIn("web_allowed_hosts", daemon.DEFAULT_CONFIG)
         self.assertIn("web_search_allowed_hosts", daemon.DEFAULT_CONFIG)
+        self.assertEqual(daemon.DEFAULT_CONFIG["web_search_retries"], 1)
+        self.assertIn("web_search_retries", daemon._INT_KEYS)
+        cfg, errors = daemon.sanitize_config({"web_search_retries": 2})
+        self.assertEqual(errors, [])
+        self.assertEqual(cfg["web_search_retries"], 2)
+        _cfg, bad_errors = daemon.sanitize_config(
+            {"web_search_retries": "2"})
+        self.assertTrue(bad_errors)
 
     def test_stream_prefix_strips_cross_chunk_tag(self):
         full = "ok<qqbot-at-everyone />done"
