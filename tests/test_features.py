@@ -1229,6 +1229,25 @@ def test_capability():
                    "任何人@你说撤回", "set_timezone"):
         check(f"capability off hides {absent}", absent not in off)
     check("capability off keeps no-kick", "不能踢人" in off)
+    # Web capability is advertised only when the tool policy can
+    # actually expose it; disabled/empty policy or offline mode must
+    # not leave stale capability wording (Problem.md fb-5d52261b).
+    from features import web_tools_ready
+    check("web ready explicit policy",
+          web_tools_ready({"web_tools_enabled": True,
+                           "tools": {"web": {"enabled": True, "allowFrom": ["*"]}}}))
+    for cfg_bad, label in [
+            ({"tools": {"web": {"enabled": False, "allowFrom": ["*"]}}}, "disabled"),
+            ({"tools": {"web": {"enabled": True, "allowFrom": []}}}, "empty allow"),
+            ({"plugins": {"web": {"enabled": False, "allowFrom": ["*"]}}}, "legacy off"),
+            ({"web_tools_enabled": False,
+              "tools": {"web": {"enabled": True, "allowFrom": ["*"]}}}, "switch off"),
+            ({"runtime_mode": "offline_safe",
+              "tools": {"web": {"enabled": True, "allowFrom": ["*"]}}}, "offline")]:
+        check(f"web not ready {label}", not web_tools_ready(cfg_bad))
+        cap_bad = capability_prompt(cfg_bad)
+        check(f"capability hides web when {label}",
+              "web_search" not in cap_bad and "上网" not in cap_bad)
     # Daemon always injects it (not gated on prompt wording), and
     # no second hand-written moderation claim remains in daemon.
     root = Path(__file__).resolve().parent.parent

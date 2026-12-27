@@ -125,7 +125,7 @@ from features import (
     already_answered, classify_question_target, decide_prob,
     effective_threshold, scenario_threshold,
     alias_summon, bot_alias_context_line, merge_bot_aliases,
-    capability_prompt, looks_like_markdown,
+    capability_prompt, web_tools_ready, looks_like_markdown,
     BotRoleStore, normalize_member_role, extract_member_role,
     moderation_reminder_prompt, moderation_reminder_fallback,
     parse_message_scene_ext, resolve_quoted_message,
@@ -955,6 +955,19 @@ def _lookup_text(record):
     return re.sub(r'^\s*<@!?[0-9A-Za-z]+>', '', raw, count=1).strip()
 
 
+_URL_RE = re.compile(r'https?://[^\s<>「」【】，。！？、]+', re.I)
+
+
+def _user_urls(record) -> list:
+    """URLs the user actually wrote in this turn (never model-invented)."""
+    urls = []
+    for raw in _URL_RE.findall(_lookup_text(record)):
+        url = raw.rstrip('.,!?；;')
+        if url and url not in urls:
+            urls.append(url)
+    return urls
+
+
 def _needs_detail(record):
     return bool(re.search(
         r'展开|详细|细说|讲讲|长文|发疯文学|推导|证明|论证|分析一下|原理|代码|报错|怎么实现|怎么解|解释一下',
@@ -1014,10 +1027,10 @@ def _natural_lookup(record, previous=None):
                                          if isinstance(el, dict))
     if not text and (attached or previous):
         return 'see_image', {'question': '识别画面主体和可见文字，结合画面说明细节。'}
-    urls = re.findall(r'https?://[^\s<>「」【】，。！？、]+', text, re.I)
+    urls = _user_urls(record)
     if len(urls) == 1 and re.search(r'浏览|打开|访问|看看|看下|看一下|读一下|阅读|总结|概括|提取|讲了什么',
                                     text.replace(urls[0], '')):
-        return 'web_fetch', {'url': urls[0].rstrip('.,!?；;')}
+        return 'web_fetch', {'url': urls[0]}
     if not text or '\n' in text or '\r' in text:
         return None
     request = re.sub(r'^(?:请)?(?:帮我|帮忙)?(?:联网|上网)?', '', text).strip()
@@ -2938,7 +2951,7 @@ class Bridge(OutboundSender):
                 "用set_reminder(time, content)排好，到点你会在"
                 "这个对话里主动发；不要口头答应完就忘。查/取消"
                 "用list_reminders/cancel_reminder。")
-        if self.cfg.get("web_tools_enabled", True):
+        if web_tools_ready(self.cfg):
             parts.append(
                 "本轮以实际提供的工具为准。闲聊和有把握的常识直接答。遇到不知道、拿不准、时效性强的事实"
                 "或对方要求查询时，主动用web_search查证。学术问题认真答，不凭印象编。"
@@ -4611,8 +4624,10 @@ class Bridge(OutboundSender):
                         if (self.cfg.get('memory_model_write_enabled') is True and msg_id
                                 and not re.search('忘掉|忘记|删掉|删除', _lookup_text(record))):
                             offered.add('memory_save')
-                    if _lookup_text(record) and not re.search(r'https?://', _lookup_text(record), re.I):
+                    if _lookup_text(record):
                         offered.add('web_search')
+                    if _user_urls(record):
+                        offered.add('web_fetch')
                     if _vision_images and (_vision_context['directed'] or _image_relevant):
                         offered.add('see_image')
                         messages[0]['content'] += '\n本轮有可看的图片，涉及画面或追问图片细节时先用see_image。'
@@ -4757,11 +4772,25 @@ class Bridge(OutboundSender):
                         except Exception:
                             _args = None
                         _grant, _approval = _approval, None
-                        if _grant is None and str(_fn.get("name") or "") in _offered_names:
+                        _call_name = str(_fn.get("name") or "")
+                        if _grant is None and _call_name in _offered_names:
                             # Model chose a tool we offered this round:
                             # that offer is the dispatch approval. Role,
                             # enabled and allowFrom gates still re-check.
-                            _grant = (str(_fn.get("name") or ""), _args)
+                            # web_fetch may only read a URL the user wrote
+                            # in this turn, never a model-invented link.
+                            if _call_name == 'web_fetch':
+                                _want = (_args or {}).get('url') if isinstance(_args, dict) else None
+                                if not isinstance(_want, str) or \
+                                        _want.rstrip('.,!?；;') not in _user_urls(record):
+                                    logger.warning('web_fetch refused: url not from user message')
+                                    messages.append({
+                                        "role": "tool",
+                                        "tool_call_id": _call.get("id") or "",
+                                        "content": "工具调用失败：web_fetch 只能读取用户本轮给出的链接。",
+                                    })
+                                    continue
+                            _grant = (_call_name, _args)
                         _tools = None
                         logger.info('tool dispatch: explicit_request=%s', bool(_grant))
                         _result = await asyncio.to_thread(
