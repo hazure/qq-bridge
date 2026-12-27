@@ -35,6 +35,18 @@ GitHub 的 `github.com` 解析地址在当前网络可能不可达；`deploy.py`
 - `last_error`：仅保存固定分类（如 `timeout`、`network`、`dns`、`auth`、`tls`、`not_found`、`missing_remote_ref`、`fetch_failed`），不保存原始边缘 IP、URL 或 stderr 细节；
 - `fetch_alert`：`state` 在 `ok`/`watching`/`alerted`/`recovered` 之间流转，连续失败达到阈值（默认 3 次）时进入 `alerted` 且仅在首次升级时写 `alerted_at`，后续失败只累加计数；成功 fetch 后清零并记录 `recovered_at`/`recovered_from`，下一次新失败重新开始计数。告警状态会出现在自治巡检简报的自动部署状态中，`deploy_history.jsonl` 也记录脱敏后的 `fetch_failures` 与 `fetch_alert` 状态。
 
+## Git 配置陈旧锁与解析缓存只读自检
+
+`deploy.py` 在每次检查时运行 `git_config_health()`（也可用 `python3 ops/deploy.py --diagnose-git-config` 手动查看），只读检查全局 `~/.gitconfig` / `$XDG_CONFIG_HOME/git/config` 与线上仓库 `.git/config` 是否存在遗留锁文件、`http.curloptResolve` 条目数量及是否指向 `github.com`、配置 IP 是否与 `github_edge_cache.json` 中已验证缓存一致、缓存条目数与年龄，以及当前是否有活跃 `git` 进程。诊断绝不删除锁文件、不重写任何 git 配置，也不输出原始 IP、配置值或其他主机名，仅保存计数、布尔值、固定归类警告与以下固定处理建议：
+
+- `stale_global_gitconfig_lock` / `stale_local_gitconfig_lock`：锁文件存在且未发现活跃 `git` 进程；
+- `active_global_gitconfig_lock` / `active_local_gitconfig_lock`：锁存在但当前有活跃 `git` 进程，需等待其结束；
+- `resolve_update_blocked_by_lock`：存在陈旧锁且已有解析条目，`_remember_github_ip` 的全局更新可能静默失败；`recommended_action=verify_no_git_process_then_remove_lock` 提示人工确认无活跃 git 进程后删除锁文件并重跑部署自检；
+- `global_resolve_unexpected_host` / `local_resolve_unexpected_host`：存在条目但不含 `github.com`；
+- `resolve_ip_not_in_edge_cache`：配置里的 `github.com` IP 不在已验证边缘缓存中。
+
+诊断结果写入 `deploy_state.json` 的 `git_config` 字段，历史行只附带 `git_config_warnings` 警告码列表，自治巡检简报的自动部署状态中同步展示同一脱敏摘要。实际 fetch 仍通过 `git -c http.curloptResolve=...` 逐次覆盖，避免受陈旧全局锁/旧 IP 影响。
+
 ## ops 运行副本自同步与漂移收敛
 
 systemd 的 `qq-bridge-autodeploy.service`、`qq-bridge-guardian.service` 与 `qq-bridge-autonomy.service` 执行 `/home/hazure/.local/lib/qq-bridge-ops/*.py`，该副本不会随 `/home/hazure/qq-bridge` 的 fast-forward 自动变化。`deploy.py` 在每次成功 fetch 后的 `idle`、`baseline_synced` 与 `deployed` 路径都会调用 `sync_ops_runtime()`：

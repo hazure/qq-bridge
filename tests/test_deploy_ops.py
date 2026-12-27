@@ -2,6 +2,7 @@
 """Offline tests for ops/deploy.py using temporary git repositories."""
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -13,7 +14,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from ops import deploy as deploy_mod  # noqa: E402
+from ops import autonomy_check, deploy as deploy_mod  # noqa: E402
 
 
 def git(*args, cwd=None, check=True):
@@ -551,6 +552,172 @@ class DeployOpsTests(unittest.TestCase):
         self.assertEqual(state["last_result"], "deployed")
         self.assertEqual(state["ops_sync"]["state"], "failed")
         self.assertEqual(state["ops_sync"]["error"], "write_failed")
+
+    def test_git_config_health_reports_stale_lock_without_modifying(self):
+        home = Path(self.tmp.name) / "home"
+        home.mkdir()
+        global_cfg = home / ".gitconfig"
+        original = (
+            "[http]\n"
+            "\tcurloptResolve = github.com:443:203.0.113.9\n"
+            "\tcurloptResolve = example.org:443:198.51.100.7\n")
+        global_cfg.write_text(original, encoding="utf-8")
+        lock = home / ".gitconfig.lock"
+        lock.write_text("", encoding="utf-8")
+        now = time.time()
+        os.utime(lock, (now - 3600, now - 3600))
+        git("config", "--local", "http.curloptResolve",
+            "github.com:443:203.0.113.9", cwd=self.project)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / deploy_mod.EDGE_CACHE_NAME).write_text(json.dumps({
+            "at": now - 120, "ips": ["203.0.113.9", "203.0.113.10"],
+        }), encoding="utf-8")
+        env = {"HOME": str(home),
+               "XDG_CONFIG_HOME": str(home / ".config")}
+        with mock.patch.dict(os.environ, env, clear=False):
+            report = deploy_mod.git_config_health(
+                self.project, self.state_dir, now=now, active_git=False)
+        self.assertTrue(report["read_only"])
+        self.assertTrue(report["global_lock"])
+        self.assertFalse(report["local_lock"])
+        self.assertGreaterEqual(report["lock_age_s"], 3599)
+        self.assertEqual(report["global_entries"], 2)
+        self.assertTrue(report["global_has_github"])
+        self.assertEqual(report["local_entries"], 1)
+        self.assertTrue(report["local_has_github"])
+        self.assertTrue(report["matches_edge_cache"])
+        self.assertEqual(report["edge_cache_entries"], 2)
+        self.assertGreaterEqual(report["edge_cache_age_s"], 119)
+        self.assertIn("stale_global_gitconfig_lock", report["warnings"])
+        self.assertIn("resolve_update_blocked_by_lock", report["warnings"])
+        self.assertEqual(report["recommended_action"],
+                         "verify_no_git_process_then_remove_lock")
+        serialized = json.dumps(report, ensure_ascii=False)
+        for secret in ("203.0.113.9", "203.0.113.10", "198.51.100.7",
+                       "example.org", "github.com:443"):
+            self.assertNotIn(secret, serialized)
+        # Diagnostic is strictly read-only: locks/config files unchanged.
+        self.assertTrue(lock.exists())
+        self.assertEqual(global_cfg.read_text(encoding="utf-8"), original)
+
+    def test_git_config_health_active_lock_and_mismatch_warnings(self):
+        home = Path(self.tmp.name) / "home2"
+        home.mkdir()
+        cfg = home / ".gitconfig"
+        cfg.write_text(
+            "[http]\n\tcurloptResolve = example.org:443:203.0.113.4\n",
+            encoding="utf-8")
+        git("config", "--local", "http.curloptResolve",
+            "github.com:443:203.0.113.4", cwd=self.project)
+        local_lock = self.project / ".git" / "config.lock"
+        local_lock.write_text("", encoding="utf-8")
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / deploy_mod.EDGE_CACHE_NAME).write_text(json.dumps({
+            "at": time.time(), "ips": ["203.0.113.99"],
+        }), encoding="utf-8")
+        env = {"HOME": str(home),
+               "XDG_CONFIG_HOME": str(home / ".config")}
+        with mock.patch.dict(os.environ, env, clear=False):
+            report = deploy_mod.git_config_health(
+                self.project, self.state_dir, active_git=True)
+        self.assertFalse(report["global_lock"])
+        self.assertTrue(report["local_lock"])
+        self.assertIn("active_local_gitconfig_lock", report["warnings"])
+        self.assertNotIn("stale_local_gitconfig_lock", report["warnings"])
+        self.assertNotIn("resolve_update_blocked_by_lock",
+                         report["warnings"])
+        self.assertIn("global_resolve_unexpected_host", report["warnings"])
+        self.assertIn("resolve_ip_not_in_edge_cache", report["warnings"])
+        self.assertEqual(report["recommended_action"], "")
+        serialized = json.dumps(report, ensure_ascii=False)
+        for secret in ("203.0.113.4", "203.0.113.99", "example.org"):
+            self.assertNotIn(secret, serialized)
+        # Clean state yields no warnings.
+        local_lock.unlink()
+        cfg.unlink()
+        git("config", "--local", "--unset-all", "http.curloptResolve",
+            cwd=self.project, check=False)
+        with mock.patch.dict(os.environ, env, clear=False):
+            clean = deploy_mod.git_config_health(
+                self.project, self.state_dir, active_git=False)
+        self.assertEqual(clean["warnings"], [])
+        self.assertIsNone(clean["matches_edge_cache"])
+
+    def test_deploy_records_git_config_diagnostic_and_cli(self):
+        home = Path(self.tmp.name) / "home3"
+        home.mkdir()
+        (home / ".gitconfig").write_text(
+            "[http]\n\tcurloptResolve = github.com:443:203.0.113.9\n",
+            encoding="utf-8")
+        (home / ".gitconfig.lock").write_text("", encoding="utf-8")
+        env = {"HOME": str(home),
+               "XDG_CONFIG_HOME": str(home / ".config")}
+        with mock.patch.dict(os.environ, env, clear=False), \
+             mock.patch.object(deploy_mod, "_active_git_process",
+                               return_value=False):
+            state = self.deploy(FakeOps([True]))
+            out = io.StringIO()
+            with mock.patch.object(sys, "stdout", out):
+                rc = deploy_mod.main([
+                    "--project-dir", str(self.project),
+                    "--state-dir", str(self.state_dir),
+                    "--diagnose-git-config"])
+        self.assertEqual(state["last_result"], "baseline_synced")
+        diag = state["git_config"]
+        self.assertTrue(diag["global_lock"])
+        self.assertIn("stale_global_gitconfig_lock", diag["warnings"])
+        state_text = (self.state_dir / "deploy_state.json").read_text(
+            encoding="utf-8")
+        history_text = (self.state_dir / "deploy_history.jsonl").read_text(
+            encoding="utf-8")
+        for text in (state_text, history_text):
+            self.assertNotIn("203.0.113.9", text)
+        self.assertNotIn("curl", state_text)
+        history = json.loads(history_text.strip().splitlines()[-1])
+        self.assertIn("stale_global_gitconfig_lock",
+                      history["git_config_warnings"])
+        self.assertEqual(rc, 0)
+        cli_report = json.loads(out.getvalue())
+        self.assertTrue(cli_report["read_only"])
+        self.assertIn("stale_global_gitconfig_lock",
+                      cli_report["warnings"])
+        self.assertNotIn("203.0.113.9", out.getvalue())
+
+    def test_brief_exposes_git_config_summary(self):
+        ops = Path(self.tmp.name) / "brief-ops"
+        ops.mkdir()
+        (ops / "latest.json").write_text("{}", encoding="utf-8")
+        (ops / "deploy_state.json").write_text(json.dumps({
+            "last_result": "idle",
+            "git_config": {
+                "global_lock": True,
+                "local_lock": False,
+                "lock_age_s": 3600,
+                "git_process_active": False,
+                "global_entries": 1,
+                "local_entries": 0,
+                "global_has_github": True,
+                "local_has_github": False,
+                "matches_edge_cache": None,
+                "edge_cache_entries": 0,
+                "edge_cache_age_s": None,
+                "recommended_action":
+                    "verify_no_git_process_then_remove_lock",
+                "warnings": ["stale_global_gitconfig_lock"],
+            },
+        }), encoding="utf-8")
+        problem = Path(self.tmp.name) / "Problem.md"
+        problem.write_text("# empty\n", encoding="utf-8")
+        with mock.patch.object(autonomy_check, "OPS", ops), \
+             mock.patch.object(autonomy_check, "PROBLEM_FILE", problem), \
+             mock.patch.object(autonomy_check, "ROADMAP", ops / "ROADMAP.md"), \
+             mock.patch.object(autonomy_check, "BACKLOG", ops / "BACKLOG.md"):
+            brief = autonomy_check.build_brief(
+                "feature", 0.0, time.time(), {})
+        self.assertIn('"global_lock": true', brief)
+        self.assertIn("stale_global_gitconfig_lock", brief)
+        self.assertIn("verify_no_git_process_then_remove_lock", brief)
+        self.assertNotIn("203.0.113.9", brief)
 
 
 if __name__ == "__main__":
