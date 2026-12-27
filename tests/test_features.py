@@ -3813,6 +3813,176 @@ def test_feedback_concurrency(tmp):
           and len(entries) == 1 + 2 * 150)
 
 
+def test_log_redaction(tmp):
+    """Runtime logs keep counts/flags, never raw ids/content/rules."""
+    import logging
+    from features import StickerLibrary, run_sticker_tool
+
+    records = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    handler = _Capture()
+    old_level = features_mod.logger.level
+    features_mod.logger.addHandler(handler)
+    features_mod.logger.setLevel(logging.INFO)
+    try:
+        store = MemoryStore(Path(tmp) / "log-redaction")
+        scopes = {"group": "group:GROUP-SECRET-FIXTURE-123",
+                  "user": "user:USER-SECRET-FIXTURE-456"}
+        cfg = {"memory_max_items": 200, "memory_ttl_days": 180,
+               "memory_model_write_enabled": True}
+        secret_mem = "私密记忆内容_FIXTURE_QWERTY"
+        secret_reason = "私密保存理由_FIXTURE_REASON"
+        run_memory_tool(
+            "memory_save",
+            {"content": secret_mem, "scope": "group",
+             "reason": secret_reason},
+            cfg, store, scopes)
+        run_memory_tool(
+            "memory_save",
+            {"content": secret_mem, "scope": "group",
+             "reason": secret_reason},
+            cfg, store, scopes)
+        secret_user_mem = "私密个人记忆_FIXTURE_BNMA"
+        run_memory_tool(
+            "memory_save", {"content": secret_user_mem, "scope": "user"},
+            cfg, store, scopes)
+        secret_updated = "私密更新后内容_FIXTURE_HJKL"
+        run_memory_tool(
+            "memory_update",
+            {"match": secret_mem, "content": secret_updated},
+            cfg, store, scopes)
+        run_memory_tool(
+            "memory_forget", {"match": secret_updated},
+            cfg, store, scopes)
+        secret_query = "私密查询词_FIXTURE_ZXCV"
+        secret_tag = "私密标签_FIXTURE_ASDF"
+        run_memory_tool(
+            "memory_recall",
+            {"query": secret_query, "tag": secret_tag},
+            cfg, store, scopes)
+
+        secret_title = "机密反馈标题_FIXTURE_TITLE"
+        secret_detail = "机密反馈详情_FIXTURE_DETAIL"
+        secret_fb_reason = "机密反馈原因_FIXTURE_REASON"
+        fb_store = FeedbackStore(Path(tmp) / "log-feedback")
+        run_feedback_tool(
+            "feature_feedback",
+            {"kind": "bug", "title": secret_title,
+             "detail": secret_detail, "reason": secret_fb_reason},
+            {"feedback_max_per_hour": 10}, fb_store,
+            {"scene": "group",
+             "group_openid": "GROUP-SECRET-FIXTURE-123",
+             "speaker_label": "昵称机密_FIXTURE",
+             "speaker_openid": "USER-SECRET-FIXTURE-456"})
+
+        root = Path(__file__).parent.parent
+        lib = StickerLibrary(root / "stickers",
+                             Path(tmp) / "log-sticker-state")
+        secret_caption = "私密配文_FIXTURE_UIOP"
+        run_sticker_tool(
+            "send_sticker",
+            {"mood": "开心", "caption": secret_caption},
+            {"sticker_max_per_hour": 6, "sticker_min_interval_s": 0},
+            lib, {"chat_id": "CHAT-SECRET-FIXTURE-789",
+                  "pending": []})
+
+        secret_card_title = "机密卡片标题_FIXTURE_CARD"
+        secret_card_desc = "机密卡片简介_FIXTURE_DESC"
+        secret_card_chat = "CHAT-SECRET-FIXTURE-CARD"
+        run_card_tool(
+            "send_card",
+            {"title": secret_card_title,
+             "description": secret_card_desc,
+             "url": "https://example.com/card-secret-fixture-path",
+             "image": "https://example.com/card-fixture.jpg"},
+            {"card_max_per_hour": 10, "card_min_interval_s": 0},
+            {"chat_id": secret_card_chat, "pending": [],
+             "state_dir": Path(tmp) / "log-card-state"})
+
+        secret_chat = "CHAT-SECRET-FIXTURE-TZ"
+        tz_store = TimezoneStore(Path(tmp) / "log-tz")
+        run_tool("set_timezone", {"timezone": "Asia/Tokyo"}, {},
+                 timezone_store=tz_store, chat_id=secret_chat)
+
+        arch = MediaArchive(Path(tmp) / "log-archive")
+        secret_archive_url = (
+            "https://cdn.example/private-log-fixture.jpg"
+            "?token=URLSECRETFIXTURE456")
+
+        def leaky_download(url, cfg):
+            raise RuntimeError(
+                "fetch https://cdn.example/private-log-fixture.jpg"
+                "?token=TOPSECRETFIXTURE123 "
+                "Authorization: Bearer sk-secretvalue999 "
+                "api_key=abc123 expired")
+        failed = archive_image_url(
+            arch, secret_archive_url,
+            {"retention": "directed", "directed": True},
+            {"media_archive_max_bytes": 1024}, downloader=leaky_download)
+    finally:
+        features_mod.logger.removeHandler(handler)
+        features_mod.logger.setLevel(old_level)
+
+    joined = "\n".join(records)
+    secrets = (
+        secret_mem, secret_reason, secret_user_mem, secret_updated,
+        secret_query, secret_tag, secret_title, secret_detail,
+        secret_fb_reason, secret_caption, secret_card_title,
+        secret_card_desc, secret_chat, secret_archive_url,
+        "GROUP-SECRET-FIXTURE-123", "USER-SECRET-FIXTURE-456",
+        "CHAT-SECRET-FIXTURE-789", "CHAT-SECRET-FIXTURE-CARD",
+        "昵称机密_FIXTURE", "card-secret-fixture-path",
+        "TOPSECRETFIXTURE123", "sk-secretvalue999", "abc123",
+        "URLSECRETFIXTURE456", "cdn.example",
+    )
+    check("runtime logs never contain fixture secrets",
+          all(secret not in joined for secret in secrets))
+    check("memory save logs keep structural fields",
+          "memory tool save scope_kind=group" in joined
+          and "memory tool save scope_kind=user" in joined
+          and "memory stored scope_kind=group source_kind=tool" in joined
+          and "memory duplicate refreshed scope_kind=group" in joined
+          and f"content_len={len(secret_mem)}" in joined
+          and f"tag_count=" in joined)
+    check("memory update/forget logs keep lengths",
+          "memory updated scope_kind=group" in joined
+          and "memory forgotten (soft) scope_kind=group" in joined
+          and f"old_len={len(secret_mem)}" in joined
+          and f"new_len={len(secret_updated)}" in joined)
+    check("memory recall log keeps lengths/flags",
+          "memory tool recall query_len=" in joined
+          and f"query_len={len(secret_query)}" in joined
+          and f"tag_len={len(secret_tag)}" in joined
+          and "query_present=True" in joined
+          and "tag_present=True" in joined)
+    check("feedback log keeps title_len only",
+          "feedback recorded" in joined
+          and f"title_len={len(secret_title)}" in joined)
+    check("sticker queued log redacts mood/caption",
+          "sticker queued" in joined
+          and "mood_len=2" in joined
+          and f"caption_len={len(secret_caption)}" in joined
+          and "caption_present=True" in joined)
+    check("card queued log redacts title/description",
+          "card queued title_len=" in joined
+          and f"title_len={len(secret_card_title)}" in joined
+          and f"desc_len={len(secret_card_desc)}" in joined
+          and "pic=True" in joined)
+    check("timezone log keeps chat fingerprint only",
+          "timezone set Asia/Shanghai -> Asia/Tokyo" in joined
+          and f"chat_len={len(secret_chat)}" in joined
+          and "chat_fp=" in joined)
+    check("media archive log sanitized with error type",
+          "media archive failed (RuntimeError):" in joined
+          and "expired" in joined
+          and failed.get("error_type") == "RuntimeError"
+          and "expired" in str(failed.get("error")))
+
+
 def test_problem_md_feedback(tmp):
     from features import FeedbackStore, FEEDBACK_TOOLS
     state = Path(tmp) / "problem_state"
@@ -3979,6 +4149,7 @@ def main():
         test_feedback(tmp)
         test_problem_md_feedback(tmp)
         test_feedback_concurrency(tmp)
+        test_log_redaction(tmp)
         test_stickers(tmp)
         test_cost_ledger_and_trim(tmp)
         test_voice_card(tmp)

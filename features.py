@@ -1482,6 +1482,19 @@ def openid_short(openid: str) -> str:
     return f"oid-{oid[:6]}" if oid else ""
 
 
+def _id_digest(value) -> str:
+    """Irreversible short fingerprint for logs (never raw identifiers)."""
+    text = str(value or "")
+    if not text:
+        return "-"
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
+
+
+def _scope_kind(scope) -> str:
+    """Coarse scope kind (group/user) without exposing the identifier."""
+    return str(scope or "").split(":", 1)[0] or "-"
+
+
 def _oid_tag(openid: str) -> str:
     return openid_short(openid)
 
@@ -1560,14 +1573,15 @@ class MemoryStore:
         """Evaluation counters (recall hits/misses, saves, updates,
         forgets) — queryable in memory_stats.json and the log."""
         try:
+            stat_name = str(key)
             stats = _read_json(self.stats_path, {})
             if not isinstance(stats, dict):
                 stats = {}
-            stats[key] = int(stats.get(key) or 0) + amount
+            stats[stat_name] = int(stats.get(stat_name) or 0) + amount
             stats["updated_at"] = time.time()
             _write_json_atomic(self.stats_path, stats)
             logger.info("memory stats %s=%d (recall hit-rate %s)",
-                        key, stats[key],
+                        stat_name, stats[stat_name],
                         self._hit_rate(stats))
         except Exception:
             logger.debug("memory stats bump failed", exc_info=True)
@@ -1733,8 +1747,9 @@ class MemoryStore:
                 data[scope] = entries
                 _write_json_atomic(self.path, data)
                 self.bump_stat("saves_duplicate")
-                logger.info("memory duplicate refreshed in %s: %s",
-                            scope, text[:80])
+                logger.info(
+                    "memory duplicate refreshed scope_kind=%s text_len=%d",
+                    _scope_kind(scope), len(text))
                 return False
         resolved_origin = origin or self._origin_for_source(source)
         entries.append({
@@ -1759,8 +1774,11 @@ class MemoryStore:
         data[scope] = entries[-max(1, int(max_items)):]
         _write_json_atomic(self.path, data)
         self.bump_stat("saves")
-        logger.info("memory stored in %s (%s) tags=%s: %s",
-                    scope, source or "-", merged_tags, text[:80])
+        source_kind = str(source or "-").split(":", 1)[0] or "-"
+        logger.info(
+            "memory stored scope_kind=%s source_kind=%s "
+            "tag_count=%d text_len=%d",
+            _scope_kind(scope), source_kind, len(merged_tags), len(text))
         return True
 
     @_memory_transaction
@@ -2070,8 +2088,9 @@ class MemoryStore:
         data[scope] = entries[-max(1, int(max_items)):]
         _write_json_atomic(self.path, data)
         self.bump_stat("updates")
-        logger.info("memory updated in %s: %s -> %s", scope,
-                    old["text"][:60], new_text[:60])
+        logger.info(
+            "memory updated scope_kind=%s old_len=%d new_len=%d",
+            _scope_kind(scope), len(old["text"]), len(new_text))
         return old["text"], dict(new_entry)
 
     @_memory_transaction
@@ -2094,8 +2113,9 @@ class MemoryStore:
         live["deleted_at"] = now
         _write_json_atomic(self.path, data)
         self.bump_stat("forgets")
-        logger.info("memory forgotten (soft) in %s: %s", scope,
-                    live["text"][:80])
+        logger.info(
+            "memory forgotten (soft) scope_kind=%s text_len=%d",
+            _scope_kind(scope), len(live["text"]))
         return live["text"]
 
     def count(self, scope: str) -> int:
@@ -4716,8 +4736,9 @@ def run_memory_tool(name: str, arguments: dict, cfg: dict,
                                    or scopes.get("chat_id") or ""))
             label = "群记忆" if scope.startswith("group:") else "个人记忆"
             if saved:
-                logger.info("memory tool save %s: %s", scope,
-                            content[:80])
+                logger.info(
+                    "memory tool save scope_kind=%s content_len=%d",
+                    _scope_kind(scope), len(content))
                 bound = (f"，已绑定{speaker_label or '发言者'}"
                          f"（{openid_short(speaker_openid)}）"
                          if bind and speaker_openid else "")
@@ -4737,8 +4758,10 @@ def run_memory_tool(name: str, arguments: dict, cfg: dict,
             hits = store.search(
                 scope_list, query, limit=limit, tag=tag,
                 ttl_days=float(cfg.get("memory_ttl_days", 180)))
-            logger.info("memory tool recall query=%r tag=%r hits=%d",
-                        query[:80], tag, len(hits))
+            logger.info(
+                "memory tool recall query_len=%d query_present=%s "
+                "tag_len=%d tag_present=%s hits=%d",
+                len(query), bool(query), len(tag), bool(tag), len(hits))
             store.bump_stat("recall_hits" if hits else "recall_misses")
             if not hits:
                 if query or tag:
@@ -5113,8 +5136,8 @@ class FeedbackStore:
             with self.path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
             self._append_problem_entry(entry)
-        logger.info("feedback recorded %s [%s] %s",
-                    entry["id"], kind, title[:80])
+        logger.info("feedback recorded %s [%s] title_len=%d",
+                    entry["id"], kind, len(title))
         return "recorded", entry
 
     def query(self, since: str = "", status: str = "",
@@ -5479,8 +5502,10 @@ def run_sticker_tool(name: str, arguments: dict, cfg: dict,
         pending.append({"id": entry["id"], "path": entry["path"],
                         "desc": entry.get("desc") or entry["id"],
                         "caption": caption})
-        logger.info("sticker queued %s (%s) caption=%r",
-                    entry["id"], mood, caption[:40])
+        logger.info(
+            "sticker queued %s mood_len=%d caption_len=%d "
+            "caption_present=%s",
+            entry["id"], len(mood), len(caption), bool(caption))
         return (f"已排队发送表情包「{entry.get('desc') or entry['id']}」，"
                 "会跟这条回复一起发出去。接下来配一句短话就行，"
                 "或者什么都不写只发图；不要再调一次，不要描述"
@@ -5772,8 +5797,8 @@ def run_card_tool(name: str, arguments: dict, cfg: dict,
             "fallback_markdown": card_fallback_markdown(
                 title, description, url, image),
         })
-        logger.info("card queued title=%r pic=%s", title[:40],
-                    bool(image))
+        logger.info("card queued title_len=%d desc_len=%d pic=%s",
+                    len(title), len(description), bool(image))
         if not image:
             return ("已排队，但没有封面图，官方卡片必须带图，"
                     "这条会降级成markdown链接发出去。接下来配"
@@ -5805,6 +5830,36 @@ def run_card_tool(name: str, arguments: dict, cfg: dict,
 ARCHIVE_LONG_LABELS = ("screenshot", "chart", "text_image")
 ARCHIVE_SHORT_LABELS = ("meme", "photo", "qr_code")
 _RETENTION_RANK = {"shared": 0, "short": 1, "directed": 2, "long": 3}
+
+_ARCHIVE_URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.I)
+_ARCHIVE_CREDENTIAL_RE = re.compile(
+    r"(?i)\b(access_token|refresh_token|token|secret|password|passwd|"
+    r"credential|api[_-]?key|authorization|signature|sig|key)"
+    r"\s*([:=])\s*([^\s&,;]+)")
+
+
+def _safe_media_archive_error(error) -> tuple:
+    """Return (fixed error type, sanitized bounded summary).
+
+    Failure records and logs are diagnostic only; they must never carry
+    raw URLs, query credentials or provider error payloads.  The old
+    ``error`` field keeps a short human-readable hint, now scrubbed.
+    """
+    raw = str(error or "")
+    error_type = "Error"
+    summary = raw
+    match = re.match(r"^([A-Za-z_][A-Za-z0-9_.]{0,79}):\s*(.*)$",
+                     raw, re.S)
+    if match:
+        error_type, summary = match.group(1), match.group(2)
+    summary = _ARCHIVE_URL_RE.sub("<url>", summary)
+    summary = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+",
+                     r"\1***", summary)
+    summary = _ARCHIVE_CREDENTIAL_RE.sub(
+        lambda m: f"{m.group(1)}{m.group(2)}***", summary)
+    summary = redact_secrets(summary)
+    summary = re.sub(r"\s+", " ", summary).strip()[:160]
+    return error_type, summary
 
 
 def sniff_image_type(data: bytes) -> Optional[tuple]:
@@ -6033,9 +6088,11 @@ class MediaArchive:
                 "created_at": now, "ref_count": 0,
                 "last_referenced_at": 0, "url_hashes": [],
             }
+            error_type, safe_error = _safe_media_archive_error(error)
             entry.update({
                 "status": "failed",
-                "error": str(error)[:200],
+                "error": safe_error,
+                "error_type": error_type,
                 "retention": str(meta.get("retention")
                                  or "directed"),
                 "directed": bool(meta.get("directed")),
@@ -6211,10 +6268,12 @@ def archive_image_url(archive: MediaArchive, url: str,
         data = (downloader or download_image_bytes)(url, cfg)
         return archive.store_bytes(data, meta, cfg)
     except Exception as exc:
+        error_type, safe_error = _safe_media_archive_error(
+            f"{type(exc).__name__}: {exc}")
         logger.info("media archive failed (%s): %s",
-                    type(exc).__name__, str(exc)[:160])
+                    error_type, safe_error)
         return archive.mark_failed(
-            meta, f"{type(exc).__name__}: {exc}")
+            meta, f"{error_type}: {safe_error}")
 
 
 
@@ -7924,14 +7983,14 @@ def run_timezone_tool(name: str, arguments: dict, cfg: dict,
                       or DEFAULT_TIMEZONE)
         old = store.get(chat_id, default)
         try:
-            label = store.set(chat_id,
-                              str(arguments.get("timezone") or ""))
+            tz_name = store.set(chat_id,
+                                str(arguments.get("timezone") or ""))
         except ValueError as exc:
             return f"没调：{exc}。当前时区还是{old}。"
-        now = format_timestamp(time.time(), label)
-        logger.info("timezone set %s -> %s for %s", old, label,
-                    chat_id)
-        return (f"时区已从{old}调成{label}，现在是{now}。"
+        now = format_timestamp(time.time(), tz_name)
+        logger.info("timezone set %s -> %s chat_len=%d chat_fp=%s",
+                    old, tz_name, len(chat_id), _id_digest(chat_id))
+        return (f"时区已从{old}调成{tz_name}，现在是{now}。"
                 "之后的时间戳都按这个时区。")
     except Exception as exc:
         return f"工具调用失败：{exc}"

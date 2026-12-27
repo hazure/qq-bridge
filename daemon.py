@@ -63,6 +63,7 @@ if __name__ == '__main__':
     raise SystemExit(bootstrap_main())
 
 import asyncio
+import hashlib
 import json
 import logging
 import random
@@ -953,6 +954,14 @@ def _is_owner_label(label) -> bool:
     return "Hazure本人" in str(label or "")
 
 
+def _id_digest(value: Any) -> str:
+    """Irreversible short fingerprint for logs (never raw identifiers)."""
+    text = str(value or "")
+    if not text:
+        return "-"
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
+
+
 def _strip_internal_markers(text: str) -> str:
     """Remove every internal 【…】 control marker from outbound text.
 
@@ -1500,7 +1509,9 @@ class Bridge(OutboundSender):
     async def _handle_unbound(self, openid: str, msg_id: str, content: str) -> None:
         """Binding mode: record the sender and send the not-bound notice."""
         newly = self._record_pending_binding(openid, content)
-        logger.info("binding mode: candidate sender %s... recorded", openid[:8])
+        logger.info(
+            "binding mode: candidate sender len=%d fp=%s recorded",
+            len(openid), _id_digest(openid))
         if not newly:
             return  # notice once per binding candidate, not per message
         try:
@@ -1558,7 +1569,9 @@ class Bridge(OutboundSender):
             return  # genuinely empty message — nothing to hand to the agent
         msg_id = event.message_id
         if not msg_id or "/" in msg_id or "\\" in msg_id or msg_id in (".", ".."):
-            logger.warning("dropping message with unsafe id %r", msg_id)
+            logger.warning(
+                "dropping message with unsafe id (type=%s len=%d)",
+                type(msg_id).__name__, len(str(msg_id)))
             return
 
         # Personal-only gate, enforced here so strangers never wake
@@ -1568,19 +1581,25 @@ class Bridge(OutboundSender):
         if event.chat_scope == "c2c":
             self.wakeup.touch(sender)
             if sender in [str(x) for x in self.cfg.get("block_openids", [])]:
-                logger.info("c2c sender %s... is blocked; dropped", sender[:8])
+                logger.info(
+                    "c2c sender len=%d fp=%s is blocked; dropped",
+                    len(sender), _id_digest(sender))
                 return
             allow = [str(x) for x in self.cfg.get("allow_openids", [])]
             if not allow:
                 await self._handle_unbound(sender, msg_id, content)
                 return
             if sender not in allow:
-                logger.info("c2c sender %s... not in allowlist; dropped", sender[:8])
+                logger.info(
+                    "c2c sender len=%d fp=%s not in allowlist; dropped",
+                    len(sender), _id_digest(sender))
                 return
         elif event.chat_scope == "group":
             allow_g = [str(x) for x in self.cfg.get("allow_group_member_openids", [])]
             if allow_g and sender not in allow_g:
-                logger.info("group sender %s... not in allowlist; dropped", sender[:8])
+                logger.info(
+                    "group sender len=%d fp=%s not in allowlist; dropped",
+                    len(sender), _id_digest(sender))
                 return
 
         # Owner quick commands (C2C, exact match, no attachments) are
@@ -1827,9 +1846,13 @@ class Bridge(OutboundSender):
             except Exception:
                 logger.debug("identity observe failed", exc_info=True)
         if _nick_changed_from:
-            logger.info("identity nickname changed %s: %s -> %s",
-                        sender[:6], _nick_changed_from,
-                        _clean_label(_sender_label))
+            _old_nick_len = len(str(_nick_changed_from or ""))
+            _new_nick_len = len(_clean_label(_sender_label))
+            logger.info(
+                "identity nickname changed sender_len=%d sender_fp=%s "
+                "old_len=%d new_len=%d",
+                len(sender), _id_digest(sender),
+                _old_nick_len, _new_nick_len)
         record["identity_nickname_changed_from"] = \
             _nick_changed_from or ""
         self._save_identity_registry(registry)
@@ -1939,10 +1962,12 @@ class Bridge(OutboundSender):
         )
         tmp.rename(target)
         logger.info(
-            "inbox: %s message %s from %s (%d chars, %d attachment(s))",
+            "inbox: %s message %s sender_len=%d sender_fp=%s "
+            "(%d chars, %d attachment(s))",
             record["scene"],
             msg_id,
-            sender,
+            len(sender),
+            _id_digest(sender),
             len(content),
             len(attachments),
         )
@@ -2001,15 +2026,18 @@ class Bridge(OutboundSender):
                             self._moderate_record(record, _hit))
                     else:
                         logger.info(
-                            "moderation hit rate-limited for %s (%s)",
-                            sender[:8], _hit.get("source"))
+                            "moderation hit rate-limited for sender_len=%d "
+                            "sender_fp=%s (%s)",
+                            len(sender), _id_digest(sender),
+                            _hit.get("source"))
                     return
             if (record.get("affection_event") or {}).get("kind") \
                     in ("insult", "sarcasm") \
                     and record.get("affection_cooldown"):
                 logger.info(
-                    "affection clash cooldown: not engaging %s again",
-                    sender[:8])
+                    "affection clash cooldown: not engaging "
+                    "sender_len=%d sender_fp=%s again",
+                    len(sender), _id_digest(sender))
                 return
             # Self-silence: owner can lift it early; while active the
             # bot is completely silent in this chat, @ included.
@@ -2037,8 +2065,9 @@ class Bridge(OutboundSender):
                     _write_json_atomic(
                         OUTBOX / f"{msg_id}.json",
                         {"replies": [f"好，我闭嘴{_minutes}分钟喵"]})
-                    logger.info("self-silence set %d min in %s",
-                                _minutes, _chat_key)
+                    logger.info(
+                        "self-silence set %d min in chat_len=%d chat_fp=%s",
+                        _minutes, len(_chat_key), _id_digest(_chat_key))
                     return
             # Explicit memory command: 「记住xxx」 addressed to the bot.
             if self.cfg.get("memory_enabled", True) and _addressed:
@@ -2065,10 +2094,13 @@ class Bridge(OutboundSender):
                         source_chat_id=str(
                             record.get("group_openid")
                             or record.get("chat_id") or sender or ""))
+                    _scope_kind = _scope.split(":", 1)[0]
                     logger.info(
-                        "memory %s in %s (command): %s",
+                        "memory %s scope_kind=%s scope_len=%d scope_fp=%s "
+                        "fact_len=%d (command)",
                         "stored" if _stored else "duplicate",
-                        _scope, _fact[:80])
+                        _scope_kind, len(_scope), _id_digest(_scope),
+                        len(_fact))
                     _write_json_atomic(
                         OUTBOX / f"{msg_id}.json",
                         {"replies": ["记住了喵" if _stored
@@ -2130,8 +2162,9 @@ class Bridge(OutboundSender):
                     await self._resume_recall(target, record)
                     return
                 logger.info(
-                    "recall-own command from non-owner ignored (%s)",
-                    record.get("sender_label"))
+                    "recall-own command from non-owner ignored "
+                    "sender_len=%d sender_fp=%s",
+                    len(sender), _id_digest(sender))
             if recall_candidate:
                 return
             _q_target = classify_question_target(
@@ -2303,11 +2336,12 @@ class Bridge(OutboundSender):
                         api_fault=_api_fault)
                     record["self_image"] = si
                     logger.info(
-                        "affection laya boundary from %s: "
+                        "affection laya boundary from sender_len=%d "
+                        "sender_fp=%s: "
                         "is_insult=%.3f intent=%s severity=%.1f "
-                        "is_joke=%.3f threshold=%.2f text=%r",
-                        sender[:8], prob, intent, severity,
-                        joke_prob, threshold, content[:60])
+                        "is_joke=%.3f threshold=%.2f text_len=%d",
+                        len(sender), _id_digest(sender), prob, intent,
+                        severity, joke_prob, threshold, len(content))
                     if prob >= threshold and intent == "provocation":
                         kind = "insult" if severity >= float(
                             self.cfg.get(
@@ -2343,14 +2377,16 @@ class Bridge(OutboundSender):
                          "self_image": si}
                 if source in ("rule", "laya_pass"):
                     source = "self_image"
+                _si_target_len = len(str(si.get("target") or ""))
                 logger.info(
-                    "self_image %s from %s: threat=%.2f "
-                    "target=%s is_joke=%.2f joke_mask=%s text=%r",
-                    si_mode, sender[:8],
+                    "self_image %s from sender_len=%d sender_fp=%s: "
+                    "threat=%.2f target_len=%d is_joke=%.2f "
+                    "joke_mask=%s text_len=%d",
+                    si_mode, len(sender), _id_digest(sender),
                     float(si.get("self_image_threat") or 0),
-                    si.get("target"),
+                    _si_target_len,
                     float(si.get("is_joke") or 0),
-                    bool(si.get("joke_mask")), content[:60])
+                    bool(si.get("joke_mask")), len(content))
             record["affection_source"] = source
             if not event:
                 return
@@ -2364,11 +2400,13 @@ class Bridge(OutboundSender):
                 text=content)
             snap = record["affection_snapshot"]
             logger.info(
-                "affection %s from %s source=%s prob=%s: "
+                "affection %s from sender_len=%d sender_fp=%s "
+                "source=%s prob=%s: "
                 "affection=%.0f grudge=%.0f tier=%d mood=%.0f%s",
-                event["kind"], sender[:8], source,
+                event["kind"], len(sender), _id_digest(sender), source,
                 event.get("prob", "-"), snap["affection"],
-                snap["grudge"], snap["rage_tier"], snap["mood"],
+                snap["grudge"], snap["rage_tier"],
+                float(snap["mood"]),
                 " helper" if snap.get("helper") else "")
         except Exception:
             logger.debug("affection observe failed", exc_info=True)
@@ -2387,8 +2425,9 @@ class Bridge(OutboundSender):
             role = self._bot_role_cached(group)
             if role == "member":
                 logger.info(
-                    "moderation skipped in %s: bot is plain member, "
-                    "no admin recall/warning", group[:8])
+                    "moderation skipped in group_len=%d group_fp=%s: "
+                    "bot is plain member, no admin recall/warning",
+                    len(group), _id_digest(group))
                 return None
             self._maybe_probe_bot_role(group)
         sender = str(record.get("user_openid") or "")
@@ -2435,8 +2474,9 @@ class Bridge(OutboundSender):
             "bot_role_check_enabled", True) else "unknown"
         if bot_role == "member":
             logger.info(
-                "moderation skipped in %s: bot is plain member, "
-                "no admin recall/warning", group[:8])
+                "moderation skipped in group_len=%d group_fp=%s: "
+                "bot is plain member, no admin recall/warning",
+                len(group), _id_digest(group))
             return
         msg_id = str(record.get("msg_id") or "")
         label = _clean_label(record.get("sender_label")) or "群成员"
@@ -2464,8 +2504,11 @@ class Bridge(OutboundSender):
                 }, ensure_ascii=False) + "\n")
         except Exception:
             pass
-        logger.info("moderation hit %s from %s (%s), recalled=%s",
-                    msg_id, label, hit.get("source"), recalled)
+        logger.info(
+            "moderation hit %s from sender_len=%d sender_fp=%s "
+            "(%s), recalled=%s",
+            msg_id, len(sender), _id_digest(sender),
+            hit.get("source"), recalled)
         if self.cfg.get("silence_enabled", True) \
                 and self.silence.remaining(group) > 0:
             return  # recall still happens; reminder waits out silence
@@ -3113,16 +3156,18 @@ class Bridge(OutboundSender):
             role = extract_member_role(data)
             if role != "unknown":
                 store.set(group, role, source="api")
-                logger.info("bot role in %s: %s (api)",
-                            group[:8], role)
+                logger.info(
+                    "bot role in group_len=%d group_fp=%s: %s (api)",
+                    len(group), _id_digest(group), role)
                 return role
             store.record_failure(group, "no_member_role")
         except Exception as exc:
             text = str(exc)
-            code = 11253 if "11253" in text else text[:80]
+            code = 11253 if "11253" in text else type(exc).__name__
             store.record_failure(group, code)
-            logger.debug("bot role probe failed for %s: %s",
-                         group[:8], exc)
+            logger.debug(
+                "bot role probe failed for group_len=%d group_fp=%s: %s",
+                len(group), _id_digest(group), type(exc).__name__)
         return cached
 
     async def _probe_bot_role(self, group: str) -> None:
@@ -3183,9 +3228,17 @@ class Bridge(OutboundSender):
                         entry["sender_label"] = name
                         entry["sender_label_clean"] = name
                 self._save_identity_registry(registry)
-                logger.info("learned member name for %s", key)
+                logger.info(
+                    "learned member name group_len=%d group_fp=%s "
+                    "member_len=%d member_fp=%s",
+                    len(group_openid), _id_digest(group_openid),
+                    len(member_openid), _id_digest(member_openid))
         except Exception:
-            logger.debug("member info lookup failed for %s", key)
+            logger.debug(
+                "member info lookup failed group_len=%d group_fp=%s "
+                "member_len=%d member_fp=%s",
+                len(group_openid), _id_digest(group_openid),
+                len(member_openid), _id_digest(member_openid))
 
     async def _resume_recall(self, path, record):
         if record.get('recall_authorized') is not True or not self.cfg.get('recall_own_enabled', True):
@@ -4510,8 +4563,10 @@ class Bridge(OutboundSender):
                 _minutes = max(1, min(_minutes, int(self.cfg.get(
                     "silence_max_minutes", 120))))
                 self.silence.set(_chat, _minutes, reason="model marker")
-                logger.info("self-silence set %d min in %s (model)",
-                            _minutes, _chat)
+                logger.info(
+                    "self-silence set %d min in chat_len=%d chat_fp=%s "
+                    "(model)",
+                    _minutes, len(_chat), _id_digest(_chat))
             if _silence_minutes is not None:
                 _sticker_pending = []  # going silent: no sticker
                 _voice_pending = []
@@ -5339,7 +5394,9 @@ class Bridge(OutboundSender):
                     attempts, path.name, exc,
                 )
             return
-        logger.info("proactive message sent from %s to %s/%s", path.name, scene, target)
+        logger.info(
+            "proactive message sent from %s scene=%s target_len=%d",
+            path.name, scene, len(target))
         self._archive_proactive(path, "SENT")
 
     def _archive_proactive(self, path: Path, marker: str, note: str = "") -> None:
