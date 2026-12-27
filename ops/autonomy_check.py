@@ -48,9 +48,9 @@ REPORT_FILES = (
     PROBLEM_FILE,
 )
 
-INCIDENT_COOLDOWN = 600
-PROBLEM_COOLDOWN = 600
-AUTONOMY_REVIEW_INTERVAL = int(os.environ.get("QQ_BRIDGE_AUTONOMY_REVIEW_SECONDS", "3600"))
+INCIDENT_COOLDOWN = 1800
+PROBLEM_COOLDOWN = 1800
+AUTONOMY_REVIEW_INTERVAL = int(os.environ.get("QQ_BRIDGE_AUTONOMY_REVIEW_SECONDS", "1800"))
 _PROBLEM_HEAD_RE = re.compile(
     r"^###\s+\[([ xX])\]\s+(fb-[0-9A-Za-z]+)\s+[—-]\s+(.+?)\s*$"
 )
@@ -243,7 +243,7 @@ def build_brief(kind: str, previous_review: float, now: float, state: dict) -> s
     lines.append("【第二步：自主思考未来该加什么、修什么、补什么】")
     lines.append("- 结合本次日志观察、Problem.md、守护历史、代码与测试现状，独立提出未来应新增的功能/自动化、应修复的隐患、应补齐的测试/文档/运维缺口。不要编造未观察到的故障，不要重复已有已完成项。")
     lines.append("- 将新增/更新的建议写入 /home/hazure/.local/state/qq-bridge-ops/BACKLOG.md（若无则创建），每条包含：优先级、现象/依据（脱敏）、建议改动、验收标准/测试思路、状态；把本次已处理的条目更新到 /home/hazure/.local/state/qq-bridge-ops/ROADMAP_PROGRESS.md。")
-    lines.append("- 每次运行都必须找到至少一个具体问题或可验证缺口并推进它，禁止以“一切正常/无问题/无事可做”空手结束。若运行态健康且测试全过，也必须从 Problem.md、BACKLOG、路线图种子、代码审查或测试覆盖率中选出一项可测量改进并落实。")
+    lines.append("- 每次运行都必须找到至少一个具体问题或可验证缺口并推进它，禁止以“一切正常/无问题/无事可做”空手结束。若运行态健康且测试全过，也必须从 Problem.md、BACKLOG、路线图种子、代码审查或测试覆盖率中选出一项可测量改进并落实。计划任务每 30 分钟运行一次，本轮需完成一次真实推进。")
 
     lines.append("")
     lines.append("【第三步：实施一项最小可验收改进（Problem.md 条目需彻底修复）】")

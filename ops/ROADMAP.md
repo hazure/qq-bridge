@@ -11,8 +11,9 @@
 
 ## 自治巡检与自动触发
 
-- `qq-bridge-autonomy.timer` 每分钟调用 `autonomy_check.py --peek` 门禁，不产生界面跳过提示、不消耗冷却。
-- 出现未闭环工单（10 分钟冷却）或到达自治巡检周期（默认每小时，`QQ_BRIDGE_AUTONOMY_REVIEW_SECONDS` 可调）时，门禁才触发隔离工作树中的模型任务。
+- 计划任务 `qq-bridge roadmap autopilot` 使用 `cron = */30 * * * *`，每 30 分钟运行一次模型自治巡检（手动/异常触发仍由同一检查脚本处理）。
+- `qq-bridge-autonomy.timer` 每分钟调用 `autonomy_check.py --peek` 做轻量门禁兜底（不产生界面跳过提示、不消耗冷却）。
+- 门禁冷却与周期均为 30 分钟（`INCIDENT_COOLDOWN=1800`、`PROBLEM_COOLDOWN=1800`、`AUTONOMY_REVIEW_INTERVAL` 默认 1800 秒），仅在计划任务缺失或超过 30 分钟未巡检时补触发隔离工作树中的模型任务。
 - 模型每次触发必须自行只读检查 `logs/daemon.log`、`state/crash.log`、守护报告和代码，自主思考未来该加什么、修什么、补什么；将建议写入持久 `BACKLOG.md`、处理记录写入 `ROADMAP_PROGRESS.md`、改动补丁保存到 `patches/`。禁止外泄用户标识、消息正文和凭据，禁止直接修改线上目录/状态/服务。
 
 ## 自治维护授权与自动部署
