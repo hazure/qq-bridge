@@ -616,7 +616,7 @@ class TestExceptionSummaryRuntime(unittest.TestCase):
 
 
 class TestPluginManifestLogRuntime(unittest.TestCase):
-    def test_bad_manifest_exception_is_scrubbed(self):
+    def test_bad_manifest_emits_fixed_failure_event_without_secrets(self):
         with tempfile.TemporaryDirectory() as tmp:
             plugin_dir = Path(tmp) / "broken"
             plugin_dir.mkdir()
@@ -630,11 +630,82 @@ class TestPluginManifestLogRuntime(unittest.TestCase):
                                      level="WARNING") as logs:
                     self.assertEqual(plugins.discover(Path(tmp)), [])
             out = "\n".join(logs.output)
-            self.assertIn("RuntimeError", out)
-            self.assertIn("<url>", out)
+            self.assertIn(
+                "plugin_event stage=discover category=manifest_invalid "
+                "plugin=broken index=0", out)
             self.assertNotIn("SECRET123", out)
             self.assertNotIn("private-plugin-data", out)
             self.assertNotIn("https://", out)
+            self.assertNotIn("RuntimeError", out)
+
+    def test_non_dict_manifest_is_isolated_as_fixed_event(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin_dir = Path(tmp) / "vision"
+            plugin_dir.mkdir()
+            (plugin_dir / "plugin.json").write_text(
+                '["SECRET_LIST_ITEM"]', encoding="utf-8")
+            with self.assertLogs(plugins.logger, level="WARNING") as logs:
+                self.assertEqual(plugins.discover(Path(tmp)), [])
+            out = "\n".join(logs.output)
+            self.assertIn(
+                "plugin_event stage=discover category=manifest_invalid "
+                "plugin=vision index=0", out)
+            self.assertNotIn("SECRET_LIST_ITEM", out)
+
+    def test_unsafe_plugin_dir_name_uses_ordinal_not_raw_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin_dir = Path(tmp) / "Bad Secret Name"
+            plugin_dir.mkdir()
+            (plugin_dir / "plugin.json").write_text("{bad json", encoding="utf-8")
+            with self.assertLogs(plugins.logger, level="WARNING") as logs:
+                self.assertEqual(plugins.discover(Path(tmp)), [])
+            out = "\n".join(logs.output)
+            self.assertIn(
+                "plugin_event stage=discover category=manifest_invalid "
+                "plugin=- index=0", out)
+            self.assertNotIn("Bad Secret Name", out)
+
+    def test_load_failures_emit_fixed_events_without_exception_text(self):
+        saved = dict(plugins._LOADED)
+        try:
+            bad_meta = [
+                {"name": "vision", "priority": 1},
+                {"name": "media", "priority": 2},
+                {"name": "card", "priority": 3},
+            ]
+            raw = RuntimeError(
+                "load failed https://example.invalid/path?token=SECRET123")
+            with patch.object(plugins, "discover", return_value=bad_meta), \
+                    patch.object(plugins.importlib, "import_module",
+                                 side_effect=raw):
+                with self.assertLogs(plugins.logger,
+                                     level="WARNING") as logs:
+                    plugins.load_plugins(force=True)
+                out = "\n".join(logs.output)
+            self.assertIn(
+                "plugin_event stage=load category=import_failed "
+                "plugin=vision index=0", out)
+            self.assertIn("plugin=media index=1", out)
+            self.assertIn("plugin=card index=2", out)
+            self.assertNotIn("SECRET123", out)
+            self.assertNotIn("https://", out)
+            self.assertNotIn("RuntimeError", out)
+            self.assertIn(("vision", "failed"), plugins.load_report())
+
+            compatible = [{"name": "vision", "priority": 1,
+                           "bridge_version": ">=99"}]
+            with patch.object(plugins, "discover", return_value=compatible):
+                with self.assertLogs(plugins.logger,
+                                     level="WARNING") as logs:
+                    plugins.load_plugins(force=True)
+                out = "\n".join(logs.output)
+            self.assertIn(
+                "plugin_event stage=load category=incompatible "
+                "plugin=vision index=0", out)
+            self.assertNotIn(">=99", out)
+        finally:
+            plugins._LOADED.clear()
+            plugins._LOADED.update(saved)
 
 
 class TestMessageIdentifierLogRuntime(unittest.TestCase):

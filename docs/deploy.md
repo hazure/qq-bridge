@@ -60,3 +60,17 @@ python3 /home/hazure/qq-bridge/ops/deploy.py --sync-ops-only
 - 同一源在窗口内连续失败达到阈值（默认 3 次）时只首次告警一次，持续失败不重复告警；该源恢复成功或窗口过期后清除连续失败并发出恢复提示，之后再次达到阈值会重新告警。
 - 最近一次调用六个源全部失败时发出一次全源失败告警；恢复为至少一个源成功或窗口过期后发出恢复提示并清除全源告警状态。
 - 聚合指标写入守护报告 `observed.logs.web_search`（`calls`、`sources`、`failed_sources`、`full_failures`、`full_failure_active`、`alerted_sources`、`full_alerted`、`alerted`），自治巡检 JSON 简报在 `搜索源窗口` 字段中展示精简摘要。
+
+## 插件发现/加载失败事件窗口观测
+
+插件加载器（`plugins/__init__.py`）在清单解析失败、清单非对象、版本不兼容、导入失败或注册失败时只输出固定事件模板：
+
+```text
+plugin_event stage=<discover|load> category=<manifest_invalid|incompatible|import_failed|register_failed> plugin=<白名单插件名或-> index=<序号>
+```
+
+事件不含原始目录/文件路径、异常消息、URL 或未通过白名单字符集的插件名；不安全名称回退为 `plugin=-` 并使用序号定位。`discover()` 对非对象 `plugin.json` 也隔离为 `manifest_invalid`，避免单个畸形清单中断整个发现流程。
+
+`self_heal.py` 从新增 `daemon.log` 行解析该模板，在 900 秒滑动窗口内按固定失败分类统计次数，并将安全插件名（不合法时用 `idx-<序号>`）聚合到 `failed_plugins`。同一分类窗口内失败达到阈值（默认 3 次）只首次告警一次，持续失败不重复告警；窗口过期清零后发出恢复提示，之后再次达到阈值会重新告警。状态只保存时间戳、固定分类与白名单插件键，不保存原始日志行或异常内容。
+
+- 聚合指标写入守护报告 `observed.logs.plugins`（`window_seconds`、`events`、`categories`、`failed_plugins`、`alerted_categories`、`alerted`），自治巡检 JSON 简报在 `插件失败窗口` 字段中展示精简摘要。

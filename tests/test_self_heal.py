@@ -354,6 +354,18 @@ class SearchWindowTests(unittest.TestCase):
                         "full_failures": 1,
                         "alerted": True,
                     },
+                    "plugins": {
+                        "events": 3,
+                        "categories": {
+                            "manifest_invalid": 3,
+                            "incompatible": 0,
+                            "import_failed": 0,
+                            "register_failed": 0,
+                            "other": 0,
+                        },
+                        "failed_plugins": ["vision"],
+                        "alerted": True,
+                    },
                 },
             },
         }
@@ -364,6 +376,134 @@ class SearchWindowTests(unittest.TestCase):
             "full_failures": 1,
             "alerted": True,
         })
+        self.assertEqual(fields["插件失败窗口"], {
+            "events": 3,
+            "categories": {
+                "manifest_invalid": 3,
+                "incompatible": 0,
+                "import_failed": 0,
+                "register_failed": 0,
+                "other": 0,
+            },
+            "failed_plugins": ["vision"],
+            "alerted": True,
+        })
+
+
+class PluginWindowTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.project = Path(self.tmp.name)
+        (self.project / "logs").mkdir()
+        self.log = self.project / "logs" / "daemon.log"
+        self.log.write_text(
+            _line(BASE - 3600, "INFO", "startup")
+            + _plugin_event(BASE - 1800, "load", "import_failed", "vision"),
+            encoding="utf-8",
+        )
+        self.state = {}
+        self.heal = self_heal
+        # First sight baselines existing history without counting it.
+        self.heal._scan_logs(self.project, self.state, BASE)
+        self.heal._update_plugin_window(self.state, BASE)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def scan(self, text, now):
+        with self.log.open("a", encoding="utf-8") as handle:
+            handle.write(text)
+        self.heal._scan_logs(self.project, self.state, now)
+        return self.heal._update_plugin_window(self.state, now)
+
+    def test_baseline_history_is_not_counted_for_plugins(self):
+        metrics, notices = self.heal._update_plugin_window(self.state, BASE)
+        self.assertEqual(metrics["events"], 0)
+        self.assertEqual(metrics["failed_plugins"], [])
+        self.assertFalse(metrics["alerted"])
+        self.assertEqual(notices, [])
+        self.assertEqual(self.state["plugin_window"]["events"], [])
+
+    def test_repeated_category_failure_alerts_once_and_keeps_state_redacted(self):
+        for index in range(4):
+            ts = BASE + 10 + index * 10
+            metrics, notices = self.scan(
+                _plugin_event(ts, "discover", "manifest_invalid", "vision")
+                + _line(ts, "WARNING", "raw /srv/secret/path SECRET_EXC_BODY"),
+                ts + 1,
+            )
+            if index < 2:
+                self.assertEqual(notices, [])
+                self.assertEqual(metrics["categories"]["manifest_invalid"], index + 1)
+                self.assertFalse(metrics["alerted"])
+            elif index == 2:
+                self.assertEqual(
+                    [(n["type"], n["category"], n["count"]) for n in notices],
+                    [("plugin_failure", "manifest_invalid", 3)],
+                )
+                self.assertTrue(metrics["alerted"])
+                self.assertEqual(metrics["failed_plugins"], ["vision"])
+            else:
+                self.assertEqual(notices, [])
+                self.assertTrue(metrics["alerted"])
+                self.assertEqual(metrics["categories"]["manifest_invalid"], 4)
+        dumped = json.dumps(self.state, ensure_ascii=False)
+        self.assertNotIn("SECRET_EXC_BODY", dumped)
+        self.assertNotIn("/srv/secret/path", dumped)
+        self.assertNotIn("plugin_event", dumped)
+        for event in self.state["plugin_window"]["events"]:
+            self.assertEqual(set(event), {"at", "category", "plugin"})
+
+    def test_categories_and_ordinal_plugin_keys_are_normalized(self):
+        ts = BASE + 10
+        metrics, notices = self.scan(
+            _plugin_event(ts, "load", "import_failed", "-", index=7)
+            + _plugin_event(ts + 1, "load", "secret_detail", "vision", index=2)
+            + _line(ts + 2, "WARNING",
+                    "plugin_event stage=load category=import_failed "
+                    "plugin=../SECRET_PATH index=3"),
+            ts + 30,
+        )
+        self.assertEqual(metrics["events"], 2)
+        self.assertEqual(metrics["categories"]["import_failed"], 1)
+        self.assertEqual(metrics["categories"]["other"], 1)
+        self.assertEqual(metrics["categories"]["manifest_invalid"], 0)
+        dumped = json.dumps(self.state, ensure_ascii=False)
+        self.assertNotIn("SECRET_PATH", dumped)
+        self.assertNotIn("secret_detail", dumped)
+        plugins = {event["plugin"] for event in self.state["plugin_window"]["events"]}
+        self.assertEqual(plugins, {"idx-7", "vision"})
+
+    def test_window_expiry_recovers_once_and_resets_counts(self):
+        for index in range(3):
+            ts = BASE + 10 + index * 10
+            self.scan(
+                _plugin_event(ts, "load", "register_failed", "vision"),
+                ts + 1,
+            )
+        metrics, notices = self.scan("", BASE + 60)
+        self.assertTrue(metrics["alerted"])
+        self.assertEqual(notices, [])
+        later = BASE + 60 + self.heal.PLUGIN_WINDOW_SECONDS + 120
+        metrics, notices = self.scan("", later)
+        self.assertEqual(metrics["events"], 0)
+        self.assertTrue(all(count == 0 for count in metrics["categories"].values()))
+        self.assertEqual(metrics["failed_plugins"], [])
+        self.assertFalse(metrics["alerted"])
+        self.assertEqual(notices, [
+            {"type": "plugin_recovered", "category": "register_failed"}])
+        self.assertEqual(self.state["plugin_window"]["events"], [])
+        self.assertEqual(self.state["plugin_window"]["alerted_categories"], [])
+        metrics, notices = self.scan("", later + 60)
+        self.assertEqual(notices, [])
+
+
+def _plugin_event(ts, stage, category, plugin, index=0):
+    return _line(
+        ts, "WARNING",
+        f"plugin_event stage={stage} category={category} "
+        f"plugin={plugin} index={index}",
+    )
 
 
 if __name__ == "__main__":
