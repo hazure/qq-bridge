@@ -230,7 +230,7 @@
   "bot_role_check_enabled": true,
   "bot_role_probe_ttl_seconds": 3600,
   "decision_cache_ttl_seconds": 120,
-  "plugins": {"web": {"enabled": true, "allowFrom": ["*"]}, "feedback": {"enabled": true, "allowFrom": ["*"]}},
+  "plugins": {"web": {"enabled": true, "allowFrom": ["*"]}, "feedback": {"enabled": true, "allowFrom": ["*"]}, "vision": {"enabled": true, "allowFrom": ["*"]}},
   "action_allowlist": [],
   "media_allowed_hosts": ["qpic.cn", "multimedia.nt.qq.com"],
   "web_search_allowed_hosts": [

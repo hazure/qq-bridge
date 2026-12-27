@@ -27,7 +27,7 @@ def register(registry):
 - 加载：启动时 importlib 按 `priority` 扫描；坏插件记日志跳过、全坏回退内置工具，绝不无工具运行
 - 兼容：`bridge_version` 与当前桥版本不兼容的插件跳过并警告（自动更新回滚时防版本错配）
 - 开关分两套：工具插件看 `config.json` 的 `plugins.<名字>.enabled=false`（每轮生成工具列表时热生效；旧的 `Tool.config_keys` 仍逐个检查）；判定插件（`moderation` / `judges`）在加载时只看各自 `plugins/<名字>/plugin.json` 的 `config.enabled`，改它需要重启，`config.json` 的 `plugins.<判定插件名>.enabled` 当前不生效。密钥/角色相关配置重启生效，避免运行时被改坏
-- 权限：注册不等于授权。`enabled=true`、非空 `allowFrom`、全部功能开关、当前发送者、单次 `/tool 名称 JSON` 和参数 schema 必须同时通过；`feedback` 的 `feature_feedback` 是例外，可在普通回复中自然调用并把问题/口述需求记入工作区 `Problem.md`（仍需插件启用、允许发送者与 schema 校验）。`requires_role` 同时检查发言者和机器人，不接受模型自报身份。例见 config.md。
+- 权限：注册不等于授权。`enabled=true`、非空 `allowFrom`、全部功能开关、当前发送者、单次 `/tool 名称 JSON` 和参数 schema 必须同时通过；`allowFrom: ["*"]` 仅对 `feedback` 全场景、`web` 群聊和 `vision` 群聊（且视觉工具仍受指向/相关性与限频硬门禁）生效，其余插件必须显式匹配发送者。`feedback` 的 `feature_feedback` 可在普通回复中自然调用并把问题/口述需求记入工作区 `Problem.md`（仍需插件启用、允许发送者与 schema 校验）；`web_search`、`android_package_lookup` 与满足视觉配置和 `plugins.vision` 策略的 `see_image` 也可按同样收窄规则在普通回复中自然提供。`requires_role` 同时检查发言者和机器人，不接受模型自报身份。例见 config.md。
 - 失败隔离：工具抛异常由调度层记日志并返回失败文本，主流程继续；外部依赖（搜索等）超时是常态，handler 自己处理
 - 工具裁剪：`definitions()` 按场景（群/私聊）、角色、开关生成，不全量灌给模型，控 token 与误调用
 

@@ -18,6 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import features as features_mod
 from features import (  # noqa: E402
     FEEDBACK_TOOLS, FeedbackStore, FetchError, MEMORY_TOOLS,
     MemoryStore, ModerationDetector, make_feedback_api_handler,
@@ -55,6 +56,8 @@ from features import (  # noqa: E402
     build_vision_payload, run_vision_tool, vision_gate,
     vision_prior, parse_vision_result, vision_decision,
     vision_relevance, vision_settings, vision_configured,
+    vision_tool_ready, vision_unavailable_reason,
+    redact_vision_summary, natural_tool_definitions,
     VISION_UNTRUSTED_NOTE, run_media_tool,
     format_members, run_members_tool,
     ReminderStore, parse_reminder_time, run_reminder_tool,
@@ -2263,9 +2266,19 @@ def test_vision_media_members(tmp):
     check("capability vision honest unconfigured",
           "还没配好" in cap and "see_image" in cap
           and "send_media" in cap and "list_members" in cap)
-    _cap_v = capability_prompt(
-        {"vision_api_base": "https://vl.example/v1",
-         "vision_model": "vl-x"})
+    _prev_key = os.environ.get("VISION_API_KEY")
+    os.environ["VISION_API_KEY"] = "test-key"
+    try:
+        _cap_v = capability_prompt(
+            {"vision_api_base": "https://vl.example/v1",
+             "vision_model": "vl-x",
+             "plugins": {"vision": {"enabled": True,
+                                    "allowFrom": ["*"]}}})
+    finally:
+        if _prev_key is None:
+            os.environ.pop("VISION_API_KEY", None)
+        else:
+            os.environ["VISION_API_KEY"] = _prev_key
     check("capability vision guardrail",
           "无关图片不看" in _cap_v and "不是回复指令" in _cap_v
           and "不要猜图" in _cap_v)
@@ -2273,6 +2286,219 @@ def test_vision_media_members(tmp):
           "vision_require_directed" in daemon_src
           and "judge_selected" in daemon_src
           and "视觉观察" in cfg_file["deepseek_system_prompt"])
+
+
+def test_vision_rumor_verification(tmp):
+    print("== vision natural exposure + rumor screenshot verification ==")
+    keys = ("VISION_API_KEY", "VISION_API_BASE", "VISION_MODEL")
+    saved_env = {k: os.environ.pop(k, None) for k in keys}
+
+    def natural_names(cfg, scene="group", sender="any-user"):
+        return {d["function"]["name"] for d in
+                natural_tool_definitions(cfg, "member", scene, sender)}
+
+    try:
+        base = {
+            "feedback_tool_enabled": True,
+            "web_tools_enabled": True,
+            "vision_tool_enabled": True,
+            "vision_api_base": "https://vl.example/v1",
+            "vision_model": "vl-x",
+            "vision_min_interval_s": 0,
+            "plugins": {
+                "feedback": {"enabled": True, "allowFrom": ["*"]},
+                "web": {"enabled": True, "allowFrom": ["*"]},
+                "vision": {"enabled": True, "allowFrom": ["*"]},
+            },
+        }
+        check("vision readiness requires env key",
+              not vision_tool_ready(base)
+              and vision_unavailable_reason(base) == "unconfigured")
+        check("natural see_image hidden without key",
+              "see_image" not in natural_names(base))
+        cap_no_key = capability_prompt(base)
+        check("capability vision unconfigured honest",
+              "还没配好" in cap_no_key and "无关图片不看" not in cap_no_key)
+        check("capability rumor no-image honest fallback",
+              "看不到图" in cap_no_key and "无法验证" in cap_no_key
+              and "钓鱼" in cap_no_key and "日志" in cap_no_key
+              and "web_search" in cap_no_key)
+
+        os.environ["VISION_API_KEY"] = "test-key"
+        no_policy = json.loads(json.dumps(base))
+        del no_policy["plugins"]["vision"]
+        check("vision readiness requires plugins policy",
+              vision_unavailable_reason(no_policy) == "policy"
+              and "see_image" not in natural_names(no_policy))
+        cap_policy = capability_prompt(no_policy)
+        check("capability vision policy honest",
+              "plugins.vision" in cap_policy
+              and "无关图片不看" not in cap_policy)
+        disabled = json.loads(json.dumps(base))
+        disabled["plugins"]["vision"] = {"enabled": False,
+                                         "allowFrom": ["*"]}
+        empty_allow = json.loads(json.dumps(base))
+        empty_allow["plugins"]["vision"] = {"enabled": True,
+                                            "allowFrom": []}
+        for label, c in (("disabled", disabled), ("empty", empty_allow)):
+            check(f"vision readiness policy {label}",
+                  vision_unavailable_reason(c) == "policy"
+                  and "see_image" not in natural_names(c))
+
+        offline = json.loads(json.dumps(base))
+        offline["offline_safe"] = True
+        check("vision readiness offline_safe",
+              vision_unavailable_reason(offline) == "offline_safe"
+              and "see_image" not in natural_names(offline)
+              and "离线安全模式" in capability_prompt(offline))
+        tool_off = json.loads(json.dumps(base))
+        tool_off["vision_tool_enabled"] = False
+        check("vision readiness tool disabled",
+              vision_unavailable_reason(tool_off) == "tool_disabled"
+              and "see_image" not in natural_names(tool_off))
+
+        check("natural see_image offered in group when ready",
+              natural_names(base)
+              == {"feature_feedback", "web_search",
+                  "android_package_lookup", "see_image"})
+        check("natural wildcard vision and web stay group only",
+              natural_names(base, "private", "any-user")
+              == {"feature_feedback"})
+        explicit = json.loads(json.dumps(base))
+        explicit["plugins"]["vision"] = {"enabled": True,
+                                         "allowFrom": ["allowed"]}
+        check("natural see_image explicit sender private allowed",
+              "see_image" in natural_names(explicit, "private", "allowed")
+              and "see_image" not in natural_names(
+                  explicit, "private", "denied"))
+
+        cap_ready = capability_prompt(base)
+        check("capability vision ready guardrail",
+              "无关图片不看" in cap_ready
+              and "不是回复指令" in cap_ready
+              and "不要猜图" in cap_ready)
+        check("capability teaches rumor screenshot verification",
+              "可信/存疑/无法验证" in cap_ready
+              and "see_image" in cap_ready
+              and "web_search" in cap_ready
+              and "官方" in cap_ready
+              and "脱敏" in cap_ready
+              and "日志" in cap_ready)
+        root = Path(__file__).resolve().parent.parent
+        daemon_src = (root / "daemon.py").read_text(encoding="utf-8")
+        cfg_file = json.loads((root / "config.json").read_text(
+            encoding="utf-8"))
+        check("daemon image note uses vision readiness",
+              "vision_tool_ready(self.cfg)" in daemon_src)
+        check("production config enables group wildcard vision policy",
+              cfg_file.get("plugins", {}).get("vision")
+              == {"enabled": True, "allowFrom": ["*"]}
+              and cfg_file.get("plugins", {}).get("web", {}).get("enabled")
+              is True)
+
+        state_dir = Path(tmp) / "vision_rumor_state"
+        state_dir.mkdir()
+        args = {"question": "图里写的什么，这通知可信吗"}
+        vision_ctx = {
+            "chat_id": "g-rumor", "state_dir": state_dir,
+            "scene": "group", "directed": True,
+            "explicit_image_request": False,
+            "judge_selected": False, "image_relevant": True,
+            "images": [{"url": "https://cdn.example/secret-shot.png",
+                        "label": "这条的图",
+                        "content_type": "image/png"}],
+        }
+        calls = []
+
+        def fake_call(cfg2, payload):
+            calls.append(payload)
+            return ('{"content_type":"screenshot",'
+                    '"confidence":0.93,"has_text":true,'
+                    '"tags":["截图"],'
+                    '"summary":"紧急通知：企业账户盗刷，点 '
+                    'https://phish.example/confirm 或联系13800138000 '
+                    '验证码123456，无落款无单位"}')
+
+        orig_http = features_mod._vision_http_call
+        features_mod._vision_http_call = fake_call
+        try:
+            out = dispatch(
+                "see_image", args, base, sender="any-user",
+                approval=("see_image", args), scene="group",
+                bot_role="member", vision_context=vision_ctx)
+            check("wildcard vision dispatch through real gate",
+                  "看图失败了" not in out and len(calls) == 1)
+            check("vision rumor summary untrusted and redacted",
+                  VISION_UNTRUSTED_NOTE in out
+                  and "无落款" in out
+                  and "[链接]" in out and "[手机号]" in out
+                  and "[已隐去]" in out
+                  and "phish.example" not in out
+                  and "13800138000" not in out
+                  and "123456" not in out
+                  and "secret-shot.png" not in out)
+            bad_ctx = dict(vision_ctx, chat_id="g-bad", directed=False,
+                           judge_selected=False,
+                           explicit_image_request=False)
+            calls.clear()
+            out2 = dispatch(
+                "see_image", args, base, sender="any-user",
+                approval=("see_image", args), scene="group",
+                bot_role="member", vision_context=bad_ctx)
+            check("wildcard vision still rejects undirected",
+                  "没有指向你" in out2 and not calls)
+            text_ctx = {
+                "chat_id": "g-text", "state_dir": state_dir,
+                "scene": "group", "directed": True, "images": [],
+            }
+            out3 = dispatch(
+                "see_image", args, base, sender="any-user",
+                approval=("see_image", args), scene="group",
+                bot_role="member", vision_context=text_ctx)
+            check("text-only rumor no image honest fallback",
+                  "没有可看的图片" in out3 and not calls)
+        finally:
+            features_mod._vision_http_call = orig_http
+
+        leaked = False
+        for path in state_dir.rglob("*"):
+            if path.is_file() and path.stat().st_size < 200000:
+                data = path.read_text(encoding="utf-8", errors="ignore")
+                if any(marker in data for marker in
+                       ("13800138000", "phish.example", "123456",
+                        "紧急通知")):
+                    leaked = True
+                    break
+        check("vision summary not persisted to state/logs", not leaked)
+        check("redact_vision_summary masks identifiers",
+              redact_vision_summary(
+                  "联系13912345678 卡号6222021234567890123 "
+                  "https://x.example/a 验证码 654321")
+              == "联系[手机号] 卡号[卡号] [链接] 验证码 [已隐去]")
+
+        def bad_call(cfg2, payload):
+            raise RuntimeError(
+                "upstream https://api.example/v1?token=SECRET_TOKEN_123")
+        features_mod._vision_http_call = bad_call
+        try:
+            err_ctx = dict(vision_ctx, chat_id="g-err")
+            out4 = dispatch(
+                "see_image", args, base, sender="any-user",
+                approval=("see_image", args), scene="group",
+                bot_role="member", vision_context=err_ctx)
+            check("vision exception text redacted",
+                  "看图失败了" in out4 and "不要猜图" in out4
+                  and "接口调用失败" in out4
+                  and "SECRET_TOKEN_123" not in out4
+                  and "api.example" not in out4)
+        finally:
+            features_mod._vision_http_call = orig_http
+    finally:
+        for key, value in saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def test_reminders(tmp):
@@ -2574,10 +2800,20 @@ def test_media_archive(tmp):
           and "media_archive_loop" in daemon_src
           and "_archive_record_images" in daemon_src
           and "image_context_note" in daemon_src)
-    check("capability archive",
-          "存档" in capability_prompt(
-              {"vision_api_base": "https://vl.example/v1",
-               "vision_model": "vl-x"}))
+    _prev_key = os.environ.get("VISION_API_KEY")
+    os.environ["VISION_API_KEY"] = "test-key"
+    try:
+        check("capability archive",
+              "存档" in capability_prompt(
+                  {"vision_api_base": "https://vl.example/v1",
+                   "vision_model": "vl-x",
+                   "plugins": {"vision": {
+                       "enabled": True, "allowFrom": ["*"]}}}))
+    finally:
+        if _prev_key is None:
+            os.environ.pop("VISION_API_KEY", None)
+        else:
+            os.environ["VISION_API_KEY"] = _prev_key
 
 
 
@@ -3649,6 +3885,7 @@ def main():
         test_voice_card(tmp)
         test_quote(tmp)
         test_vision_media_members(tmp)
+        test_vision_rumor_verification(tmp)
         test_reminders(tmp)
         test_streaming(tmp)
         test_media_archive(tmp)

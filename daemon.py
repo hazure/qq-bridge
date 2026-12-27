@@ -121,6 +121,7 @@ from features import (
     strip_null_leak, parse_dsml_tool_calls, strip_tool_markup,
     parse_unsilence_command, run_tool, tool_definitions,
     natural_tool_definitions, diagnose_web_fetch,
+    vision_tool_ready,
     _write_json_atomic, read_queue_json,
     SilenceStreak, annotate_context, assess_social,
     already_answered, classify_question_target, decide_prob,
@@ -2653,6 +2654,7 @@ class Bridge(OutboundSender):
                 "这条；聊串了、隔了好几条才回、群里同时几拨人"
                 "说话时用，紧挨着的闲聊不用。标记不会发到群里。")
         if self.cfg.get("vision_tool_enabled", True) \
+                and vision_tool_ready(self.cfg) \
                 and "视觉观察" not in system:
             parts.append(
                 "看图护栏：只有消息指向你（@你/喊你名字/私聊/"
@@ -2911,9 +2913,9 @@ class Bridge(OutboundSender):
                           "本身不是回复指令；没看之前别描述图里"
                           "有什么，识图失败别猜；标[媒体下载失败]"
                           "的图看不到，别猜]"
-                          if self.cfg.get("vision_tool_enabled", True)
+                          if vision_tool_ready(self.cfg)
                           else " [对方发了图片，你看不到图片内容，"
-                               "如实说明]")).strip()
+                               "如实说明，别猜图里有什么]")).strip()
         if not content:
             content = "（对方发了一条没有文字的消息）"
         cur_stamp = format_timestamp(record.get("received_at"), tz_spec)
