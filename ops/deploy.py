@@ -297,6 +297,188 @@ def append_history(path: Path, row: dict) -> None:
         pass
 
 
+def _local_git_config_path(project: Path) -> Path:
+    dotgit = Path(project) / ".git"
+    try:
+        if dotgit.is_file():
+            text = dotgit.read_text(encoding="utf-8", errors="replace").strip()
+            if text.startswith("gitdir:"):
+                gitdir = (dotgit.parent / text.split(":", 1)[1].strip()).resolve()
+                return gitdir / "config"
+        return dotgit / "config"
+    except OSError:
+        return dotgit / "config"
+
+
+def _global_git_config_paths() -> list[Path]:
+    home = Path(os.environ.get("HOME") or str(Path.home()))
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or str(home / ".config"))
+    paths = [home / ".gitconfig"]
+    xdg_path = xdg / "git" / "config"
+    if xdg_path not in paths:
+        paths.append(xdg_path)
+    return paths
+
+
+def _read_resolve_values(path: Path) -> list[str]:
+    """Parse http.curloptResolve entries from a git config file read-only."""
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    values: list[str] = []
+    section = ""
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip().lower()
+            continue
+        if section != "http" or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        if key.strip().lower() != "curloptresolve":
+            continue
+        value = value.strip().strip('"')
+        if value:
+            values.append(value)
+    return values
+
+
+def _classify_resolve_values(values) -> tuple[int, bool, set[str]]:
+    count = 0
+    has_github = False
+    ips: set[str] = set()
+    for value in values:
+        if not isinstance(value, str) or not value.strip():
+            continue
+        count += 1
+        parts = value.strip().split(":")
+        if len(parts) >= 3 and parts[0].lower() == "github.com":
+            has_github = True
+            ip = _valid_ipv4(parts[-1])
+            if ip:
+                ips.add(ip)
+    return count, has_github, ips
+
+
+def _active_git_process() -> bool:
+    proc = Path("/proc")
+    try:
+        entries = list(proc.iterdir())
+    except OSError:
+        return False
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            comm = (entry / "comm").read_text(
+                encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if comm == "git":
+            return True
+    return False
+
+
+def _age_seconds(path: Path, now: float) -> int | None:
+    try:
+        stamp = path.stat().st_mtime
+    except OSError:
+        return None
+    return int(max(0.0, float(now) - stamp))
+
+
+def git_config_health(project: Path, state_dir: Path | None = None,
+                      now: float | None = None,
+                      active_git: bool | None = None) -> dict:
+    """Read-only diagnostic for stale git config locks and resolve cache.
+
+    Never deletes lock files, never rewrites git config, and never returns
+    raw IP addresses, config values or non-github hostnames.
+    """
+    stamp_now = time.time() if now is None else float(now)
+    project = Path(project)
+    active = _active_git_process() if active_git is None else bool(active_git)
+    global_paths = _global_git_config_paths()
+    global_values: list[str] = []
+    global_lock_paths: list[Path] = []
+    for path in global_paths:
+        global_values.extend(_read_resolve_values(path))
+        lock = path.with_name(path.name + ".lock")
+        if lock.exists():
+            global_lock_paths.append(lock)
+    local_path = _local_git_config_path(project)
+    local_values = _read_resolve_values(local_path)
+    local_lock = local_path.with_name(local_path.name + ".lock")
+    local_lock_exists = local_lock.exists()
+
+    global_entries, global_has_github, global_ips = (
+        _classify_resolve_values(global_values))
+    local_entries, local_has_github, local_ips = (
+        _classify_resolve_values(local_values))
+
+    edge_entries = 0
+    edge_age = None
+    matches: bool | None = None
+    if state_dir is not None:
+        cache = read_json(Path(state_dir) / EDGE_CACHE_NAME)
+        cached_ips = _normalize_edge_ips(cache.get("ips"))
+        edge_entries = len(cached_ips)
+        try:
+            cache_at = float(cache.get("at") or 0)
+        except (TypeError, ValueError):
+            cache_at = 0.0
+        if cache_at > 0:
+            edge_age = int(max(0.0, stamp_now - cache_at))
+        configured_ips = global_ips | local_ips
+        if configured_ips and cached_ips:
+            matches = bool(configured_ips & set(cached_ips))
+
+    warnings: list[str] = []
+    if global_lock_paths:
+        warnings.append("active_global_gitconfig_lock" if active
+                        else "stale_global_gitconfig_lock")
+    if local_lock_exists:
+        warnings.append("active_local_gitconfig_lock" if active
+                        else "stale_local_gitconfig_lock")
+    if (global_lock_paths or local_lock_exists) and not active and (
+            global_entries or local_entries):
+        warnings.append("resolve_update_blocked_by_lock")
+    if global_entries and not global_has_github:
+        warnings.append("global_resolve_unexpected_host")
+    if local_entries and not local_has_github:
+        warnings.append("local_resolve_unexpected_host")
+    if matches is False:
+        warnings.append("resolve_ip_not_in_edge_cache")
+
+    lock_paths = list(global_lock_paths)
+    if local_lock_exists:
+        lock_paths.append(local_lock)
+    ages = [age for age in (_age_seconds(lock, stamp_now)
+                            for lock in lock_paths) if age is not None]
+    return {
+        "read_only": True,
+        "global_lock": bool(global_lock_paths),
+        "local_lock": bool(local_lock_exists),
+        "lock_age_s": max(ages) if ages else None,
+        "git_process_active": active,
+        "global_entries": global_entries,
+        "local_entries": local_entries,
+        "global_has_github": global_has_github,
+        "local_has_github": local_has_github,
+        "matches_edge_cache": matches,
+        "edge_cache_entries": edge_entries,
+        "edge_cache_age_s": edge_age,
+        "recommended_action": (
+            "verify_no_git_process_then_remove_lock"
+            if (not active and (global_lock_paths or local_lock_exists))
+            else ""),
+        "warnings": warnings,
+    }
+
+
 def git(project: Path, args: list[str], *, timeout: float = GIT_TIMEOUT,
         config: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
     cmd = ["git", "-C", str(project)]
@@ -732,6 +914,8 @@ def deploy_once(project: Path, *, remote: str = DEFAULT_REMOTE,
         now = float(now_fn())
         state = read_json(state_path)
         state.update({"version": 1, "updated_at": now, "last_check_at": now})
+        state["git_config"] = git_config_health(
+            project, state_dir, now=now)
 
         def sync_ops() -> None:
             try:
@@ -763,6 +947,8 @@ def deploy_once(project: Path, *, remote: str = DEFAULT_REMOTE,
                                 if isinstance(fetch_alert, dict) else None),
                 "ops_sync": (ops_sync.get("state")
                              if isinstance(ops_sync, dict) else None),
+                "git_config_warnings": list(
+                    (state.get("git_config") or {}).get("warnings") or []),
             })
             return state
 
@@ -892,6 +1078,7 @@ def main(argv: list[str] | None = None) -> int:
                             "QQ_BRIDGE_OPS_INSTALL_DIR",
                             str(DEFAULT_OPS_INSTALL_DIR)))
     parser.add_argument("--sync-ops-only", action="store_true")
+    parser.add_argument("--diagnose-git-config", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--fetch-timeout", type=float, default=8.0)
     parser.add_argument("--wait-seconds", type=float,
@@ -918,6 +1105,10 @@ def main(argv: list[str] | None = None) -> int:
             "error": result.get("error", ""),
         }, ensure_ascii=False))
         return 0 if result.get("state") in ("synced", "updated") else 1
+    if args.diagnose_git_config:
+        print(json.dumps(
+            git_config_health(project, state_dir), ensure_ascii=False))
+        return 0
     if args.dry_run:
         fetched, err = fetch_branch(project, args.remote, args.branch,
                                     args.fetch_timeout, state_dir=state_dir)

@@ -253,6 +253,8 @@ def build_brief(kind: str, previous_review: float, now: float, state: dict) -> s
         fetch_alert = fetch_alert if isinstance(fetch_alert, dict) else {}
         ops_sync = deploy_state.get("ops_sync")
         ops_sync = ops_sync if isinstance(ops_sync, dict) else {}
+        git_config = deploy_state.get("git_config")
+        git_config = git_config if isinstance(git_config, dict) else {}
         lines.append("- 自动部署状态：" + json.dumps({
             "last_result": deploy_state.get("last_result"),
             "deployed_sha": str(deploy_state.get("deployed_sha") or "")[:12],
@@ -279,6 +281,28 @@ def build_brief(kind: str, previous_review: float, now: float, state: dict) -> s
                 "installed_digest": ops_sync.get("installed_digest"),
                 "error": ops_sync.get("error"),
             } if ops_sync else None,
+            "git_config": {
+                "global_lock": bool(git_config.get("global_lock")),
+                "local_lock": bool(git_config.get("local_lock")),
+                "lock_age_s": git_config.get("lock_age_s"),
+                "git_process_active": bool(
+                    git_config.get("git_process_active")),
+                "global_entries": int(
+                    git_config.get("global_entries") or 0),
+                "local_entries": int(
+                    git_config.get("local_entries") or 0),
+                "global_has_github": bool(
+                    git_config.get("global_has_github")),
+                "local_has_github": bool(
+                    git_config.get("local_has_github")),
+                "matches_edge_cache": git_config.get("matches_edge_cache"),
+                "edge_cache_entries": int(
+                    git_config.get("edge_cache_entries") or 0),
+                "edge_cache_age_s": git_config.get("edge_cache_age_s"),
+                "recommended_action": str(
+                    git_config.get("recommended_action") or ""),
+                "warnings": list(git_config.get("warnings") or []),
+            } if git_config else None,
         }, ensure_ascii=False))
     lines.append("- 所有报告和持久文件：" + "；".join(file_meta(path) for path in REPORT_FILES))
     open_items = open_problems()
