@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Offline regression tests for guardian gateway reconnect window aggregation."""
+import argparse
 import json
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -638,6 +640,202 @@ class VisionWindowTests(unittest.TestCase):
         self.assertEqual(self.state["vision_window"]["alerted_categories"], [])
         metrics, notices = self.scan("", later + 60)
         self.assertEqual(notices, [])
+
+
+class WorkOrderLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.project = Path(self.tmp.name)
+        self.state = {"work_orders": {}, "work_order_lifecycle": {}}
+        self.issue = self_heal._issue(
+            "qq-bridge", "runtime_traceback", "warning", False,
+            "新增日志中检测到 1 条 traceback/critical，待代码复核")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def update(self, issues, now, state=None):
+        return self_heal._update_work_orders(
+            issues, self.state if state is None else state, now)
+
+    def test_open_dedupe_confirm_and_resolve_once(self):
+        orders = self.update([self.issue], BASE)
+        self.assertEqual(len(orders), 1)
+        self.assertEqual(orders[0]["event"], "opened")
+        self.assertEqual(orders[0]["status"], "open")
+        self.assertEqual(orders[0]["signature"], "qq-bridge:runtime_traceback")
+        self.assertEqual(orders[0]["service"], "qq-bridge")
+        # Re-emission inside the 300s window is suppressed.
+        self.assertEqual(self.update([self.issue], BASE + 60), [])
+        # After the window a persistent issue emits one new open event.
+        orders = self.update([self.issue], BASE + 301)
+        self.assertEqual(len(orders), 1)
+        self.assertEqual(orders[0]["event"], "opened")
+        # First healthy sample moves to pending_resolution and notifies once.
+        orders = self.update([], BASE + 361)
+        self.assertEqual(
+            [(o["event"], o["status"]) for o in orders],
+            [("pending_resolution", "pending_resolution")])
+        summary = self_heal._summarize_work_orders(
+            self.state, BASE + 361)
+        self.assertEqual(summary["unresolved"], 1)
+        self.assertEqual(summary["counts"], {
+            "open": 0, "pending_resolution": 1, "resolved": 0})
+        # Second healthy sample stays pending without a duplicate event.
+        self.assertEqual(self.update([], BASE + 421), [])
+        # Third healthy sample archives the work order once.
+        orders = self.update([], BASE + 481)
+        self.assertEqual(
+            [(o["event"], o["status"]) for o in orders],
+            [("resolved", "resolved")])
+        summary = self_heal._summarize_work_orders(
+            self.state, BASE + 481)
+        self.assertEqual(summary["counts"], {
+            "open": 0, "pending_resolution": 0, "resolved": 1})
+        self.assertEqual(summary["unresolved"], 0)
+        self.assertEqual(summary["unresolved_signatures"], [])
+        # Further healthy samples do not re-notify.
+        self.assertEqual(self.update([], BASE + 541), [])
+        # State keeps only compact metadata, no raw issue detail or log text.
+        dumped = json.dumps(self.state, ensure_ascii=False)
+        self.assertNotIn("新增日志", dumped)
+        self.assertNotIn("traceback/critical", dumped)
+        entry = self.state["work_order_lifecycle"]["qq-bridge:runtime_traceback"]
+        self.assertTrue(
+            set(entry) <= self_heal._WORK_ORDER_ENTRY_KEYS)
+
+    def test_recurrence_reopens_and_resets_confirmation(self):
+        self.update([self.issue], BASE)
+        orders = self.update([], BASE + 60)
+        self.assertEqual(orders[0]["status"], "pending_resolution")
+        orders = self.update([self.issue], BASE + 360)
+        self.assertEqual(
+            [(o["event"], o["status"]) for o in orders],
+            [("reopened", "open")])
+        entry = self.state["work_order_lifecycle"]["qq-bridge:runtime_traceback"]
+        self.assertEqual(entry["healthy_samples"], 0)
+        summary = self_heal._summarize_work_orders(
+            self.state, BASE + 360)
+        self.assertEqual(summary["unresolved"], 1)
+        self.assertEqual(summary["counts"]["open"], 1)
+        # Needs a fresh run of confirmations before resolving.
+        self.assertEqual(self.update([], BASE + 420)[0]["status"],
+                         "pending_resolution")
+        self.assertEqual(self.update([], BASE + 480), [])
+        self.assertEqual(self.update([], BASE + 540)[0]["status"], "resolved")
+
+    def test_legacy_timestamp_migrates_and_resolved_entries_expire(self):
+        legacy = {"work_orders": {
+            "qq-bridge:runtime_traceback": BASE - 1000,
+            "bad-signature": BASE - 1000,
+            "qq-bridge:runtime_traceback:extra": BASE - 1000,
+        }}
+        orders = self.update([], BASE, state=legacy)
+        self.assertEqual(
+            [(o["event"], o["status"]) for o in orders],
+            [("pending_resolution", "pending_resolution")])
+        entry = legacy["work_order_lifecycle"]["qq-bridge:runtime_traceback"]
+        self.assertIsInstance(entry, dict)
+        self.assertEqual(entry["status"], "pending_resolution")
+        # Legacy numeric map stays readable for rollback compatibility.
+        self.assertIsInstance(legacy["work_orders"]["qq-bridge:runtime_traceback"],
+                              float)
+        # Invalid/legacy malformed signatures are dropped on normalization.
+        self.assertNotIn("bad-signature", legacy["work_orders"])
+        self.assertNotIn("qq-bridge:runtime_traceback:extra",
+                         legacy["work_orders"])
+        self.assertNotIn("bad-signature", legacy["work_order_lifecycle"])
+        self.assertEqual(self.update([], BASE + 60, state=legacy), [])
+        self.assertEqual(self.update([], BASE + 120, state=legacy),
+                         [{"service": "qq-bridge", "code": "runtime_traceback",
+                           "severity": "warning", "repairable": False,
+                           "detail": "连续 3 次健康采样未复发，工单归档",
+                           "at": BASE + 120,
+                           "signature": "qq-bridge:runtime_traceback",
+                           "status": "resolved", "event": "resolved",
+                           "suggested_plan": self_heal._WORK_ORDER_SUGGESTED_PLAN}])
+        later = BASE + 120 + self_heal.WORK_ORDER_RETENTION_SECONDS + 1
+        self.assertEqual(self.update([], later, state=legacy), [])
+        self.assertEqual(legacy["work_orders"], {})
+        self.assertEqual(legacy["work_order_lifecycle"], {})
+        summary = self_heal._summarize_work_orders(legacy, later)
+        self.assertEqual(summary["unresolved"], 0)
+
+    def test_run_report_unresolved_count_matches_work_order_file(self):
+        state_dir = self.project / "ops-state"
+        args = argparse.Namespace(
+            project_dir=str(self.project), state_dir=str(state_dir),
+            dry_run=False)
+        observation = {"bridge": {}, "openchamber": {}, "logs": {}}
+
+        def run_once(issues, now):
+            with mock.patch.object(
+                    self_heal, "_observe",
+                    return_value=(issues, observation, [])), \
+                 mock.patch.object(self_heal.time, "time", return_value=now):
+                return self_heal.run(args)
+
+        report = run_once([self.issue], BASE)
+        self.assertEqual(report["work_order_summary"]["unresolved"], 1)
+        latest = json.loads((state_dir / "latest.json").read_text())
+        self.assertEqual(latest["work_order_summary"]["unresolved"], 1)
+        for now in (BASE + 60, BASE + 120, BASE + 180):
+            report = run_once([], now)
+        self.assertEqual(report["work_order_summary"]["unresolved"], 0)
+        latest = json.loads((state_dir / "latest.json").read_text())
+        self.assertEqual(latest["work_order_summary"]["unresolved"], 0)
+        lines = [
+            json.loads(line) for line in
+            (state_dir / "work_orders.jsonl").read_text().splitlines()
+            if line.strip()
+        ]
+        events = [line["event"] for line in lines]
+        self.assertEqual(events, ["opened", "pending_resolution", "resolved"])
+        last_status = {}
+        for line in lines:
+            last_status[line["signature"]] = line["status"]
+        unresolved = sum(
+            1 for status in last_status.values()
+            if status in ("open", "pending_resolution"))
+        self.assertEqual(unresolved, latest["work_order_summary"]["unresolved"])
+        persisted_state = json.loads(
+            (state_dir / "guardian_state.json").read_text())
+        self.assertNotIn("新增日志", json.dumps(
+            persisted_state["work_order_lifecycle"], ensure_ascii=False))
+        self.assertNotIn("traceback/critical", json.dumps(
+            persisted_state["work_order_lifecycle"], ensure_ascii=False))
+        self.assertIsInstance(
+            persisted_state["work_orders"]["qq-bridge:runtime_traceback"],
+            float)
+
+    def test_health_summary_exposes_work_order_summary(self):
+        payload = {
+            "status": "degraded",
+            "work_order_summary": {
+                "counts": {"open": 1, "pending_resolution": 1, "resolved": 2},
+                "unresolved": 2,
+                "unresolved_signatures": [
+                    "qq-bridge:runtime_traceback",
+                    "openchamber:service_inactive",
+                ],
+            },
+        }
+        fields = json.loads(autonomy_check.health_summary(payload))
+        self.assertEqual(fields["工单状态"], {
+            "open": 1,
+            "pending_resolution": 1,
+            "resolved": 2,
+            "unresolved": 2,
+            "unresolved_signatures": [
+                "qq-bridge:runtime_traceback",
+                "openchamber:service_inactive",
+            ],
+        })
+        defaults = json.loads(autonomy_check.health_summary({}))
+        self.assertEqual(defaults["工单状态"], {
+            "open": 0, "pending_resolution": 0, "resolved": 0,
+            "unresolved": 0, "unresolved_signatures": [],
+        })
 
 
 def _vision_event(ts, stage, category):
