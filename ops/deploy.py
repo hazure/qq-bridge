@@ -184,7 +184,8 @@ def _promote_edge_ip(state_dir: Path | None, ip: str,
 
 def discover_github_ips(state_dir: Path | None = None,
                         *, force: bool = False,
-                        repo_path: str = "") -> list[str]:
+                        repo_path: str = "",
+                        write_cache: bool = True) -> list[str]:
     cache_path = (Path(state_dir) / EDGE_CACHE_NAME) if state_dir else None
     if cache_path and not force:
         cached = read_json(cache_path)
@@ -241,10 +242,30 @@ def discover_github_ips(state_dir: Path | None = None,
     if not working:
         # Never cache unverified seeds as if they were working; clearing the
         # cache makes the next cycle rediscover instead of pinning dead edges.
-        _write_edge_cache(state_dir, [])
+        # Callers that must preserve a last-known-good cache (fetch fallback)
+        # can pass write_cache=False.
+        if write_cache:
+            _write_edge_cache(state_dir, [])
         return list(DEFAULT_GITHUB_IPS)
-    _write_edge_cache(state_dir, working)
+    if write_cache:
+        _write_edge_cache(state_dir, working)
     return working
+
+
+def _set_git_resolve(project: Path, ip: str, scope: str) -> bool:
+    command = ["git"]
+    if scope == "local":
+        command.extend(["-C", str(project)])
+    command.extend([
+        "config", f"--{scope}", "--replace-all",
+        "http.curloptResolve", f"github.com:443:{ip}",
+    ])
+    try:
+        result = subprocess.run(
+            command, capture_output=True, text=True, timeout=5, check=False)
+    except Exception:
+        return False
+    return result.returncode == 0
 
 
 def _remember_github_ip(project: Path, ip: str) -> None:
@@ -252,18 +273,99 @@ def _remember_github_ip(project: Path, ip: str) -> None:
     ip = _valid_ipv4(ip)
     if not ip:
         return
-    commands = (
-        ["git", "-C", str(project), "config", "--local", "--replace-all",
-         "http.curloptResolve", f"github.com:443:{ip}"],
-        ["git", "config", "--global", "--replace-all",
-         "http.curloptResolve", f"github.com:443:{ip}"],
-    )
-    for command in commands:
-        try:
-            subprocess.run(command, capture_output=True, text=True,
-                           timeout=5, check=False)
-        except Exception:
-            pass
+    for scope in ("local", "global"):
+        _set_git_resolve(project, ip, scope)
+
+
+def _ordered_resolve_ips(values) -> list[str]:
+    ips: list[str] = []
+    for value in values:
+        if not isinstance(value, str) or not value.strip():
+            continue
+        parts = value.strip().split(":")
+        if len(parts) < 3 or parts[0].lower() != "github.com":
+            continue
+        ip = _valid_ipv4(parts[-1])
+        if ip and ip not in ips:
+            ips.append(ip)
+    return ips
+
+
+def _configured_resolve_ips(project: Path) -> tuple[list[str], list[str]]:
+    project = Path(project)
+    local_ips = _ordered_resolve_ips(
+        _read_resolve_values(_local_git_config_path(project)))
+    global_values: list[str] = []
+    for path in _global_git_config_paths():
+        global_values.extend(_read_resolve_values(path))
+    global_ips = _ordered_resolve_ips(global_values)
+    return local_ips, [ip for ip in global_ips if ip not in local_ips]
+
+
+def refresh_resolve_config(project: Path, working_ip: str) -> dict:
+    """Refresh stale local/global resolve config after a working IP is found.
+
+    Writes only when no git process is active and the scope's config lock is
+    absent.  Returns fixed classifications and booleans only; never includes
+    IPs, paths or git output.
+    """
+    ip = _valid_ipv4(working_ip)
+    result = {
+        "state": "skipped",
+        "reason": "",
+        "local_state": "unchanged",
+        "global_state": "unchanged",
+    }
+    if not ip:
+        result["reason"] = "invalid_ip"
+        return result
+    if _active_git_process():
+        result["reason"] = "active_git_process"
+        result["local_state"] = "skipped"
+        result["global_state"] = "skipped"
+        return result
+    project = Path(project)
+    local_path = _local_git_config_path(project)
+    local_ips = _ordered_resolve_ips(_read_resolve_values(local_path))
+    local_lock = local_path.with_name(local_path.name + ".lock")
+    if local_ips == [ip]:
+        local_state = "unchanged"
+    elif local_lock.exists():
+        local_state = "skipped_lock"
+    else:
+        local_state = ("updated" if _set_git_resolve(project, ip, "local")
+                       else "failed")
+    global_values: list[str] = []
+    global_locked = False
+    for path in _global_git_config_paths():
+        global_values.extend(_read_resolve_values(path))
+        if path.with_name(path.name + ".lock").exists():
+            global_locked = True
+    global_ips = _ordered_resolve_ips(global_values)
+    if global_ips == [ip]:
+        global_state = "unchanged"
+    elif global_locked:
+        global_state = "skipped_lock"
+    else:
+        global_state = ("updated" if _set_git_resolve(project, ip, "global")
+                        else "failed")
+    result["local_state"] = local_state
+    result["global_state"] = global_state
+    if "failed" in (local_state, global_state):
+        result["state"] = "failed"
+        result["reason"] = "update_failed"
+    elif "updated" in (local_state, global_state):
+        if "skipped_lock" in (local_state, global_state):
+            result["state"] = "partial"
+            result["reason"] = "config_lock"
+        else:
+            result["state"] = "updated"
+    elif "skipped_lock" in (local_state, global_state):
+        result["state"] = "skipped"
+        result["reason"] = "config_lock"
+    else:
+        result["state"] = "noop"
+    return result
 
 
 def read_json(path: Path) -> dict:
@@ -592,9 +694,46 @@ def _github_ips() -> list[str]:
     return list(DEFAULT_GITHUB_IPS)
 
 
+FETCH_EDGE_INT_KEYS = (
+    "attempts", "failed_attempts", "configured_candidates",
+)
+FETCH_EDGE_BOOL_KEYS = ("fresh_discovery", "cache_preserved")
+FETCH_EDGE_FIXED_KEYS = {
+    "resolve_refresh": (
+        "", "updated", "partial", "noop", "skipped", "failed"),
+    "resolve_refresh_reason": (
+        "", "active_git_process", "config_lock", "update_failed",
+        "invalid_ip"),
+    "resolve_local": (
+        "", "unchanged", "updated", "skipped_lock", "skipped", "failed"),
+    "resolve_global": (
+        "", "unchanged", "updated", "skipped_lock", "skipped", "failed"),
+    "error_kind": (
+        "", "missing_remote_ref", "timeout", "dns", "auth", "not_found",
+        "tls", "network", "fetch_failed"),
+}
+
+
+def _sanitize_fetch_diagnostics(diagnostics) -> dict:
+    source = diagnostics if isinstance(diagnostics, dict) else {}
+    cleaned: dict = {}
+    for key in FETCH_EDGE_INT_KEYS:
+        try:
+            value = int(source.get(key) or 0)
+        except (TypeError, ValueError):
+            value = 0
+        cleaned[key] = max(0, value)
+    for key in FETCH_EDGE_BOOL_KEYS:
+        cleaned[key] = bool(source.get(key))
+    for key, allowed in FETCH_EDGE_FIXED_KEYS.items():
+        value = source.get(key)
+        cleaned[key] = value if isinstance(value, str) and value in allowed else ""
+    return cleaned
+
+
 def fetch_branch(project: Path, remote: str, branch: str,
-                 timeout: float, state_dir: Path | None = None
-                 ) -> tuple[bool, str]:
+                 timeout: float, state_dir: Path | None = None,
+                 diagnostics: dict | None = None) -> tuple[bool, str]:
     refspec = f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"
     url_proc = git(project, ["remote", "get-url", remote], timeout=8)
     url = (url_proc.stdout or "").strip() if url_proc.returncode == 0 else ""
@@ -606,20 +745,31 @@ def fetch_branch(project: Path, remote: str, branch: str,
             if result.returncode == 0:
                 return True, ""
             detail = (result.stderr or result.stdout or "").strip().splitlines()
-            return False, (detail[-1][:120] if detail else
-                           f"rc_{result.returncode}")
+            error = (detail[-1][:120] if detail else
+                     f"rc_{result.returncode}")
+            if isinstance(diagnostics, dict):
+                diagnostics["error_kind"] = classify_fetch_error(error)
+            return False, error
         except subprocess.TimeoutExpired:
+            if isinstance(diagnostics, dict):
+                diagnostics["error_kind"] = "timeout"
             return False, "timeout"
 
+    diag = diagnostics if isinstance(diagnostics, dict) else {}
     raw_env = os.environ.get("QQ_BRIDGE_GITHUB_IPS", "").strip()
     env_ips = _normalize_edge_ips(
         [part.strip() for part in raw_env.split(",") if part.strip()])
     repo_path = _github_repo_path(url)
+    local_ips, global_ips = _configured_resolve_ips(project)
+    configured = local_ips + [ip for ip in global_ips if ip not in local_ips]
+    diag["configured_candidates"] = len(configured)
     if env_ips:
-        candidates = env_ips
+        candidates = env_ips + [ip for ip in configured if ip not in env_ips]
     else:
-        candidates = discover_github_ips(
-            state_dir, repo_path=repo_path)[:3]
+        discovered = discover_github_ips(
+            state_dir, repo_path=repo_path, write_cache=False)[:3]
+        candidates = discovered + [ip for ip in configured
+                                   if ip not in discovered]
     tried: set[str] = set()
 
     def attempt(ips: list[str]) -> tuple[bool, str, str]:
@@ -628,6 +778,7 @@ def fetch_branch(project: Path, remote: str, branch: str,
             if ip in tried:
                 continue
             tried.add(ip)
+            diag["attempts"] = int(diag.get("attempts") or 0) + 1
             per_timeout = min(max(float(timeout), 2.0), 5.0)
             try:
                 result = git(
@@ -636,14 +787,25 @@ def fetch_branch(project: Path, remote: str, branch: str,
                     config=(f"http.curloptResolve=github.com:443:{ip}",))
             except subprocess.TimeoutExpired:
                 errors.append(f"{ip}:timeout")
+                diag["failed_attempts"] = int(
+                    diag.get("failed_attempts") or 0) + 1
                 continue
             if result.returncode == 0:
-                _remember_github_ip(project, ip)
+                refresh = refresh_resolve_config(project, ip)
+                diag.update({
+                    "resolve_refresh": refresh.get("state", ""),
+                    "resolve_refresh_reason": refresh.get("reason", ""),
+                    "resolve_local": refresh.get("local_state", ""),
+                    "resolve_global": refresh.get("global_state", ""),
+                    "error_kind": "",
+                })
                 _promote_edge_ip(state_dir, ip, tried)
                 return True, ip, ""
             detail = (result.stderr or result.stdout or "").strip().splitlines()
             errors.append(f"{ip}:" + (detail[-1][:80] if detail
                                       else f"rc_{result.returncode}"))
+            diag["failed_attempts"] = int(
+                diag.get("failed_attempts") or 0) + 1
         return False, "", ""
 
     ok, ip, _ = attempt(candidates)
@@ -651,12 +813,17 @@ def fetch_branch(project: Path, remote: str, branch: str,
         return True, ""
     if not env_ips:
         fresh = discover_github_ips(
-            state_dir, force=True, repo_path=repo_path)
+            state_dir, force=True, repo_path=repo_path, write_cache=False)
+        diag["fresh_discovery"] = True
         ok, ip, _ = attempt(fresh[:3])
         if ok:
             return True, ""
-        _write_edge_cache(state_dir, [])
-    return False, (errors[-1] if errors else "fetch_failed")[:160]
+    if state_dir is not None:
+        diag["cache_preserved"] = (
+            Path(state_dir) / EDGE_CACHE_NAME).exists()
+    kind = classify_fetch_error(errors[-1] if errors else "fetch_failed")
+    diag["error_kind"] = kind
+    return False, kind
 
 
 def classify_fetch_error(error: str) -> str:
@@ -1043,16 +1210,22 @@ def deploy_once(project: Path, *, remote: str = DEFAULT_REMOTE,
                              if isinstance(ops_sync, dict) else None),
                 "git_config_warnings": list(
                     (state.get("git_config") or {}).get("warnings") or []),
+                "fetch_edge": state.get("fetch_edge"),
             })
             return state
 
+        fetch_diag: dict = {}
         try:
             fetched, fetch_error = fetch_branch(
-                project, remote, branch, fetch_timeout, state_dir=state_dir)
+                project, remote, branch, fetch_timeout, state_dir=state_dir,
+                diagnostics=fetch_diag)
         except Exception as exc:
             fetched, fetch_error = False, type(exc).__name__
+        state["fetch_edge"] = _sanitize_fetch_diagnostics(fetch_diag)
         if not fetched:
             kind = classify_fetch_error(fetch_error)
+            if not state["fetch_edge"]["error_kind"]:
+                state["fetch_edge"]["error_kind"] = kind
             _record_fetch_failure(state, kind, float(now_fn()))
             return save("fetch_failed", last_error=kind)
         _record_fetch_success(state, float(now_fn()))

@@ -26,14 +26,19 @@ QQ 桥的生产代码分支是 `production`，线上运行目录为 `/home/hazur
 
 ## 网络连通性容错
 
-GitHub 的 `github.com` 解析地址在当前网络可能不可达；`deploy.py` 会通过可达的 GitHub API 元数据发现并探测可用 HTTPS edge IP，缓存到 `github_edge_cache.json`，并在 fetch 成功时同步更新仓库/全局 git 的 `http.curloptResolve`（使用 `--replace-all` 覆盖旧值），供后续 git push/fetch 复用。探测不再只看首页 `HEAD /`，而是按远端仓库路径请求 git smart-HTTP 的 `/<owner>/<repo>.git/info/refs?service=git-upload-pack`（200/401/403 视为可达，单次探测超时 2 秒），避免把首页可通但 git fetch 卡死的边缘 IP 选入缓存。未通过 git 探测的默认种子 IP 不会以“已验证”身份写入缓存（全失败时清空缓存，下一轮继续重新发现）；fetch 成功的 IP 会被提升到缓存首位，失败过的 IP 从缓存剔除。若缓存失效会自动重新探测，单次 fetch 失败会记录到 `deploy_state.json` 而不阻塞下一次定时检查。
+GitHub 的 `github.com` 解析地址在当前网络可能不可达；`deploy.py` 会通过可达的 GitHub API 元数据发现并探测可用 HTTPS edge IP，缓存到 `github_edge_cache.json`。探测不再只看首页 `HEAD /`，而是按远端仓库路径请求 git smart-HTTP 的 `/<owner>/<repo>.git/info/refs?service=git-upload-pack`（200/401/403 视为可达，单次探测超时 2 秒），避免把首页可通但 git fetch 卡死的边缘 IP 选入缓存。未通过 git 探测的默认种子 IP 不会以“已验证”身份写入缓存；独立探测全失败时清空缓存，下一轮继续重新发现。
+
+fetch 会按环境变量指定 IP、已验证缓存/新探测 IP、仓库本地与全局 git 配置中现有 `github.com` 解析 IP 的顺序去重尝试，使用 `git -c http.curloptResolve=...` 单次覆盖，因此缓存被清空时仍可回退到当前仍可用的已配置 IP。fetch 内部发现不会直接改写既有边缘缓存；只有 fetch 成功后才把可用 IP 提升到缓存首位并剔除失败过的 IP。全部候选失败时保留既有缓存/配置与 last-known-good 不回退，删除任何失败细节中的 IP 后只返回固定错误分类，并交由连续失败计数与告警阈值处理。
+
+fetch 成功后，`refresh_resolve_config()` 会检查仓库本地与全局 `http.curloptResolve` 是否已指向本次可用 IP；仅当不存在活跃 `git` 进程且对应配置锁不存在时，才使用 `--replace-all` 刷新对应范围。存在活跃 `git` 进程、锁文件或更新失败时跳过/记录固定分类，不改写受保护配置（陈旧全局锁仍由下方显式清理流程处理）。该刷新结果以固定分类写入状态与历史，不包含 IP、路径或 git 输出。
 
 为避免把偶发网络抖动与部署失败混在一起，`deploy_state.json` 额外记录脱敏的 fetch 健康字段：
 
 - `consecutive_fetch_failures`：连续 fetch 失败次数，任一成功 fetch 清零；
 - `last_success_check_at`：最近一次成功 fetch 的时间戳；
 - `last_error`：仅保存固定分类（如 `timeout`、`network`、`dns`、`auth`、`tls`、`not_found`、`missing_remote_ref`、`fetch_failed`），不保存原始边缘 IP、URL 或 stderr 细节；
-- `fetch_alert`：`state` 在 `ok`/`watching`/`alerted`/`recovered` 之间流转，连续失败达到阈值（默认 3 次）时进入 `alerted` 且仅在首次升级时写 `alerted_at`，后续失败只累加计数；成功 fetch 后清零并记录 `recovered_at`/`recovered_from`，下一次新失败重新开始计数。告警状态会出现在自治巡检简报的自动部署状态中，`deploy_history.jsonl` 也记录脱敏后的 `fetch_failures` 与 `fetch_alert` 状态。
+- `fetch_alert`：`state` 在 `ok`/`watching`/`alerted`/`recovered` 之间流转，连续失败达到阈值（默认 3 次）时进入 `alerted` 且仅在首次升级时写 `alerted_at`，后续失败只累加计数；成功 fetch 后清零并记录 `recovered_at`/`recovered_from`，下一次新失败重新开始计数。告警状态会出现在自治巡检简报的自动部署状态中，`deploy_history.jsonl` 也记录脱敏后的 `fetch_failures` 与 `fetch_alert` 状态；
+- `fetch_edge`：仅白名单计数/布尔/固定分类（`attempts`、`failed_attempts`、`configured_candidates`、`fresh_discovery`、`cache_preserved`、`resolve_refresh`、`resolve_refresh_reason`、`resolve_local`、`resolve_global`、`error_kind`），`deploy_history.jsonl` 同样附带该脱敏摘要，不含任何 IP 或配置值。
 
 ## Git 配置陈旧锁与解析缓存只读自检
 
@@ -41,11 +46,11 @@ GitHub 的 `github.com` 解析地址在当前网络可能不可达；`deploy.py`
 
 - `stale_global_gitconfig_lock` / `stale_local_gitconfig_lock`：锁文件存在且未发现活跃 `git` 进程；
 - `active_global_gitconfig_lock` / `active_local_gitconfig_lock`：锁存在但当前有活跃 `git` 进程，需等待其结束；
-- `resolve_update_blocked_by_lock`：存在陈旧锁且已有解析条目，`_remember_github_ip` 的全局更新可能静默失败；`recommended_action=verify_no_git_process_then_remove_lock` 提示人工确认无活跃 git 进程后删除锁文件并重跑部署自检；
+- `resolve_update_blocked_by_lock`：存在陈旧锁且已有解析条目，受控解析配置刷新会被锁阻塞；`recommended_action=verify_no_git_process_then_remove_lock` 提示人工确认无活跃 git 进程后删除锁文件并重跑部署自检；
 - `global_resolve_unexpected_host` / `local_resolve_unexpected_host`：存在条目但不含 `github.com`；
 - `resolve_ip_not_in_edge_cache`：配置里的 `github.com` IP 不在已验证边缘缓存中。
 
-诊断结果写入 `deploy_state.json` 的 `git_config` 字段，历史行只附带 `git_config_warnings` 警告码列表，自治巡检简报的自动部署状态中同步展示同一脱敏摘要。实际 fetch 仍通过 `git -c http.curloptResolve=...` 逐次覆盖，避免受陈旧全局锁/旧 IP 影响。
+诊断结果写入 `deploy_state.json` 的 `git_config` 字段，历史行只附带 `git_config_warnings` 警告码列表，自治巡检简报的自动部署状态中同步展示同一脱敏摘要。实际 fetch 仍通过 `git -c http.curloptResolve=...` 逐次覆盖，并在成功后通过受控刷新更新未被锁定的解析配置，避免受陈旧全局锁/旧 IP 影响。
 
 `self_heal.py` 会读取 `deploy_state.json` 中的 `git_config.warnings`，对上述锁相关白名单警告码（`stale_*`、`active_*`、`resolve_update_blocked_by_lock`）做去重告警与恢复通知：首次出现时在 `latest.json` 的 `warnings` 追加一条固定文案，持续存在不重复告警；警告消失后追加一条恢复提示并清零，之后再次出现重新告警。未知警告码不会进入状态/日志；`deploy_state.json` 暂时缺失或旧版不含 `git_config` 时保持既有告警状态、不误报恢复。告警状态只保存固定警告码列表与时间戳。
 

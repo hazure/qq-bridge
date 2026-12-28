@@ -47,6 +47,14 @@ class DeployOpsTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(self.tmp.name)
+        self.home = root / "isolated-home"
+        self.home.mkdir()
+        self.home_env = mock.patch.dict(os.environ, {
+            "HOME": str(self.home),
+            "XDG_CONFIG_HOME": str(self.home / ".config"),
+        })
+        self.home_env.start()
+        self.addCleanup(self.home_env.stop)
         self.remote = root / "remote.git"
         git("init", "--bare", "-b", "production", str(self.remote))
         self.src = root / "src"
@@ -268,6 +276,58 @@ class DeployOpsTests(unittest.TestCase):
         self.assertIsNone(fresh["fetch_alert"]["alerted_at"])
         self.assertEqual(ops.restarts, [])
 
+    def test_deploy_records_sanitized_fetch_edge_metadata(self):
+        def fake_fetch(project, remote, branch, timeout, state_dir=None,
+                       diagnostics=None):
+            diagnostics.update({
+                "attempts": 2,
+                "failed_attempts": 1,
+                "configured_candidates": 1,
+                "fresh_discovery": True,
+                "cache_preserved": True,
+                "resolve_refresh": "partial",
+                "resolve_refresh_reason": "config_lock",
+                "resolve_local": "updated",
+                "resolve_global": "skipped_lock",
+                "error_kind": "timeout",
+                "raw_ip": "203.0.113.2",
+            })
+            return False, "timeout"
+
+        with mock.patch.object(deploy_mod, "fetch_branch",
+                               side_effect=fake_fetch):
+            state = self.deploy()
+        self.assertEqual(state["last_result"], "fetch_failed")
+        self.assertEqual(state["last_error"], "timeout")
+        edge = state["fetch_edge"]
+        self.assertEqual(edge["attempts"], 2)
+        self.assertEqual(edge["failed_attempts"], 1)
+        self.assertTrue(edge["fresh_discovery"])
+        self.assertTrue(edge["cache_preserved"])
+        self.assertEqual(edge["resolve_refresh"], "partial")
+        self.assertEqual(edge["resolve_refresh_reason"], "config_lock")
+        self.assertEqual(edge["resolve_global"], "skipped_lock")
+        self.assertEqual(edge["error_kind"], "timeout")
+        self.assertNotIn("raw_ip", edge)
+        state_text = (self.state_dir / "deploy_state.json").read_text(
+            encoding="utf-8")
+        history_text = (self.state_dir / "deploy_history.jsonl").read_text(
+            encoding="utf-8")
+        for text in (state_text, history_text):
+            self.assertNotIn("203.0.113.2", text)
+        history = json.loads(history_text.strip().splitlines()[-1])
+        self.assertEqual(history["fetch_edge"]["attempts"], 2)
+        cleaned = deploy_mod._sanitize_fetch_diagnostics({
+            "attempts": -1, "resolve_refresh": "unexpected",
+            "resolve_local": "updated", "error_kind": "curloptResolve=ip",
+            "resolve_global": "203.0.113.2",
+        })
+        self.assertEqual(cleaned["attempts"], 0)
+        self.assertEqual(cleaned["resolve_refresh"], "")
+        self.assertEqual(cleaned["resolve_local"], "updated")
+        self.assertEqual(cleaned["error_kind"], "")
+        self.assertEqual(cleaned["resolve_global"], "")
+
     def test_probe_github_edge_checks_git_endpoint_and_status(self):
         raw = mock.MagicMock()
         conn = mock.MagicMock()
@@ -420,23 +480,130 @@ class DeployOpsTests(unittest.TestCase):
                 return subprocess.CompletedProcess(["git"], 0, "", "")
             raise AssertionError(args)
 
+        diagnostics = {}
         with mock.patch.object(deploy_mod, "git", side_effect=fake_git), \
-             mock.patch.object(deploy_mod, "_remember_github_ip") as remember:
+             mock.patch.object(
+                deploy_mod, "refresh_resolve_config",
+                return_value={"state": "updated", "reason": "",
+                              "local_state": "updated",
+                              "global_state": "unchanged"}) as refresh:
             ok, error = deploy_mod.fetch_branch(
                 self.project, "origin", "production", 8.0,
-                state_dir=state_dir)
+                state_dir=state_dir, diagnostics=diagnostics)
         self.assertTrue(ok)
         self.assertEqual(error, "")
-        remember.assert_called_once_with(self.project, good_ip)
+        refresh.assert_called_once_with(self.project, good_ip)
         cache = json.loads(
             (state_dir / deploy_mod.EDGE_CACHE_NAME).read_text("utf-8"))
         self.assertEqual(cache["ips"], [good_ip, untried_ip])
+        self.assertEqual(diagnostics["attempts"], 2)
+        self.assertEqual(diagnostics["failed_attempts"], 1)
+        self.assertEqual(diagnostics["resolve_refresh"], "updated")
+        self.assertNotIn(dead_ip, json.dumps(diagnostics))
+        self.assertNotIn(good_ip, json.dumps(diagnostics))
 
-    def test_fetch_branch_clears_cache_when_all_edges_fail(self):
+    def test_fetch_branch_refreshes_dead_local_resolve_and_falls_back(self):
+        state_dir = Path(self.tmp.name) / "fetch-resolve-state"
+        state_dir.mkdir()
+        dead_ip, good_ip = "198.51.100.1", "203.0.113.2"
+        cache_path = state_dir / deploy_mod.EDGE_CACHE_NAME
+        cache_path.write_text(json.dumps({
+            "at": time.time(), "ips": [dead_ip, good_ip],
+        }), encoding="utf-8")
+        git("config", "--local", "http.curloptResolve",
+            f"github.com:443:{dead_ip}", cwd=self.project)
+        global_cfg = self.home / ".gitconfig"
+        global_cfg.write_text(
+            f"[http]\n\tcurloptResolve = github.com:443:{dead_ip}\n",
+            encoding="utf-8")
+
+        def fake_git(project, args, timeout=None, config=()):
+            if args[:2] == ["remote", "get-url"]:
+                return subprocess.CompletedProcess(
+                    ["git"], 0,
+                    "https://github.com/hazure/qq-bridge.git\n", "")
+            if args[0] == "fetch":
+                if config and config[0].endswith(f":{dead_ip}"):
+                    raise subprocess.TimeoutExpired(["git"], timeout)
+                self.assertEqual(
+                    config[0],
+                    f"http.curloptResolve=github.com:443:{good_ip}")
+                return subprocess.CompletedProcess(["git"], 0, "", "")
+            raise AssertionError(args)
+
+        diagnostics = {}
+        with mock.patch.object(deploy_mod, "git", side_effect=fake_git), \
+             mock.patch.object(deploy_mod, "_active_git_process",
+                               return_value=False), \
+             mock.patch.object(
+                deploy_mod, "discover_github_ips",
+                return_value=[dead_ip, good_ip]) as discover:
+            ok, error = deploy_mod.fetch_branch(
+                self.project, "origin", "production", 8.0,
+                state_dir=state_dir, diagnostics=diagnostics)
+        self.assertTrue(ok)
+        self.assertEqual(error, "")
+        self.assertTrue(all(call.kwargs.get("write_cache") is False
+                            for call in discover.call_args_list))
+        local_values = deploy_mod._read_resolve_values(
+            deploy_mod._local_git_config_path(self.project))
+        self.assertEqual(local_values, [f"github.com:443:{good_ip}"])
+        self.assertIn(f"github.com:443:{good_ip}",
+                      global_cfg.read_text(encoding="utf-8"))
+        self.assertNotIn(dead_ip, global_cfg.read_text(encoding="utf-8"))
+        cache = json.loads(cache_path.read_text(encoding="utf-8"))
+        self.assertEqual(cache["ips"], [good_ip])
+        self.assertEqual(diagnostics["resolve_refresh"], "updated")
+        self.assertEqual(diagnostics["resolve_local"], "updated")
+        self.assertEqual(diagnostics["resolve_global"], "updated")
+        self.assertEqual(diagnostics["configured_candidates"], 1)
+        self.assertNotIn(dead_ip, json.dumps(diagnostics))
+        self.assertNotIn(good_ip, json.dumps(diagnostics))
+
+    def test_refresh_resolve_config_skips_on_active_git_and_lock(self):
+        local_cfg = deploy_mod._local_git_config_path(self.project)
+        dead_ip, good_ip = "198.51.100.1", "203.0.113.2"
+        git("config", "--local", "http.curloptResolve",
+            f"github.com:443:{dead_ip}", cwd=self.project)
+        global_cfg = self.home / ".gitconfig"
+        global_cfg.write_text(
+            f"[http]\n\tcurloptResolve = github.com:443:{dead_ip}\n",
+            encoding="utf-8")
+        local_before = local_cfg.read_text(encoding="utf-8")
+        global_before = global_cfg.read_text(encoding="utf-8")
+        with mock.patch.object(deploy_mod, "_active_git_process",
+                               return_value=True):
+            skipped = deploy_mod.refresh_resolve_config(
+                self.project, good_ip)
+        self.assertEqual(skipped["state"], "skipped")
+        self.assertEqual(skipped["reason"], "active_git_process")
+        self.assertEqual(local_cfg.read_text(encoding="utf-8"), local_before)
+        self.assertEqual(global_cfg.read_text(encoding="utf-8"),
+                         global_before)
+        lock = self.home / ".gitconfig.lock"
+        lock.write_text("", encoding="utf-8")
+        with mock.patch.object(deploy_mod, "_active_git_process",
+                               return_value=False):
+            partial = deploy_mod.refresh_resolve_config(
+                self.project, good_ip)
+        self.assertEqual(partial["state"], "partial")
+        self.assertEqual(partial["reason"], "config_lock")
+        self.assertEqual(partial["local_state"], "updated")
+        self.assertEqual(partial["global_state"], "skipped_lock")
+        self.assertEqual(deploy_mod._read_resolve_values(local_cfg),
+                         [f"github.com:443:{good_ip}"])
+        self.assertEqual(global_cfg.read_text(encoding="utf-8"),
+                         global_before)
+        serialized = json.dumps(partial, ensure_ascii=False)
+        for secret in (dead_ip, good_ip, "github.com:443", str(local_cfg)):
+            self.assertNotIn(secret, serialized)
+
+    def test_fetch_branch_preserves_cache_when_all_edges_fail(self):
         state_dir = Path(self.tmp.name) / "fetch-fail-state"
         state_dir.mkdir()
         dead_ip = "198.51.100.1"
-        (state_dir / deploy_mod.EDGE_CACHE_NAME).write_text(json.dumps({
+        cache_path = state_dir / deploy_mod.EDGE_CACHE_NAME
+        cache_path.write_text(json.dumps({
             "at": time.time(), "ips": [dead_ip],
         }), encoding="utf-8")
 
@@ -447,22 +614,27 @@ class DeployOpsTests(unittest.TestCase):
                     "https://github.com/hazure/qq-bridge.git\n", "")
             raise subprocess.TimeoutExpired(["git"], timeout)
 
+        diagnostics = {}
         with mock.patch.object(deploy_mod, "git", side_effect=fake_git), \
              mock.patch.object(
                 deploy_mod, "discover_github_ips",
                 return_value=[dead_ip]) as discover:
             ok, error = deploy_mod.fetch_branch(
                 self.project, "origin", "production", 8.0,
-                state_dir=state_dir)
+                state_dir=state_dir, diagnostics=diagnostics)
         self.assertFalse(ok)
-        self.assertIn("timeout", error)
+        self.assertEqual(error, "timeout")
         self.assertTrue(discover.called)
         self.assertTrue(all(
             call.kwargs.get("repo_path") == "hazure/qq-bridge"
             for call in discover.call_args_list))
-        cache = json.loads(
-            (state_dir / deploy_mod.EDGE_CACHE_NAME).read_text("utf-8"))
-        self.assertEqual(cache["ips"], [])
+        self.assertTrue(all(call.kwargs.get("write_cache") is False
+                            for call in discover.call_args_list))
+        cache = json.loads(cache_path.read_text("utf-8"))
+        self.assertEqual(cache["ips"], [dead_ip])
+        self.assertTrue(diagnostics["cache_preserved"])
+        self.assertEqual(diagnostics["error_kind"], "timeout")
+        self.assertNotIn(dead_ip, json.dumps(diagnostics))
 
     def test_deploy_syncs_ops_runtime_and_records_digest(self):
         self.push_ops("1")
