@@ -635,6 +635,8 @@ def health_summary(latest: dict) -> str:
                 search.get("anti_bot_sources")),
             "parse_error_sources": _search_source_names(
                 search.get("parse_error_sources")),
+            "local_fault_sources": _search_source_names(
+                search.get("local_fault_sources")),
             "full_failures": _bounded_search_int("full_failures"),
             "alerted": search.get("alerted") is True,
             "trend_window_seconds": _bounded_search_int(
@@ -658,6 +660,8 @@ def health_summary(latest: dict) -> str:
                 search.get("trend_anti_bot_sources")),
             "trend_parse_error_sources": _search_source_names(
                 search.get("trend_parse_error_sources")),
+            "trend_local_fault_sources": _search_source_names(
+                search.get("trend_local_fault_sources")),
             "trend_single_source_dependency": (
                 search.get("trend_single_source_dependency") is True),
             "trend_single_provider_dependency": (
