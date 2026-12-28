@@ -83,7 +83,10 @@ SEARCH_WINDOW_SECONDS = 900
 SEARCH_TREND_WINDOW_SECONDS = 86400
 SEARCH_TREND_MAX_EVENTS = 2000
 SEARCH_SOURCE_STREAK_THRESHOLD = 3
-SEARCH_SOURCES = ("moegirl", "wikipedia", "cnbing", "baidu", "sogou", "duckduckgo")
+SEARCH_SOURCES = (
+    "moegirl", "wikipedia", "cnbing", "bing_rss", "baidu", "sogou",
+    "duckduckgo",
+)
 _SEARCH_SOURCES = frozenset(SEARCH_SOURCES)
 _SEARCH_ERROR_RE = re.compile(
     r"^(?:http_[1-5]\d\d|http_error|timeout|fake_ip_denied|allowlist|"

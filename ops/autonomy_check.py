@@ -78,7 +78,8 @@ _PROBE_CATEGORIES = (
     "timeout", "connection", "other",
 )
 _SEARCH_SOURCES = (
-    "moegirl", "wikipedia", "cnbing", "baidu", "sogou", "duckduckgo",
+    "moegirl", "wikipedia", "cnbing", "bing_rss", "baidu", "sogou",
+    "duckduckgo",
 )
 
 

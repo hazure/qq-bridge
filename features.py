@@ -902,6 +902,9 @@ ANDROID_PACKAGE_SOURCE_HOSTS = (
     "sj.qq.com", "app.mi.com", "play.google.com", "f-droid.org",
 )
 DEFAULT_ANDROID_PACKAGE_ALLOWED_HOSTS = ANDROID_PACKAGE_SOURCE_HOSTS
+# Search result pages (notably Baidu's modern card layout) can exceed the
+# generic 512 KB fetch cap; this bounded cap applies only to fixed sources.
+SEARCH_FETCH_MAX_BYTES = 2_000_000
 _KNOWN_FAKE_HOST_SOURCES = (
     frozenset(SEARCH_SOURCE_HOSTS) | frozenset(ANDROID_PACKAGE_SOURCE_HOSTS))
 UNTRUSTED_TAG_PREFIX = "[UNTRUSTED:"
@@ -3619,7 +3622,7 @@ def _search_fake_host_grants(allowed_hosts) -> frozenset:
 def _fake_host_grants_for_scope(fake_host_grants, fake_host_scope=None) -> frozenset:
     """Exact built-in source hosts allowed under Fake-IP for this call.
 
-    Default scope stays the six web_search source hosts so existing
+    Default scope stays the fixed web_search source hosts so existing
     callers cannot widen grants accidentally.  A caller may opt into
     the fixed Android store hosts explicitly; arbitrary hosts passed
     in the grant/scope arguments are still ignored.
@@ -3796,11 +3799,25 @@ _DDG_RESULT_RE = re.compile(
 _BING_RESULT_RE = re.compile(
     r'<h2[^>]*>\s*<a[^>]*href="(https?://[^"]+)"[^>]*>(.*?)</a>'
     r'(?:.*?<p[^>]*>(.*?)</p>)?', re.S)
-# Baidu: <h3 ...><a href="https://www.baidu.com/link?url=...">title</a>
+# Baidu legacy layout: <h3 ...><a href="https://www.baidu.com/link?url=...">title</a>
 _BAIDU_RESULT_RE = re.compile(
     r'<h3[^>]*>\s*<a[^>]*href="(https?://[^"]+)"[^>]*>(.*?)</a>'
     r'(?:.*?(?:class="[^"]*(?:c-abstract|content-right)[^"]*"[^>]*>'
     r'(.*?)</(?:span|div)>))?', re.S)
+# Baidu 2026 card layout: result c-container carries a direct `mu` URL; the
+# title anchor may be nested inside a wrapper under <h3>, and summary text
+# uses obfuscated class suffixes such as `summary-text_15QGa`.
+_BAIDU_CONTAINER_OPEN_RE = re.compile(
+    r"""<(?:div|article)\b[^>]*\bclass=["'][^"']*\bresult\b[^"']*
+        \bc-container\b[^"']*["'][^>]*>""", re.I | re.X)
+_BAIDU_MU_RE = re.compile(r"""\bmu\s*=\s*["']([^"']+)["']""", re.I)
+_BAIDU_H3_RE = re.compile(r"<h3\b[^>]*>(.*?)</h3>", re.I | re.S)
+_BAIDU_ANCHOR_RE = re.compile(
+    r"""<a\b[^>]*\bhref=["']([^"']+)["'][^>]*>(.*?)</a>""", re.I | re.S)
+_BAIDU_SNIPPET_RE = re.compile(
+    r"""class=["'][^"']*(?:c-abstract|summary-text_|content-right)
+        [^"']*["'][^>]*>(.*?)</(?:span|div|p)>""", re.I | re.S | re.X)
+_RSS_ITEM_RE = re.compile(r"<item\b[^>]*>(.*?)</item>", re.I | re.S)
 # Sogou: <h3 class="vr-title"><a href="/link?url=..."> or direct
 _SOGOU_RESULT_RE = re.compile(
     r'<h3[^>]*class="[^"]*vr-title[^"]*"[^>]*>\s*<a[^>]*'
@@ -3820,8 +3837,90 @@ def _clean_snippet(raw: str) -> str:
                   html.unescape(_TAG_RE.sub(" ", raw or ""))).strip()
 
 
+def _parse_baidu_containers(raw_html: str, limit: int) -> list:
+    raw = raw_html or ""
+    matches = list(_BAIDU_CONTAINER_OPEN_RE.finditer(raw))
+    out = []
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(raw)
+        block = raw[match.end():end]
+        opening = match.group(0)
+        url = ""
+        mu = _BAIDU_MU_RE.search(opening)
+        if mu:
+            url = html.unescape(mu.group(1)).strip()
+        heading = _BAIDU_H3_RE.search(block)
+        if not heading:
+            continue
+        anchor = _BAIDU_ANCHOR_RE.search(heading.group(1))
+        if anchor:
+            if not url:
+                url = html.unescape(anchor.group(1)).strip()
+            title_html = anchor.group(2)
+        else:
+            title_html = heading.group(1)
+        title = _clean_snippet(title_html)
+        snippet_match = _BAIDU_SNIPPET_RE.search(block)
+        snippet = (_clean_snippet(snippet_match.group(1))[:300]
+                   if snippet_match else "")
+        if url.startswith(("http://", "https://")) and title:
+            out.append({"title": title, "url": url,
+                        "snippet": snippet, "source": "baidu"})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def parse_baidu_results(raw_html: str, limit: int = 5) -> list:
+    parsed = _parse_baidu_containers(raw_html, limit)
+    if parsed:
+        return parsed
+    out = []
+    for match in _BAIDU_RESULT_RE.finditer(raw_html or ""):
+        url = html.unescape(match.group(1))
+        title = _clean_snippet(match.group(2))
+        snippet = _clean_snippet(match.group(3) or "")[:300]
+        if url.startswith(("http://", "https://")) and title:
+            out.append({"title": title, "url": url,
+                        "snippet": snippet, "source": "baidu"})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _rss_field(block: str, tag: str) -> str:
+    match = re.search(rf"<{tag}\b[^>]*>(.*?)</{tag}>", block, re.I | re.S)
+    if not match:
+        return ""
+    value = match.group(1).strip()
+    cdata = re.fullmatch(r"<!\[CDATA\[(.*?)\]\]>", value, re.S)
+    if cdata:
+        value = cdata.group(1)
+    return html.unescape(value)
+
+
+def parse_rss_results(raw_xml: str, source: str,
+                      limit: int = 5) -> list:
+    """Parse RSS search results (Bing RSS) into the common result shape."""
+    out = []
+    for block in _RSS_ITEM_RE.findall(str(raw_xml or "")):
+        title = _clean_snippet(_rss_field(block, "title"))
+        url = _rss_field(block, "link").strip()
+        snippet = _clean_snippet(_rss_field(block, "description"))[:300]
+        if url.startswith(("http://", "https://")) and title:
+            out.append({"title": title, "url": url,
+                        "snippet": snippet, "source": source})
+        if len(out) >= limit:
+            break
+    return out
+
+
 def parse_search_results(raw_html: str, engine: str,
                          limit: int = 5) -> list:
+    if engine == "baidu":
+        return parse_baidu_results(raw_html, limit)
+    if engine == "bing_rss":
+        return parse_rss_results(raw_html, engine, limit)
     pattern = _SEARCH_PATTERNS.get(engine, _BING_RESULT_RE)
     out = []
     for m in pattern.finditer(raw_html or ""):
@@ -3912,6 +4011,8 @@ def _search_sources(query: str) -> list:
          + wiki.format(q=q), "mediawiki", "https://zh.wikipedia.org"),
         ("cnbing", f"https://cn.bing.com/search?q={q}&setlang=zh-CN",
          "html", ""),
+        ("bing_rss", f"https://cn.bing.com/search?format=rss&q={q}",
+         "rss", ""),
         ("baidu", f"https://www.baidu.com/s?wd={q}", "html", ""),
         ("sogou", f"https://www.sogou.com/web?query={q}", "html", ""),
         ("duckduckgo", f"https://html.duckduckgo.com/html/?q={q}",
@@ -4029,7 +4130,7 @@ def web_search(query: str, *, timeout: float = 15, limit: int = 5,
                budget: float | None = None) -> str:
     """Keyless multi-source search, Chinese sources first.
 
-    Moegirl + Chinese Wikipedia APIs, cn.bing, Baidu, Sogou and
+    Moegirl + Chinese Wikipedia APIs, cn.bing, Bing RSS, Baidu, Sogou and
     DuckDuckGo are queried in parallel, merged, deduped and ranked
     by query-term relevance — a single engine's junk for obscure
     Chinese names (the 三咲泉 incident) no longer poisons the reply.
@@ -4071,6 +4172,7 @@ def web_search(query: str, *, timeout: float = 15, limit: int = 5,
                 else:
                     raw = _raw_fetch(
                         url, timeout=attempt_timeout,
+                        max_bytes=SEARCH_FETCH_MAX_BYTES,
                         allowed_hosts=allowed_hosts,
                         allow_proxy_fake_ip=allow_proxy_fake_ip is True,
                         fake_host_grants=grants)
@@ -4080,9 +4182,12 @@ def web_search(query: str, *, timeout: float = 15, limit: int = 5,
                 if attempt + 1 >= attempts:
                     return name, [], last_code
         try:
-            results = (parse_mediawiki_results(raw, name, base, per_source)
-                       if kind == "mediawiki"
-                       else parse_search_results(raw, name, per_source))
+            if kind == "mediawiki":
+                results = parse_mediawiki_results(raw, name, base, per_source)
+            elif kind == "rss":
+                results = parse_rss_results(raw, name, per_source)
+            else:
+                results = parse_search_results(raw, name, per_source)
         except Exception:
             return name, [], "parse_error"
         if not results:
