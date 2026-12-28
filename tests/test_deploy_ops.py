@@ -1658,6 +1658,88 @@ class DeployOpsTests(unittest.TestCase):
             self.assertFalse(lock.exists())
             self.assertNotIn("203.0.113.9", out.getvalue())
 
+    def test_abandoned_git_lock_auto_cleaned_after_24h_without_git(self):
+        cfg = self.home / ".gitconfig"
+        original = (
+            "[http]\n"
+            "\tcurloptResolve = github.com:443:203.0.113.9\n")
+        cfg.write_text(original, encoding="utf-8")
+        lock = self.home / ".gitconfig.lock"
+        lock.write_text("", encoding="utf-8")
+        old = time.time() - 90000
+        os.utime(lock, (old, old))
+        with mock.patch.object(deploy_mod, "_active_git_process",
+                               return_value=False):
+            state = self.deploy(FakeOps([True]))
+            second = self.deploy(FakeOps([True]))
+        self.assertEqual(state["last_result"], "baseline_synced")
+        self.assertFalse(lock.exists())
+        cleanup = state["git_config_cleanup"]
+        self.assertEqual(cleanup["state"], "cleaned")
+        self.assertEqual(cleanup["reason"], "")
+        self.assertEqual(cleanup["removed"], 1)
+        self.assertEqual(cleanup["min_age_s"], 86400)
+        warnings = state["git_config"]["warnings"]
+        self.assertNotIn("stale_global_gitconfig_lock", warnings)
+        self.assertNotIn("resolve_update_blocked_by_lock", warnings)
+        self.assertEqual(cfg.read_text(encoding="utf-8"), original)
+        state_text = (self.state_dir / "deploy_state.json").read_text(
+            encoding="utf-8")
+        history = [
+            json.loads(line) for line in
+            (self.state_dir / "deploy_history.jsonl").read_text(
+                encoding="utf-8").splitlines()
+        ]
+        self.assertIn("git_config_cleanup", history[-2])
+        for text in (json.dumps(state, ensure_ascii=False), state_text):
+            self.assertNotIn("203.0.113.9", text)
+            self.assertNotIn(str(lock), text)
+        self.assertEqual(second["git_config_cleanup"]["state"], "noop")
+        self.assertEqual(second["git_config_cleanup"]["reason"],
+                         "no_stale_lock")
+
+    def test_auto_cleanup_keeps_young_stale_lock(self):
+        cfg = self.home / ".gitconfig"
+        cfg.write_text(
+            "[http]\n\tcurloptResolve = github.com:443:203.0.113.9\n",
+            encoding="utf-8")
+        lock = self.home / ".gitconfig.lock"
+        lock.write_text("", encoding="utf-8")
+        age = time.time() - 3600
+        os.utime(lock, (age, age))
+        with mock.patch.object(deploy_mod, "_active_git_process",
+                               return_value=False):
+            state = self.deploy(FakeOps([True]))
+        self.assertTrue(lock.exists())
+        cleanup = state["git_config_cleanup"]
+        self.assertEqual(cleanup["state"], "refused")
+        self.assertEqual(cleanup["reason"], "lock_too_young")
+        self.assertEqual(cleanup["removed"], 0)
+        self.assertIn("stale_global_gitconfig_lock",
+                      state["git_config"]["warnings"])
+        self.assertIn("resolve_update_blocked_by_lock",
+                      state["git_config"]["warnings"])
+
+    def test_auto_cleanup_refuses_when_git_process_active(self):
+        cfg = self.home / ".gitconfig"
+        cfg.write_text(
+            "[http]\n\tcurloptResolve = github.com:443:203.0.113.9\n",
+            encoding="utf-8")
+        lock = self.home / ".gitconfig.lock"
+        lock.write_text("", encoding="utf-8")
+        old = time.time() - 90000
+        os.utime(lock, (old, old))
+        with mock.patch.object(deploy_mod, "_active_git_process",
+                               return_value=True):
+            state = self.deploy(FakeOps([True]))
+        self.assertTrue(lock.exists())
+        cleanup = state["git_config_cleanup"]
+        self.assertEqual(cleanup["state"], "refused")
+        self.assertEqual(cleanup["reason"], "active_git_process")
+        self.assertEqual(cleanup["removed"], 0)
+        self.assertIn("stale_global_gitconfig_lock",
+                      state["git_config"]["warnings"])
+
     def test_brief_exposes_git_config_summary(self):
         ops = Path(self.tmp.name) / "brief-ops"
         ops.mkdir()

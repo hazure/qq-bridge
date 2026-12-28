@@ -624,6 +624,11 @@ def git_config_health(project: Path, state_dir: Path | None = None,
 
 
 GIT_LOCK_CLEANUP_MIN_AGE_SECONDS = 600
+# Conservative threshold for unattended cleanup during deploy checks.  A
+# lock must survive far beyond any plausible live git invocation (24 hours)
+# with no active git process before the timer removes it; younger locks are
+# left untouched and reported as refused/lock_too_young.
+GIT_LOCK_AUTO_CLEANUP_MIN_AGE_SECONDS = 86400
 
 
 def _existing_git_lock_files(project: Path) -> list[Path]:
@@ -715,6 +720,53 @@ def cleanup_stale_git_locks(project: Path, state_dir: Path | None = None, *,
         result["state"] = "cleaned"
         result["reason"] = ""
     return result
+
+
+def maintain_stale_git_locks(project: Path, state_dir: Path | None = None,
+                             *, health: dict | None = None,
+                             now: float | None = None) -> dict:
+    """Bounded unattended cleanup for long-abandoned git config locks.
+
+    Runs during deploy checks only when the read-only health report shows a
+    stale lock, requires no active git process, and requires every lock to be
+    at least GIT_LOCK_AUTO_CLEANUP_MIN_AGE_SECONDS old (24h).  Reuses the
+    explicit cleanup safety gates and returns only fixed classifications and
+    counts (never paths, IPs or config values).
+    """
+    stamp_now = time.time() if now is None else float(now)
+    report = health if isinstance(health, dict) else git_config_health(
+        project, state_dir, now=stamp_now)
+    warnings = report.get("warnings")
+    stale = (
+        isinstance(warnings, list)
+        and any(code in warnings for code in (
+            "stale_global_gitconfig_lock",
+            "stale_local_gitconfig_lock",
+        ))
+    )
+    if not stale:
+        return {
+            "state": "noop",
+            "reason": "no_stale_lock",
+            "removed": 0,
+            "min_age_s": int(GIT_LOCK_AUTO_CLEANUP_MIN_AGE_SECONDS),
+        }
+    if report.get("git_process_active"):
+        return {
+            "state": "refused",
+            "reason": "active_git_process",
+            "removed": 0,
+            "min_age_s": int(GIT_LOCK_AUTO_CLEANUP_MIN_AGE_SECONDS),
+        }
+    cleaned = cleanup_stale_git_locks(
+        project, state_dir, now=stamp_now,
+        min_age_s=GIT_LOCK_AUTO_CLEANUP_MIN_AGE_SECONDS, confirm=True)
+    return {
+        "state": cleaned.get("state", "failed"),
+        "reason": cleaned.get("reason", ""),
+        "removed": int(cleaned.get("removed") or 0),
+        "min_age_s": int(GIT_LOCK_AUTO_CLEANUP_MIN_AGE_SECONDS),
+    }
 
 
 def git(project: Path, args: list[str], *, timeout: float = GIT_TIMEOUT,
@@ -1972,6 +2024,13 @@ def deploy_once(project: Path, *, remote: str = DEFAULT_REMOTE,
         state.update({"version": 1, "updated_at": now, "last_check_at": now})
         state["git_config"] = git_config_health(
             project, state_dir, now=now)
+        state["git_config_cleanup"] = maintain_stale_git_locks(
+            project, state_dir, health=state["git_config"], now=now)
+        if state["git_config_cleanup"].get("state") == "cleaned":
+            # Recompute immediately so reports/history reflect cleared warnings
+            # before the next fetch/refresh attempt.
+            state["git_config"] = git_config_health(
+                project, state_dir, now=now)
 
         def sync_ops() -> None:
             try:
@@ -2006,6 +2065,7 @@ def deploy_once(project: Path, *, remote: str = DEFAULT_REMOTE,
                              if isinstance(ops_sync, dict) else None),
                 "git_config_warnings": list(
                     (state.get("git_config") or {}).get("warnings") or []),
+                "git_config_cleanup": state.get("git_config_cleanup"),
                 "fetch_edge": state.get("fetch_edge"),
             })
             return state

@@ -68,7 +68,9 @@ fetch 成功后，`refresh_resolve_config()` 会检查仓库本地与全局 `htt
 python3 /home/hazure/qq-bridge/ops/deploy.py --cleanup-stale-git-locks --confirm-cleanup
 ```
 
-该命令再次运行只读自检：仅在无活跃 `git` 进程、所有锁文件年龄均不小于 600 秒时才删除锁文件，绝不改写 `gitconfig`/仓库配置；清理后复检锁已消失且阻塞警告解除，返回固定状态（`cleaned`/`noop`/`refused`/`failed`）与脱敏原因码（如 `confirmation_required`、`active_git_process`、`lock_too_young`、`delete_failed`），不输出路径、IP 或配置值。它不会由 timer 自动调用。
+该命令再次运行只读自检：仅在无活跃 `git` 进程、所有锁文件年龄均不小于 600 秒时才删除锁文件，绝不改写 `gitconfig`/仓库配置；清理后复检锁已消失且阻塞警告解除，返回固定状态（`cleaned`/`noop`/`refused`/`failed`）与脱敏原因码（如 `confirmation_required`、`active_git_process`、`lock_too_young`、`delete_failed`），不输出路径、IP 或配置值。
+
+自动部署的每次只读检查还会对**长期废弃**的 git 配置锁做有界自愈：仅当 `git_config_health()` 报告陈旧锁、当前无活跃 `git` 进程（含 `git-*` 辅助进程），且所有锁文件年龄都不小于 `GIT_LOCK_AUTO_CLEANUP_MIN_AGE_SECONDS=86400`（24 小时）时，才复用上述安全清理流程删除锁文件并立刻复检 `git_config`，随后正常 fetch 可重新刷新解析配置。年轻锁（如 1 小时）或无陈旧锁时绝不删除，仅记录 `refused/lock_too_young` 或 `noop/no_stale_lock`；活跃 git 进程存在时记录 `refused/active_git_process`。结果写入 `deploy_state.json` 和 `deploy_history.jsonl` 的 `git_config_cleanup` 字段（仅固定 `state`/`reason`/`removed`/`min_age_s`，不含路径、IP 或配置值），失败时沿用既有告警，不阻塞部署。人工 CLI 仍保持默认拒绝并要求 `--confirm-cleanup`。
 
 ## ops 运行副本自同步与漂移收敛
 
