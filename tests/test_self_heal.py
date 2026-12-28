@@ -391,6 +391,8 @@ class SearchWindowTests(unittest.TestCase):
             self.assertEqual(metrics["sources"][name]["consecutive_failures"], 0)
             self.assertEqual(metrics["sources"][name]["ok"], 0)
             self.assertEqual(metrics["sources"][name]["failed"], 0)
+            self.assertEqual(metrics["sources"][name]["anti_bot"], 0)
+            self.assertEqual(metrics["sources"][name]["parse_error"], 0)
         types = [notice["type"] for notice in notices]
         self.assertEqual(types.count("source_recovered"), len(SOURCES))
         self.assertIn("search_recovered", types)
@@ -448,12 +450,16 @@ class SearchWindowTests(unittest.TestCase):
             "calls": 4,
             "healthy_sources": [],
             "failed_sources": ["moegirl"],
+            "anti_bot_sources": [],
+            "parse_error_sources": [],
             "full_failures": 1,
             "alerted": True,
             "trend_window_seconds": 0,
             "trend_calls": 0,
             "trend_healthy_sources": [],
             "trend_degraded_sources": [],
+            "trend_anti_bot_sources": [],
+            "trend_parse_error_sources": [],
             "trend_single_source_dependency": False,
         })
         self.assertEqual(fields["插件失败窗口"], {
@@ -525,7 +531,8 @@ class SearchTrendTests(unittest.TestCase):
             ["moegirl", "wikipedia", "bing_rss", "baidu", "sogou",
              "duckduckgo"])
         self.assertEqual(metrics["trend_sources"]["wikipedia"],
-                         {"ok": 0, "failed": 1, "last_error": "timeout"})
+                         {"ok": 0, "failed": 1, "last_error": "timeout",
+                          "anti_bot": 0, "parse_error": 0})
         self.assertTrue(metrics["trend_single_source_dependency"])
         self.assertFalse(metrics["trend_truncated"])
         # Beyond the 900s window: old event pruned from window but kept in trend.
@@ -567,7 +574,8 @@ class SearchTrendTests(unittest.TestCase):
         self.assertTrue(metrics["trend_truncated"])
         self.assertEqual(metrics["trend_healthy_sources"], ["cnbing"])
         self.assertEqual(metrics["trend_sources"]["cnbing"],
-                         {"ok": 1, "failed": 1, "last_error": "other"})
+                         {"ok": 1, "failed": 1, "last_error": "other",
+                          "anti_bot": 0, "parse_error": 0})
         self.assertEqual(metrics["trend_degraded_sources"], [])
         for event in self.state["search_window"]["trend_events"]:
             self.assertEqual(set(event), {"at", "sources"})
@@ -582,6 +590,60 @@ class SearchTrendTests(unittest.TestCase):
         self.assertEqual(metrics["trend_calls"], 0)
         self.assertFalse(metrics["trend_truncated"])
 
+    def test_trend_classifies_anti_bot_and_parse_errors(self):
+        ts = BASE + 10
+        metrics, notices = self.scan(
+            _search_info(ts, _counts(baidu="error", sogou="error"), 3,
+                         reasons={"baidu": "http_302",
+                                  "sogou": "parse_error"}), ts + 1)
+        self.assertEqual(notices, [])
+        self.assertEqual(metrics["anti_bot_sources"], ["baidu"])
+        self.assertEqual(metrics["parse_error_sources"], ["sogou"])
+
+        metrics, notices = self.scan(
+            _search_info(
+                ts + 10, _counts(baidu="error", sogou="error"), 3,
+                reasons={"baidu": "anti_bot", "sogou": "parse_error"}),
+            ts + 11)
+        self.assertEqual(notices, [])
+        self.assertEqual(metrics["sources"]["baidu"]["anti_bot"], 2)
+        self.assertEqual(metrics["sources"]["sogou"]["parse_error"], 2)
+
+        metrics, notices = self.scan(
+            _search_info(
+                ts + 20, _counts(baidu=5, sogou="error"), 3,
+                reasons={"sogou": "parse_error"}), ts + 21)
+        self.assertEqual(
+            [(n["type"], n["source"]) for n in notices],
+            [("source_degraded", "sogou")])
+        self.assertEqual(metrics["alerted_sources"], ["sogou"])
+        self.assertIsNone(metrics["sources"]["baidu"]["last_error"])
+        self.assertEqual(metrics["sources"]["baidu"]["anti_bot"], 2)
+        self.assertEqual(metrics["sources"]["sogou"]["parse_error"], 3)
+        self.assertEqual(metrics["sources"]["sogou"]["last_error"],
+                         "parse_error")
+        self.assertEqual(metrics["anti_bot_sources"], ["baidu"])
+        self.assertEqual(metrics["parse_error_sources"], ["sogou"])
+        self.assertEqual(metrics["trend_sources"]["baidu"], {
+            "ok": 1, "failed": 2, "last_error": None,
+            "anti_bot": 2, "parse_error": 0})
+        self.assertEqual(metrics["trend_sources"]["sogou"], {
+            "ok": 0, "failed": 3, "last_error": "parse_error",
+            "anti_bot": 0, "parse_error": 3})
+        self.assertEqual(metrics["trend_anti_bot_sources"], ["baidu"])
+        self.assertEqual(metrics["trend_parse_error_sources"], ["sogou"])
+        self.assertNotIn("baidu", metrics["trend_degraded_sources"])
+        self.assertIn("sogou", metrics["trend_degraded_sources"])
+        self.assertEqual(
+            self.state["search_window"]["events"][-1]["sources"]["baidu"],
+            "ok")
+        self.assertEqual(
+            self.state["search_window"]["events"][0]["sources"]["baidu"],
+            "http_302")
+        self.assertEqual(
+            self.state["search_window"]["events"][1]["sources"]["baidu"],
+            "anti_bot")
+
     def test_health_summary_search_trend_whitelist(self):
         payload = {
             "status": "healthy",
@@ -594,12 +656,16 @@ class SearchTrendTests(unittest.TestCase):
                         "calls": 2,
                         "healthy_sources": ["cnbing", "evil", {"x": 1}, "cnbing"],
                         "failed_sources": ["wikipedia"],
+                        "anti_bot_sources": ["baidu", "evil", "baidu"],
+                        "parse_error_sources": ["sogou", "secret_source"],
                         "full_failures": 0,
                         "alerted": True,
                         "trend_window_seconds": "999999999",
                         "trend_calls": True,
                         "trend_healthy_sources": ["cnbing", "secret_source"],
                         "trend_degraded_sources": ["wikipedia", "secret_source"],
+                        "trend_anti_bot_sources": ["baidu", "evil"],
+                        "trend_parse_error_sources": ["sogou", "secret_source"],
                         "trend_single_source_dependency": "yes",
                     },
                 },
@@ -608,10 +674,14 @@ class SearchTrendTests(unittest.TestCase):
         fields = json.loads(autonomy_check.health_summary(payload))
         search = fields["搜索源窗口"]
         self.assertEqual(search["healthy_sources"], ["cnbing"])
+        self.assertEqual(search["anti_bot_sources"], ["baidu"])
+        self.assertEqual(search["parse_error_sources"], ["sogou"])
         self.assertEqual(search["trend_window_seconds"], 86400)
         self.assertEqual(search["trend_calls"], 0)
         self.assertEqual(search["trend_healthy_sources"], ["cnbing"])
         self.assertEqual(search["trend_degraded_sources"], ["wikipedia"])
+        self.assertEqual(search["trend_anti_bot_sources"], ["baidu"])
+        self.assertEqual(search["trend_parse_error_sources"], ["sogou"])
         self.assertFalse(search["trend_single_source_dependency"])
         summary = autonomy_check.health_summary(payload)
         self.assertNotIn("evil", summary)

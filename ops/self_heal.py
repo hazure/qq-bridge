@@ -91,8 +91,12 @@ _SEARCH_SOURCES = frozenset(SEARCH_SOURCES)
 _SEARCH_ERROR_RE = re.compile(
     r"^(?:http_[1-5]\d\d|http_error|timeout|fake_ip_denied|allowlist|"
     r"dns_resolve_failed|non_public|redirect_limit|connection_failed|"
-    r"parse_error|empty|other)$"
+    r"anti_bot|parse_error|empty|other)$"
 )
+_SEARCH_ANTI_BOT_CODES = frozenset({
+    "anti_bot", "http_302", "http_403", "http_429",
+})
+_SEARCH_PARSE_ERROR_CODES = frozenset({"parse_error"})
 _SEARCH_PAIR_RE = re.compile(
     r"(['\"])([a-z0-9_]+)\1\s*:\s*(?:(\d+)|(['\"])([a-z0-9_]+)\4)"
 )
@@ -577,7 +581,8 @@ def _update_search_window(state: dict, now: float) -> tuple[dict, list[dict]]:
         window["trend_truncated"] = False
     window["trend_events"] = trend_events
     stats = {
-        name: {"ok": 0, "failed": 0, "consecutive_failures": 0, "last_error": None}
+        name: {"ok": 0, "failed": 0, "consecutive_failures": 0,
+               "last_error": None, "anti_bot": 0, "parse_error": 0}
         for name in SEARCH_SOURCES
     }
     for name in SEARCH_SOURCES:
@@ -595,6 +600,10 @@ def _update_search_window(state: dict, now: float) -> tuple[dict, list[dict]]:
                 entry["failed"] += 1
                 entry["consecutive_failures"] += 1
                 entry["last_error"] = status
+                if status in _SEARCH_ANTI_BOT_CODES:
+                    entry["anti_bot"] += 1
+                elif status in _SEARCH_PARSE_ERROR_CODES:
+                    entry["parse_error"] += 1
     failed_sources = [
         name for name in SEARCH_SOURCES
         if stats[name]["consecutive_failures"] >= SEARCH_SOURCE_STREAK_THRESHOLD
@@ -637,7 +646,8 @@ def _update_search_window(state: dict, now: float) -> tuple[dict, list[dict]]:
         if stats[name]["ok"] > 0 and stats[name]["last_error"] is None
     ]
     trend_stats = {
-        name: {"ok": 0, "failed": 0, "last_error": None}
+        name: {"ok": 0, "failed": 0, "last_error": None,
+               "anti_bot": 0, "parse_error": 0}
         for name in SEARCH_SOURCES
     }
     for event in trend_events:
@@ -652,6 +662,10 @@ def _update_search_window(state: dict, now: float) -> tuple[dict, list[dict]]:
             else:
                 entry["failed"] += 1
                 entry["last_error"] = status
+                if status in _SEARCH_ANTI_BOT_CODES:
+                    entry["anti_bot"] += 1
+                elif status in _SEARCH_PARSE_ERROR_CODES:
+                    entry["parse_error"] += 1
     trend_healthy_sources = [
         name for name in SEARCH_SOURCES if trend_stats[name]["ok"] > 0
     ]
@@ -663,12 +677,26 @@ def _update_search_window(state: dict, now: float) -> tuple[dict, list[dict]]:
         len(trend_healthy_sources) == 1
         and bool(trend_degraded_sources)
     )
+    anti_bot_sources = [
+        name for name in SEARCH_SOURCES if stats[name]["anti_bot"] > 0
+    ]
+    parse_error_sources = [
+        name for name in SEARCH_SOURCES if stats[name]["parse_error"] > 0
+    ]
+    trend_anti_bot_sources = [
+        name for name in SEARCH_SOURCES if trend_stats[name]["anti_bot"] > 0
+    ]
+    trend_parse_error_sources = [
+        name for name in SEARCH_SOURCES if trend_stats[name]["parse_error"] > 0
+    ]
     metrics = {
         "window_seconds": SEARCH_WINDOW_SECONDS,
         "calls": len(events),
         "sources": stats,
         "healthy_sources": healthy_sources,
         "failed_sources": failed_sources,
+        "anti_bot_sources": anti_bot_sources,
+        "parse_error_sources": parse_error_sources,
         "full_failures": full_failures,
         "full_failure_active": full_active,
         "alerted_sources": list(failed_sources),
@@ -679,6 +707,8 @@ def _update_search_window(state: dict, now: float) -> tuple[dict, list[dict]]:
         "trend_sources": trend_stats,
         "trend_healthy_sources": trend_healthy_sources,
         "trend_degraded_sources": trend_degraded_sources,
+        "trend_anti_bot_sources": trend_anti_bot_sources,
+        "trend_parse_error_sources": trend_parse_error_sources,
         "trend_single_source_dependency": single_source_dependency,
         "trend_truncated": bool(window["trend_truncated"]),
     }

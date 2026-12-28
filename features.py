@@ -4028,6 +4028,18 @@ def _search_retry_limit(retries) -> int:
     return max(0, min(3, value))
 
 
+_SEARCH_CHALLENGE_RE = re.compile(
+    r"(?:百度安全验证|安全验证|人机验证|请输入验证码|完成验证|"
+    r"验证码中间页|wappass\.baidu\.com|antispider|captcha|geetest|"
+    r"verify\s+(?:you\s+are\s+)?human|unusual\s+traffic|"
+    r"cf-challenge|challenge-platform)", re.I)
+
+
+def _is_search_challenge(raw) -> bool:
+    """Detect common anti-bot verification pages without logging content."""
+    return bool(_SEARCH_CHALLENGE_RE.search(str(raw or "")))
+
+
 def _search_error_code(exc) -> str:
     """Map an exception to a fixed, log-safe code (never raw text)."""
     if isinstance(exc, urllib.error.HTTPError):
@@ -4060,6 +4072,8 @@ def _search_error_code(exc) -> str:
         return "non_public"
     if "too many redirects" in text:
         return "redirect_limit"
+    if "anti_bot" in text:
+        return "anti_bot"
     if text == "connection_failed" or "connection failed" in text:
         return "connection_failed"
     if isinstance(exc, (ConnectionError, OSError)):
@@ -4077,6 +4091,7 @@ def _search_error_label(code: str) -> str:
         "connection_failed": "连接失败",
         "http_error": "HTTP 请求失败",
         "redirect_limit": "超过重定向上限",
+        "anti_bot": "反爬/验证码拦截",
         "parse_error": "结果解析失败",
         "empty": "无结果",
         "other": "未知错误",
@@ -4191,6 +4206,8 @@ def web_search(query: str, *, timeout: float = 15, limit: int = 5,
         except Exception:
             return name, [], "parse_error"
         if not results:
+            if kind != "mediawiki" and _is_search_challenge(raw):
+                return name, [], "anti_bot"
             return name, [], "empty"
         return name, results, ""
 
