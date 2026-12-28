@@ -43,9 +43,11 @@ def _counts(**overrides):
     return counts
 
 
-def _search_info(ts, counts, returned=3, suffix=""):
+def _search_info(ts, counts, returned=3, suffix="", reasons=None):
+    reason_suffix = "" if reasons is None else f" reasons={reasons}"
     return _line(ts, "INFO",
-                 f"web_search sources={counts} returned={returned}{suffix}")
+                 f"web_search sources={counts} returned={returned}"
+                 f"{reason_suffix}{suffix}")
 
 
 def _search_failed(ts, counts, reasons):
@@ -237,6 +239,55 @@ class SearchWindowTests(unittest.TestCase):
         for event in self.state["search_window"]["events"]:
             self.assertEqual(set(event), {"at", "sources"})
             self.assertTrue(set(event["sources"]) <= set(SOURCES))
+
+    def test_info_partial_failure_preserves_fixed_reasons_and_redacts(self):
+        counts = _counts(moegirl="error", wikipedia="error", sogou="error")
+        reasons = {"moegirl": "timeout", "wikipedia": "http_503",
+                   "sogou": "SECRET_EXCEPTION_TEXT"}
+        for index in range(3):
+            ts = BASE + 10 + index * 10
+            metrics, notices = self.scan(
+                _search_info(ts, counts, 3,
+                             " query=SECRET_QUERY_XYZ", reasons=reasons),
+                ts + 1)
+            if index < 2:
+                self.assertEqual(notices, [])
+            else:
+                self.assertEqual(
+                    [(n["type"], n["source"], n["error"]) for n in notices],
+                    [("source_degraded", "moegirl", "timeout"),
+                     ("source_degraded", "wikipedia", "http_503"),
+                     ("source_degraded", "sogou", "other")])
+        self.assertEqual(metrics["calls"], 3)
+        self.assertEqual(metrics["failed_sources"],
+                         ["moegirl", "wikipedia", "sogou"])
+        self.assertEqual(metrics["sources"]["moegirl"]["last_error"], "timeout")
+        self.assertEqual(metrics["sources"]["wikipedia"]["last_error"],
+                         "http_503")
+        self.assertEqual(metrics["sources"]["sogou"]["last_error"], "other")
+        self.assertEqual(metrics["full_failures"], 0)
+        self.assertFalse(metrics["full_alerted"])
+        self.assertTrue(metrics["alerted"])
+        dumped = json.dumps(self.state, ensure_ascii=False)
+        self.assertNotIn("SECRET_QUERY_XYZ", dumped)
+        self.assertNotIn("SECRET_EXCEPTION_TEXT", dumped)
+        self.assertEqual(self.state["search_window"]["events"][-1]["sources"], {
+            "moegirl": "timeout", "wikipedia": "http_503", "sogou": "other",
+            "cnbing": "ok", "baidu": "ok", "duckduckgo": "ok"})
+
+    def test_legacy_info_without_reasons_still_maps_counts(self):
+        counts = _counts(moegirl="error", wikipedia=0)
+        for index in range(3):
+            ts = BASE + 10 + index * 10
+            metrics, notices = self.scan(
+                _search_info(ts, counts, 3), ts + 1)
+        self.assertEqual(
+            [(n["type"], n["source"], n["error"]) for n in notices],
+            [("source_degraded", "moegirl", "other"),
+             ("source_degraded", "wikipedia", "empty")])
+        self.assertEqual(metrics["sources"]["moegirl"]["last_error"], "other")
+        self.assertEqual(metrics["sources"]["wikipedia"]["last_error"], "empty")
+        self.assertEqual(metrics["full_failures"], 0)
 
     def test_failed_warning_merges_codes_and_normalizes_unknown_error(self):
         ts = BASE + 10
