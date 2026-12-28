@@ -3643,11 +3643,15 @@ class Bridge(OutboundSender):
 
     async def _recover_inbox(self) -> None:
         """After (re)connect, re-dispatch unarchived inbox records
-        still inside their passive-reply window (group 270s, c2c
-        3300s) so messages received before a disconnect still get
-        answered. Expired ones are left for the sweep to archive."""
+        still inside their passive-reply window (group and c2c windows
+        from config, defaulting to 270s and 3300s) so messages received
+        before a disconnect still get answered. Expired ones are left
+        for the sweep to archive."""
         await asyncio.sleep(2)
         now = time.time()
+        c2c_window = float(self.cfg.get("reply_window_seconds", 3300))
+        group_window = float(self.cfg.get(
+            "group_reply_window_seconds", 270))
         recovered = 0
         for path in sorted(INBOX.glob("*.json")):
             if path.name.startswith("."):
@@ -3659,6 +3663,11 @@ class Bridge(OutboundSender):
                 record = json.loads(path.read_text(encoding="utf-8"))
             except Exception:
                 continue
+            if not isinstance(record, dict):
+                logger.warning(
+                    "inbox recovery: skipping non-object record file_fp=%s",
+                    _id_digest(path.stem))
+                continue
             recall = (record.get('task_type') == 'retract_command' or record.get('recall_authorized')
                       or record.get('recall_candidate'))
             # Only existing bindings may outlive the passive reply window.
@@ -3668,7 +3677,8 @@ class Bridge(OutboundSender):
             received = _parse_iso(str(record.get("received_at", "")))
             if received is None:
                 continue
-            window = 270 if record.get("scene") == "group" else 3300
+            window = (group_window if record.get("scene") == "group"
+                      else c2c_window)
             if now - received > window:
                 continue
             if recall:
@@ -6101,14 +6111,14 @@ class Bridge(OutboundSender):
                         continue  # a reply is queued; outbox loop owns it
                     record = {}
                     try:
-                        record = json.loads(path.read_text(encoding="utf-8"))
-                        if record.get('recall_authorized') and record.get('bound_target'):
-                            continue  # only recall recovery can archive a bound command
-                        received_ts = _parse_iso(str(record.get("received_at", "")))
-                    except (json.JSONDecodeError, OSError):
-                        received_ts = None
-                    if not isinstance(record, dict):
-                        record = {}
+                        parsed = json.loads(path.read_text(encoding="utf-8"))
+                    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        record = parsed
+                    if record.get('recall_authorized') and record.get('bound_target'):
+                        continue  # only recall recovery can archive a bound command
+                    received_ts = _parse_iso(str(record.get("received_at", "")))
                     if received_ts is None:
                         try:
                             received_ts = path.stat().st_mtime
