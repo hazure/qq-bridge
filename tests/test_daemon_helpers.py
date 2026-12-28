@@ -163,6 +163,47 @@ class TestDaemonHelpers(unittest.TestCase):
                     self.assertNotIn('<qqbot', unicodedata.normalize(form, sent))
                 self.assertIn(sent, ('前后', '前qqbot-at-everyone'))
 
+    def test_user_urls_and_natural_fetch_binding(self):
+        rec = {"content_display":
+               "看看 https://example.com/a，还有 https://example.com/b. "
+               "重复 https://example.com/a"}
+        self.assertEqual(
+            daemon._user_urls(rec),
+            ["https://example.com/a", "https://example.com/b"])
+        self.assertEqual(daemon._user_urls({}), [])
+        self.assertEqual(
+            daemon._user_urls({"content_display": "https://example.com/a",
+                               "content": "https://example.com/other"}),
+            ["https://example.com/a"])
+        ok, refusal = daemon._authorize_natural_call(
+            "web_fetch", {"url": "https://example.com/a"},
+            ["https://example.com/a"])
+        self.assertTrue(ok)
+        self.assertEqual(refusal, "")
+        # Trailing punctuation in model args still matches the bound URL.
+        ok, _ = daemon._authorize_natural_call(
+            "web_fetch", {"url": " https://example.com/a. "},
+            ["https://example.com/a"])
+        self.assertTrue(ok)
+        ok, refusal = daemon._authorize_natural_call(
+            "web_fetch", {"url": "https://evil.example/x"},
+            ["https://example.com/a"])
+        self.assertFalse(ok)
+        self.assertIn("用户本轮消息", refusal)
+        for bad_args in ({}, None, {"url": 123}):
+            ok, _ = daemon._authorize_natural_call(
+                "web_fetch", bad_args, ["https://example.com/a"])
+            self.assertFalse(ok)
+        ok, refusal = daemon._authorize_natural_call(
+            "web_search", {"query": "x"}, [])
+        self.assertTrue(ok)
+        self.assertEqual(refusal, "")
+        src = (ROOT / "daemon.py").read_text(encoding="utf-8")
+        self.assertIn("user_urls=_turn_urls", src)
+        self.assertIn("_authorize_natural_call(", src)
+        self.assertIn("web_tools_ready(self.cfg)", src)
+        self.assertIn("web_fetch refused: url not from user message", src)
+
     def test_redaction_field_boundaries(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(features, '_KNOWN_SECRET_VALUES', set()):
             features.register_secret_values(['tok12345'])

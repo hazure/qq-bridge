@@ -252,6 +252,31 @@ def moderation_reminder_fallback(label: str, recalled: bool,
 # implemented abilities belong here; gate each on its config switch
 # so a disabled feature is never claimed.
 
+def web_tools_ready(cfg: dict) -> bool:
+    """True when web tools are advertised *and* actually dispatchable.
+
+    The capability list and daemon prompt must not promise web access
+    when the tool policy disables it, the allowlist is empty, the
+    legacy switch is off, or offline-safe mode blocks outbound calls.
+    Legacy configs without any tools/plugins section keep the
+    historical default-on wording.
+    """
+    cfg = cfg or {}
+    if not cfg.get("web_tools_enabled", True):
+        return False
+    if offline_safe_mode(cfg):
+        return False
+    policy = plugin_config(cfg, "web")
+    sections = [cfg.get(k) for k in ("tools", "plugins")
+                if isinstance(cfg.get(k), dict)]
+    if not policy:
+        return not sections
+    allowed = policy.get("allowFrom")
+    return (policy.get("enabled") is True
+            and isinstance(allowed, list)
+            and bool(allowed))
+
+
 def capability_prompt(cfg: dict, bot_role: str = "unknown",
                       scene: str = "group") -> str:
     """Generate the authoritative capability section from config.
@@ -297,7 +322,7 @@ def capability_prompt(cfg: dict, bot_role: str = "unknown",
         items.append(
             "你有长期记忆，能自己存、查、改、删记下的事，"
             "按openid认人不会串人")
-    if cfg.get("web_tools_enabled", True):
+    if web_tools_ready(cfg):
         items.append(
             "你能上网搜索、抓网页和按 Android 包名查固定应用商店资料"
             "（web_search/web_fetch/android_package_lookup）："
@@ -358,7 +383,7 @@ def capability_prompt(cfg: dict, bot_role: str = "unknown",
                 "调用会返回未启用；有人问图里有什么就如实说"
                 "现在还看不到，别编")
     _vision_ok = vision_tool_ready(cfg)
-    _web_ok = bool(cfg.get("web_tools_enabled", True))
+    _web_ok = web_tools_ready(cfg)
     _rumor = (
         "核实网传截图/「紧急通知」等传闻真假：先给结论"
         "「可信/存疑/无法验证」，不能只凭文字转述或没看到"
@@ -7882,18 +7907,20 @@ def tool_definitions(cfg: dict, bot_role: str = "unknown",
 
 def natural_tool_definitions(cfg: dict, bot_role: str = "unknown",
                              scene: str = "private",
-                             sender: str = "") -> list:
+                             sender: str = "",
+                             *, user_urls=None) -> list:
     """Action tools the model may call in a normal (non-/tool) reply.
 
     Deliberately narrow: local feedback may be offered naturally so a
     spoken feature request can be recorded into Problem.md; web_search
     and android_package_lookup are offered when the web plugin policy
     authorizes this sender/scene (wildcard only in group chats);
-    see_image is offered only when the vision endpoint/key and
-    plugins.vision policy are ready and the sender is authorized
-    (wildcard also group-only, explicit sender works in private too).
-    web_fetch stays explicit /tool only so the model cannot invent URLs
-    and fetch them unprompted.  Role, enabled switch, plugin policy,
+    web_fetch is offered only when the user actually wrote a URL in
+    this turn (dispatch still binds the call to those URLs so the
+    model cannot invent links); see_image is offered only when the
+    vision endpoint/key and plugins.vision policy are ready and the
+    sender is authorized (wildcard also group-only, explicit sender
+    works in private too).  Role, enabled switch, plugin policy,
     sender allowlist and argument schema are still re-checked by the
     registry gate.
     """
@@ -7924,6 +7951,9 @@ def natural_tool_definitions(cfg: dict, bot_role: str = "unknown",
                 out.append(definition)
         elif name in ("web_search", "android_package_lookup"):
             if sender_ok(web_allowed):
+                out.append(definition)
+        elif name == "web_fetch":
+            if user_urls and sender_ok(web_allowed):
                 out.append(definition)
         elif name == "see_image":
             if vision_ready and sender_ok(vision_allowed):
