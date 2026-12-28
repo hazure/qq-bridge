@@ -5398,6 +5398,35 @@ class Bridge(OutboundSender):
             "entries_sent": 0, "entries_failed": 0,
             "skipped_no_recipient": 0,
         }
+        def record_pass(*, log: bool = True) -> None:
+            """Record redacted counters for this pass; log only activity."""
+            recorder = getattr(
+                self.feedback, "record_notify_observability", None)
+            if callable(recorder):
+                recorder(stats, now=now)
+            if not log:
+                return
+            messages_count = int(stats["messages_sent"])
+            merged_messages_count = int(stats["merged_messages"])
+            merged_entries_count = int(stats["merged_entries"])
+            delayed_count = int(stats["delayed_entries"])
+            delayed_message_count = int(stats["delayed_per_message"])
+            delayed_rate_count = int(stats["delayed_rate_limit"])
+            chats_sent_count = int(stats["chats_sent"])
+            chats_failed_count = int(stats["chats_failed"])
+            entries_sent_count = int(stats["entries_sent"])
+            entries_failed_count = int(stats["entries_failed"])
+            no_recipient_count = int(stats["skipped_no_recipient"])
+            logger.info(
+                "feedback_notify summary messages=%d merged_messages=%d "
+                "merged_entries=%d delayed=%d delayed_per_message=%d "
+                "delayed_rate_limit=%d chats_sent=%d chats_failed=%d "
+                "entries_sent=%d entries_failed=%d skipped_no_recipient=%d",
+                messages_count, merged_messages_count, merged_entries_count,
+                delayed_count, delayed_message_count, delayed_rate_count,
+                chats_sent_count, chats_failed_count, entries_sent_count,
+                entries_failed_count, no_recipient_count)
+
         for entry in self.feedback.pending_feedback_notifications():
             pid = str(entry.get("id") or "")
             if not pid or pid in plans_by_pid:
@@ -5416,6 +5445,10 @@ class Bridge(OutboundSender):
             entries_by_pid[pid] = entry
             ordered_pids.append(pid)
         if not ordered_pids:
+            # Idle passes still advance run/timestamp so observability stays
+            # available (liveness) without logging every 30 seconds; a pass
+            # that skipped notifications without a recipient is activity.
+            record_pass(log=bool(stats["skipped_no_recipient"]))
             return
         buckets: dict = {}
         allowed: dict = {}
@@ -5511,30 +5544,7 @@ class Bridge(OutboundSender):
                 logger.warning(
                     "feedback notice %s failed (%s, attempt %d/%d)",
                     pid, modes[pid], attempt, max_attempts)
-        recorder = getattr(
-            self.feedback, "record_notify_observability", None)
-        if callable(recorder):
-            recorder(stats, now=now)
-        messages_count = int(stats["messages_sent"])
-        merged_messages_count = int(stats["merged_messages"])
-        merged_entries_count = int(stats["merged_entries"])
-        delayed_count = int(stats["delayed_entries"])
-        delayed_message_count = int(stats["delayed_per_message"])
-        delayed_rate_count = int(stats["delayed_rate_limit"])
-        chats_sent_count = int(stats["chats_sent"])
-        chats_failed_count = int(stats["chats_failed"])
-        entries_sent_count = int(stats["entries_sent"])
-        entries_failed_count = int(stats["entries_failed"])
-        no_recipient_count = int(stats["skipped_no_recipient"])
-        logger.info(
-            "feedback_notify summary messages=%d merged_messages=%d "
-            "merged_entries=%d delayed=%d delayed_per_message=%d "
-            "delayed_rate_limit=%d chats_sent=%d chats_failed=%d "
-            "entries_sent=%d entries_failed=%d skipped_no_recipient=%d",
-            messages_count, merged_messages_count, merged_entries_count,
-            delayed_count, delayed_message_count, delayed_rate_count,
-            chats_sent_count, chats_failed_count, entries_sent_count,
-            entries_failed_count, no_recipient_count)
+        record_pass(log=True)
 
     async def feedback_notify_loop(self) -> None:
         while True:

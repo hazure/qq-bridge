@@ -167,11 +167,65 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
             'mode': 'broadcast', 'recipients': [], 'text': 'x',
             'allow_at_user': False,
         }
-        await self.b._notify_completed_feedback()
+        with self.assertLogs(daemon.logger, level='INFO') as captured:
+            await self.b._notify_completed_feedback(now=400.0)
         self.b.feedback.release_feedback_notification.assert_called_once_with(
             'fb-abc123')
         self.b.feedback.fail_feedback_notification.assert_not_called()
         self.b.api.post_c2c_message.assert_not_awaited()
+        stats = self.b.feedback.record_notify_observability.call_args.args[0]
+        self.assertEqual(stats['skipped_no_recipient'], 1)
+        self.assertEqual(stats['messages_sent'], 0)
+        self.assertEqual(
+            self.b.feedback.record_notify_observability.call_args.kwargs,
+            {'now': 400.0})
+        summary = [
+            line for line in captured.output
+            if 'feedback_notify summary' in line]
+        self.assertTrue(summary)
+        self.assertIn('skipped_no_recipient=1', summary[0])
+        self.assertFalse(any(
+            'fb-abc123' in line for line in captured.output))
+
+    async def test_feedback_notify_idle_records_observability(self):
+        from features import FeedbackStore
+        store = self.b.feedback = FeedbackStore(daemon.STATE)
+        with patch.object(daemon.logger, 'info') as log_info:
+            await self.b._notify_completed_feedback(now=7000.0)
+        summary_calls = [
+            call for call in log_info.call_args_list
+            if call.args and 'feedback_notify summary' in str(call.args[0])]
+        self.assertEqual(summary_calls, [])
+        state_path = daemon.STATE / 'feedback_notify.json'
+        state = json.loads(state_path.read_text(encoding='utf-8'))
+        obs = state['observability']
+        self.assertEqual(obs['runs'], 1)
+        self.assertEqual(obs['updated_ts'], 7000.0)
+        self.assertTrue(obs['updated_at'].endswith('+00:00'))
+        self.assertEqual(set(obs['last'].values()), {0})
+        self.assertEqual(len(obs['last']), 11)
+        with patch.object(daemon.logger, 'info'):
+            await self.b._notify_completed_feedback(now=7030.0)
+        state2 = json.loads(state_path.read_text(encoding='utf-8'))
+        self.assertEqual(state2['observability']['runs'], 2)
+        self.assertEqual(
+            state2['observability']['updated_ts'], 7030.0)
+        self.assertEqual(set(state2['observability']['last'].values()), {0})
+        # Guardian consumer can read the idle pass as available.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            'ops_self_heal_test', Path(daemon.__file__).parent /
+            'ops' / 'self_heal.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        project = self.root / 'guardian_project'
+        (project / 'state').mkdir(parents=True)
+        (project / 'state' / 'feedback_notify.json').write_text(
+            state_path.read_text(encoding='utf-8'), encoding='utf-8')
+        metrics = module._feedback_notify_metrics(project)
+        self.assertTrue(metrics['available'])
+        self.assertEqual(metrics['runs'], 2)
+        self.assertEqual(set(metrics['last'].values()), {0})
 
     async def test_feedback_notify_failure_bounded(self):
         self.b.feedback = Mock()
