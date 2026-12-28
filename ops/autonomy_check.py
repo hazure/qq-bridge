@@ -71,6 +71,11 @@ _FEEDBACK_NOTIFY_COUNTERS = (
 )
 _FEEDBACK_NOTIFY_TS_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?\+00:00$")
+_PROBE_SOURCES = ("bot_role", "member_info")
+_PROBE_CATEGORIES = (
+    "ok", "permission_denied", "http_4xx", "http_5xx",
+    "timeout", "connection", "other",
+)
 
 
 def read_json(path: Path) -> dict:
@@ -409,6 +414,40 @@ def health_summary(latest: dict) -> str:
         except (TypeError, ValueError):
             value = 0
         feedback_counts[name] = max(0, min(value, 1_000_000))
+    probes = obs.get("probes") if isinstance(obs.get("probes"), dict) else {}
+    raw_probe_counts = (
+        probes.get("counts") if isinstance(probes.get("counts"), dict) else {}
+    )
+    probe_counts = {}
+    for source in _PROBE_SOURCES:
+        raw_source = raw_probe_counts.get(source)
+        raw_source = raw_source if isinstance(raw_source, dict) else {}
+        probe_counts[source] = {}
+        for category in _PROBE_CATEGORIES:
+            try:
+                value = int(raw_source.get(category, 0) or 0)
+            except (TypeError, ValueError):
+                value = 0
+            probe_counts[source][category] = max(0, min(value, 1_000_000))
+    raw_probe_window = (
+        probes.get("window_counts")
+        if isinstance(probes.get("window_counts"), dict) else {}
+    )
+    probe_window_counts = {}
+    for category in _PROBE_CATEGORIES:
+        try:
+            value = int(raw_probe_window.get(category, 0) or 0)
+        except (TypeError, ValueError):
+            value = 0
+        probe_window_counts[category] = max(0, min(value, 1_000_000))
+
+    def _bounded_probe_int(name: str, maximum: int = 1_000_000) -> int:
+        try:
+            value = int(probes.get(name, 0) or 0)
+        except (TypeError, ValueError):
+            value = 0
+        return max(0, min(value, maximum))
+
     fields = {
         "守护状态": str(latest.get("status") or "unknown"),
         "守护报告时间": stamp(float(latest.get("at") or 0)),
@@ -442,6 +481,15 @@ def health_summary(latest: dict) -> str:
             "updated_at": feedback_updated_at,
             "runs": feedback_runs,
             "last": feedback_counts,
+        },
+        "预期权限探测": {
+            "available": bool(probes.get("available", False)),
+            "alerted": bool(probes.get("alerted", False)),
+            "window_seconds": _bounded_probe_int("window_seconds"),
+            "threshold": _bounded_probe_int("threshold"),
+            "events": _bounded_probe_int("events"),
+            "counts": probe_counts,
+            "window_counts": probe_window_counts,
         },
         "未闭环问题": issues,
         "工单状态": {

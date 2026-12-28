@@ -73,6 +73,7 @@ import os
 import re
 import signal
 import sys
+import threading
 import time
 import traceback
 from datetime import datetime, timezone
@@ -285,6 +286,49 @@ _SDK_PAYLOAD_PATTERNS = (
 _SDK_QUIET_EXPECTED_RE = re.compile(
     r"status=403\b|\[403\]|\b11253\b|permission denied|"
     r"无接口访问权限|\bForbidden\b", re.IGNORECASE)
+
+# Process-local, fixed-schema observability counters for best-effort
+# permission probes. Only bounded integer counts leave the process; no
+# identifiers, paths, exception text or raw log lines are ever stored.
+_PROBE_SOURCES = ("bot_role", "member_info")
+_PROBE_CATEGORIES = (
+    "ok", "permission_denied", "http_4xx", "http_5xx",
+    "timeout", "connection", "other",
+)
+_PROBE_STATS_MAX = 1_000_000
+_PROBE_STATS_LOCK = threading.Lock()
+_PROBE_STATS = {
+    source: {category: 0 for category in _PROBE_CATEGORIES}
+    for source in _PROBE_SOURCES
+}
+
+
+def _record_probe_event(source: str, category: str) -> None:
+    if source not in _PROBE_STATS:
+        return
+    if category not in _PROBE_CATEGORIES:
+        category = "other"
+    with _PROBE_STATS_LOCK:
+        current = _PROBE_STATS[source][category]
+        _PROBE_STATS[source][category] = min(
+            current + 1, _PROBE_STATS_MAX)
+
+
+def probe_stats_snapshot() -> dict:
+    """Return a copy of the fixed probe counters for heartbeat export."""
+    with _PROBE_STATS_LOCK:
+        return {
+            source: dict(_PROBE_STATS[source])
+            for source in _PROBE_SOURCES
+        }
+
+
+def reset_probe_stats() -> None:
+    """Zero process-local probe counters (tests and controlled resets)."""
+    with _PROBE_STATS_LOCK:
+        for source in _PROBE_SOURCES:
+            for category in _PROBE_CATEGORIES:
+                _PROBE_STATS[source][category] = 0
 
 
 def _redact_sdk_log_text(text: str) -> str:
@@ -1164,9 +1208,14 @@ def _member_info_error_kind(exc: BaseException) -> str:
         detail = str(exc)
     except Exception:
         detail = ""
-    if "11253" in detail or "无接口访问权限" in detail:
+    lowered = detail.lower()
+    if ("11253" in detail or "无接口访问权限" in detail
+            or re.search(r"(?<!\d)403(?!\d)", detail)
+            or "permission denied" in lowered or "forbidden" in lowered):
         return "permission_denied"
-    if any(code in detail for code in ("400", "403", "404")):
+    if re.search(r"(?<!\d)5\d{2}(?!\d)", detail):
+        return "http_5xx"
+    if any(code in detail for code in ("400", "404")):
         return "http_4xx"
     return "other"
 
@@ -3439,15 +3488,18 @@ class Bridge(OutboundSender):
             role = extract_member_role(data)
             if role != "unknown":
                 store.set(group, role, source="api")
+                _record_probe_event("bot_role", "ok")
                 logger.info(
                     "bot role in group_len=%d group_fp=%s: %s (api)",
                     len(group), _id_digest(group), role)
                 return role
             store.record_failure(group, "no_member_role")
+            _record_probe_event("bot_role", "other")
         except Exception as exc:
             text = str(exc)
             code = 11253 if "11253" in text else type(exc).__name__
             store.record_failure(group, code)
+            _record_probe_event("bot_role", _member_info_error_kind(exc))
             logger.debug(
                 "bot role probe failed for group_len=%d group_fp=%s: %s",
                 len(group), _id_digest(group), type(exc).__name__)
@@ -3529,6 +3581,7 @@ class Bridge(OutboundSender):
                         entry["sender_label_clean"] = name
                 self._save_identity_registry(registry)
                 failures.pop(cache_key, None)
+                _record_probe_event("member_info", "ok")
                 logger.info(
                     "learned member name group_len=%d group_fp=%s "
                     "member_len=%d member_fp=%s",
@@ -3542,6 +3595,7 @@ class Bridge(OutboundSender):
                     failures.pop(stale_key, None)
                 failures[cache_key] = now + ttl
             error_kind = _member_info_error_kind(exc)
+            _record_probe_event("member_info", error_kind)
             logger.debug(
                 "member info lookup failed group_len=%d group_fp=%s "
                 "member_len=%d member_fp=%s error_kind=%s",
@@ -5983,6 +6037,7 @@ class Bridge(OutboundSender):
             "decision_write_latency": self._retractions.latency_stats(),
             "msg_inflight": getattr(self, "_msg_inflight", 0),
             "msg_timeouts": getattr(self, "_msg_timeouts", 0),
+            "probe_stats": probe_stats_snapshot(),
         }
 
     async def heartbeat_loop(self) -> None:

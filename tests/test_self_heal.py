@@ -1522,6 +1522,297 @@ class FeedbackNotifyObservabilityTests(unittest.TestCase):
         self.assertFalse(defaults["反馈通知观测"]["available"])
 
 
+class ProbeObservabilityTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.project = self.root / "project"
+        (self.project / "state").mkdir(parents=True)
+        self.obs_state = self.root / "ops-state"
+        self.obs_state.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def state(self):
+        return self_heal._load_state(self.obs_state / "missing.json")
+
+    @staticmethod
+    def heartbeat(counts, pid=100):
+        return {"ts": BASE, "pid": pid, "probe_stats": counts}
+
+    def test_probe_metrics_whitelists_clamps_and_defaults(self):
+        defaults = self_heal._probe_metrics(None)
+        self.assertFalse(defaults["available"])
+        self.assertEqual(set(defaults["counts"]),
+                         set(self_heal.PROBE_SOURCES))
+        for source in self_heal.PROBE_SOURCES:
+            self.assertEqual(set(defaults["counts"][source]),
+                             set(self_heal.PROBE_CATEGORIES))
+            self.assertTrue(all(
+                value == 0
+                for value in defaults["counts"][source].values()))
+        self.assertFalse(self_heal._probe_metrics(
+            {"probe_stats": "bad"})["available"])
+        metrics = self_heal._probe_metrics(self.heartbeat({
+            "bot_role": {
+                "ok": 2,
+                "permission_denied": 3,
+                "http_5xx": "bad",
+                "target": "GROUPOIDLEAK001",
+                "raw_path": "SECRET-RAW-PATH",
+            },
+            "member_info": {
+                "ok": -1,
+                "timeout": -7,
+                "permission_denied": 10 ** 9,
+                "title": "敏感标题",
+            },
+            "extra_source": {"permission_denied": 99},
+        }))
+        self.assertTrue(metrics["available"])
+        self.assertEqual(set(metrics["counts"]),
+                         set(self_heal.PROBE_SOURCES))
+        self.assertEqual(metrics["counts"]["bot_role"]["ok"], 2)
+        self.assertEqual(
+            metrics["counts"]["bot_role"]["permission_denied"], 3)
+        self.assertEqual(metrics["counts"]["bot_role"]["http_5xx"], 0)
+        self.assertEqual(metrics["counts"]["member_info"]["ok"], 0)
+        self.assertEqual(metrics["counts"]["member_info"]["timeout"], 0)
+        self.assertEqual(
+            metrics["counts"]["member_info"]["permission_denied"],
+            1_000_000)
+        dumped = json.dumps(metrics, ensure_ascii=False)
+        for leaked in ("GROUPOIDLEAK001", "SECRET-RAW-PATH",
+                       "敏感标题", "extra_source"):
+            self.assertNotIn(leaked, dumped)
+
+    def test_window_delta_alerts_once_and_recovers(self):
+        state = self.state()
+        metrics, notices = self_heal._update_probe_window(
+            state, self.heartbeat({
+                "bot_role": {"ok": 1},
+                "member_info": {},
+            }), BASE)
+        self.assertEqual(notices, [])
+        self.assertTrue(metrics["available"])
+        self.assertEqual(metrics["events"], 0)
+        self.assertFalse(metrics["alerted"])
+
+        metrics, notices = self_heal._update_probe_window(
+            state, self.heartbeat({
+                "bot_role": {"ok": 1},
+                "member_info": {"permission_denied": 4},
+            }), BASE + 30)
+        self.assertEqual(notices, [])
+        self.assertEqual(metrics["events"], 4)
+        self.assertEqual(metrics["window_counts"]["permission_denied"], 4)
+        self.assertFalse(metrics["alerted"])
+
+        heartbeat = self.heartbeat({
+            "bot_role": {"ok": 1},
+            "member_info": {"permission_denied": 5},
+        })
+        metrics, notices = self_heal._update_probe_window(
+            state, heartbeat, BASE + 60)
+        self.assertEqual([(n["type"], n["category"], n["count"],
+                           n["threshold"]) for n in notices],
+                         [("probe_frequency", "permission_denied",
+                           5, self_heal.PROBE_ALERT_THRESHOLD)])
+        self.assertTrue(metrics["alerted"])
+        self.assertEqual(metrics["window_counts"]["permission_denied"], 5)
+        # Persistent failure is deduplicated.
+        heartbeat = self.heartbeat({
+            "bot_role": {"ok": 1},
+            "member_info": {"permission_denied": 6},
+        })
+        metrics, notices = self_heal._update_probe_window(
+            state, heartbeat, BASE + 120)
+        self.assertEqual(notices, [])
+        self.assertTrue(metrics["alerted"])
+        # Window expiry emits one recovery notice.
+        metrics, notices = self_heal._update_probe_window(
+            state, heartbeat,
+            BASE + 121 + self_heal.PROBE_WINDOW_SECONDS)
+        self.assertEqual([(n["type"], n["category"]) for n in notices],
+                         [("probe_recovered", "permission_denied")])
+        self.assertFalse(metrics["alerted"])
+        self.assertEqual(metrics["window_counts"]["permission_denied"], 0)
+        # A later spike alerts again.
+        heartbeat = self.heartbeat({
+            "bot_role": {"ok": 1},
+            "member_info": {"permission_denied": 11},
+        })
+        metrics, notices = self_heal._update_probe_window(
+            state, heartbeat,
+            BASE + 120 + self_heal.PROBE_WINDOW_SECONDS + 30)
+        self.assertEqual([n["type"] for n in notices],
+                         ["probe_frequency"])
+        self.assertTrue(metrics["alerted"])
+
+    def test_pid_change_and_counter_regression_reset_baseline(self):
+        state = self.state()
+        self_heal._update_probe_window(
+            state, self.heartbeat({
+                "bot_role": {},
+                "member_info": {"permission_denied": 10},
+            }, pid=100), BASE)
+        metrics, notices = self_heal._update_probe_window(
+            state, self.heartbeat({
+                "bot_role": {},
+                "member_info": {"permission_denied": 0},
+            }, pid=101), BASE + 30)
+        self.assertEqual(notices, [])
+        self.assertEqual(metrics["events"], 0)
+        self.assertEqual(metrics["window_counts"]["permission_denied"], 0)
+        self.assertEqual(state["probe_window"]["last_pid"], 101)
+
+        self_heal._update_probe_window(
+            state, self.heartbeat({
+                "bot_role": {},
+                "member_info": {"permission_denied": 4},
+            }, pid=101), BASE + 60)
+        metrics, notices = self_heal._update_probe_window(
+            state, self.heartbeat({
+                "bot_role": {},
+                "member_info": {"permission_denied": 2},
+            }, pid=101), BASE + 90)
+        self.assertEqual(notices, [])
+        self.assertEqual(metrics["events"], 4)
+        self.assertEqual(metrics["window_counts"]["permission_denied"], 4)
+        self.assertEqual(
+            state["probe_window"]["last_totals"]["member_info"][
+                "permission_denied"], 2)
+        metrics, _ = self_heal._update_probe_window(
+            state, self.heartbeat({
+                "bot_role": {},
+                "member_info": {"permission_denied": 7},
+            }, pid=101), BASE + 120)
+        self.assertEqual(metrics["window_counts"]["permission_denied"], 9)
+
+    def test_observe_and_brief_expose_redacted_probes(self):
+        heartbeat_path = self.project / "state" / "heartbeat.json"
+
+        def write_heartbeat(member_permission):
+            heartbeat = self.heartbeat({
+                "bot_role": {
+                    "ok": 1,
+                    "target": "GROUPOIDLEAK001",
+                },
+                "member_info": {
+                    "permission_denied": member_permission,
+                    "message": "敏感消息正文",
+                },
+            }, pid=4321)
+            heartbeat["ts"] = BASE
+            heartbeat_path.write_text(
+                json.dumps(heartbeat, ensure_ascii=False),
+                encoding="utf-8")
+
+        bridge_unit = {
+            "service": "qq-bridge.service", "active": True,
+            "state": "active", "pid": 4321, "uptime_s": 1200,
+        }
+        chamber_inactive = {
+            "active": False, "state": "inactive", "pid": 0,
+        }
+
+        def units(name):
+            return bridge_unit if name == "qq-bridge.service" \
+                else chamber_inactive
+
+        write_heartbeat(0)
+        state = self.state()
+        with mock.patch.object(self_heal, "_unit", side_effect=units), \
+                mock.patch.object(
+                    self_heal, "_port_for", return_value=8000), \
+                mock.patch.object(
+                    self_heal, "_probe_http",
+                    return_value={"ok": True, "attempts": 1,
+                                  "error": ""}), \
+                mock.patch.object(
+                    self_heal, "_scan_journal",
+                    return_value={"error": 0, "retry": 0}):
+            _, observation, _ = self_heal._observe(
+                self.project, state, BASE, self.obs_state)
+            self.assertTrue(observation["probes"]["available"])
+            self.assertFalse(observation["probes"]["alerted"])
+            write_heartbeat(5)
+            _, observation, warnings = self_heal._observe(
+                self.project, state, BASE + 60, self.obs_state)
+        self.assertTrue(observation["probes"]["alerted"])
+        self.assertEqual(
+            observation["probes"]["window_counts"]["permission_denied"], 5)
+        self.assertTrue(any(
+            "预期权限探测失败告警" in warning for warning in warnings))
+        dumped = json.dumps(observation, ensure_ascii=False)
+        for leaked in ("GROUPOIDLEAK001", "敏感消息正文"):
+            self.assertNotIn(leaked, dumped)
+        fields = json.loads(autonomy_check.health_summary({
+            "status": "healthy", "observed": observation,
+        }))
+        probe_brief = fields["预期权限探测"]
+        self.assertTrue(probe_brief["available"])
+        self.assertTrue(probe_brief["alerted"])
+        self.assertEqual(probe_brief["window_seconds"], 900)
+        self.assertEqual(probe_brief["threshold"], 5)
+        self.assertEqual(probe_brief["events"], 5)
+        self.assertEqual(
+            probe_brief["counts"]["bot_role"]["ok"], 1)
+        self.assertEqual(
+            probe_brief["counts"]["member_info"]["permission_denied"], 5)
+        self.assertEqual(
+            probe_brief["window_counts"]["permission_denied"], 5)
+        summary = autonomy_check.health_summary({
+            "observed": {"probes": {
+                "available": True,
+                "alerted": True,
+                "window_seconds": -5,
+                "threshold": 10 ** 9,
+                "events": "bad",
+                "counts": {
+                    "bot_role": {
+                        "ok": 4,
+                        "permission_denied": 10 ** 9,
+                        "target": "GROUPOIDLEAK001",
+                    },
+                    "extra": {"ok": 9},
+                },
+                "window_counts": {
+                    "http_5xx": -1,
+                    "timeout": 3,
+                    "bogus": 8,
+                },
+            }},
+        })
+        parsed = json.loads(summary)
+        probe_summary = parsed["预期权限探测"]
+        self.assertEqual(probe_summary["window_seconds"], 0)
+        self.assertEqual(probe_summary["threshold"], 1_000_000)
+        self.assertEqual(probe_summary["events"], 0)
+        self.assertEqual(
+            probe_summary["counts"]["bot_role"]["ok"], 4)
+        self.assertEqual(
+            probe_summary["counts"]["bot_role"]["permission_denied"],
+            1_000_000)
+        self.assertEqual(
+            probe_summary["counts"]["member_info"]["ok"], 0)
+        self.assertEqual(probe_summary["window_counts"]["http_5xx"], 0)
+        self.assertEqual(probe_summary["window_counts"]["timeout"], 3)
+        self.assertNotIn("GROUPOIDLEAK001", summary)
+        self.assertNotIn("bogus", summary)
+        self.assertNotIn("extra", summary)
+        defaults = json.loads(autonomy_check.health_summary({}))
+        self.assertFalse(defaults["预期权限探测"]["available"])
+        self.assertFalse(defaults["预期权限探测"]["alerted"])
+        self.assertEqual(
+            set(defaults["预期权限探测"]["counts"]),
+            set(self_heal.PROBE_SOURCES))
+        self.assertEqual(
+            set(defaults["预期权限探测"]["window_counts"]),
+            set(self_heal.PROBE_CATEGORIES))
+
+
 def _vision_event(ts, stage, category):
     return _line(
         ts, "WARNING",
