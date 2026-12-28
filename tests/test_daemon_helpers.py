@@ -46,11 +46,23 @@ class TestDaemonHelpers(unittest.TestCase):
         self.assertEqual(daemon.DEFAULT_CONFIG["action_allowlist"], [])
         self.assertEqual(daemon.DEFAULT_CONFIG["web_search_retries"], 1)
         self.assertIn("web_search_retries", daemon._INT_KEYS)
-        cfg, errors = daemon.sanitize_config({"web_search_retries": 2})
+        self.assertEqual(
+            daemon.DEFAULT_CONFIG["web_search_timeout_seconds"], 8)
+        self.assertIn("web_search_timeout_seconds", daemon._INT_KEYS)
+        self.assertEqual(
+            daemon.DEFAULT_CONFIG["android_package_lookup_timeout_seconds"], 8)
+        self.assertIn("android_package_lookup_timeout_seconds",
+                      daemon._INT_KEYS)
+        cfg, errors = daemon.sanitize_config(
+            {"web_search_retries": 2, "web_search_timeout_seconds": 6})
         self.assertEqual(errors, [])
         self.assertEqual(cfg["web_search_retries"], 2)
+        self.assertEqual(cfg["web_search_timeout_seconds"], 6)
         _cfg, bad_errors = daemon.sanitize_config(
             {"web_search_retries": "2"})
+        self.assertTrue(bad_errors)
+        _cfg, bad_errors = daemon.sanitize_config(
+            {"web_search_timeout_seconds": "6"})
         self.assertTrue(bad_errors)
         self.assertEqual(
             daemon.DEFAULT_CONFIG["member_info_backoff_seconds"], 3600)

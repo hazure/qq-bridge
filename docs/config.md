@@ -348,15 +348,16 @@
 
 - 临时开放：仓库配置 `plugins.web.enabled=true`、`allowFrom=["*"]` 只在群聊对有平台身份的用户开放 `web_search` / `web_fetch` / `android_package_lookup`。群聊策略允许时模型可自然调用 `web_search` 与 `android_package_lookup`（wildcard 不适用于私聊）；`web_fetch` 仅当用户本轮消息写出了链接时才会自然提供，且派发层硬绑定到用户本轮写出的 URL（模型自造链接被拒），群聊明确发送 `/tool web_fetch {"url":"https://example.com"}` 的显式调用仍保留。普通聊天只会自然提供 `feature_feedback`、显式授权发送者的 `web_search`/`android_package_lookup`/`see_image`、用户本轮给出链接时的 `web_fetch`，以及满足 `plugins.vision` 策略和视觉配置时群聊的 `see_image`（wildcard 同样不适用于私聊），其余工具仍需 `/tool`。恢复限定账号时把 `*` 替换为具体发送者 OpenID；紧急停用设 `enabled=false`。已有部署使用共享 `config.json`，升级代码不会覆盖这份文件。
 - `web_allow_proxy_fake_ip`：缺省 `false`，当前代理环境配置显式开启。对 `web_fetch` 仍只严格匹配 `web_allowed_hosts` 具体域名（不继承父域名）；对 `web_search` 只放行 6 个固定搜索源的精确主机（`zh.moegirl.org.cn`、`zh.wikipedia.org`、`cn.bing.com`、`www.baidu.com`、`www.sogou.com`、`html.duckduckgo.com`），且这些主机必须先被 `web_search_allowed_hosts` 按正常精确/父域规则允许；对 `android_package_lookup` 只放行 4 个固定商店源的精确主机（`sj.qq.com`、`app.mi.com`、`play.google.com`、`f-droid.org`），且必须先被 `android_package_allowed_hosts` 允许；父域白名单不会放宽任意子域。仅在可信 Fake-IP 代理接管连接时开启。每次跳转和连接前复验；混合解析、字面 Fake-IP 不放行。媒体下载仍只接受公网解析。切回真实 DNS 后关闭此项。
-- `web_search_retries` = `1`：每个搜索源失败后的立即重试次数（0-3，默认 1 即最多 2 次尝试）；6 个来源并行查询，单个源失败仍会重试并保留其他成功来源。全部失败或无结果时只记录/返回固定分类的中文原因摘要（如 Fake-IP 被拒、白名单、DNS、超时、HTTP 状态），不包含查询词、URL 或原始异常文本。
-- `android_package_allowed_hosts`：Android 包名查询允许的固定来源主机白名单（默认 `sj.qq.com`、`app.mi.com`、`play.google.com`、`f-droid.org`；空列表=全部拒绝）。`android_package_lookup_retries` = `1`：每源失败重试次数（0-3，默认 1）；`android_package_lookup_max_chars` = `2500`：返回文本上限（截断带标注）。404/410/未精确匹配不重试；全部来源失败只返回固定分类摘要，不含包名、URL 或原始异常。
+- `web_search_retries` = `1`：每个搜索源失败后的立即重试次数（0-3，默认 1 即最多 2 次尝试）；6 个来源并行查询，受 `web_search_timeout_seconds` 总时间预算约束（同时不超过 `web_tool_timeout_seconds`），单个源失败仍会重试并保留其他成功来源，到点未返回的源按 `timeout` 降级且不阻塞已返回结果。全部失败或无结果时只记录/返回固定分类的中文原因摘要（如 Fake-IP 被拒、白名单、DNS、超时、HTTP 状态），不包含查询词、URL 或原始异常文本。
+- `web_search_timeout_seconds` = `8`：`web_search` 并行查询总时间预算（含重试与同一主机多地址连接；受 `web_tool_timeout_seconds` 上限约束），到点未返回的源按 `timeout` 降级。
+- `android_package_allowed_hosts`：Android 包名查询允许的固定来源主机白名单（默认 `sj.qq.com`、`app.mi.com`、`play.google.com`、`f-droid.org`；空列表=全部拒绝）。`android_package_lookup_retries` = `1`：每源失败重试次数（0-3，默认 1）；`android_package_lookup_timeout_seconds` = `8`：并行查询总时间预算（受 `web_tool_timeout_seconds` 上限约束，到点未返回来源按 `timeout` 降级）；`android_package_lookup_max_chars` = `2500`：返回文本上限（截断带标注）。404/410/未精确匹配不重试；全部来源失败只返回固定分类摘要，不含包名、URL 或原始异常。
 - 群主可 @机器人发送 `诊断 web_fetch https://example.com`。仍走插件授权，执行 GET 到响应头，返回拒绝分类、跳转次数和 HTTP 状态，不转发正文或原始 URL。不要在群里发送带凭据的地址。
 - `web_fetch_max_bytes` = `512000`
 - `web_fetch_max_chars` = `4000`
 - `web_search_max_chars` = `3000`
 - `web_search_max_results` = `5`
 - `web_tool_max_rounds` = `3`
-- `web_tool_timeout_seconds` = `15`
+- `web_tool_timeout_seconds` = `15`：单次网络请求超时，同时是 `web_search`/`android_package_lookup` 并行查询总时间预算的上限（各自默认预算见 `web_search_timeout_seconds`、`android_package_lookup_timeout_seconds`）；单次连接在多个解析地址之间共享同一超时预算，不会按地址数倍增等待。
 - `web_tools_enabled` = `true`
 
 敏感词追加 `moderation_extra_words`；群管模型 `moderation_model` 可填 HuggingFace 分类模型 id，留空只用词表+Laya。

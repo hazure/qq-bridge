@@ -4,6 +4,7 @@ import json
 import socket
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -95,6 +96,36 @@ class WebFetch(unittest.TestCase):
                 patch('socket.socket') as sock:
             self.assertIn('non-public', self.fetch())
             sock.assert_not_called()
+
+    def test_connect_deadline_shared_across_addresses(self):
+        rows = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('203.0.113.1', 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('203.0.113.2', 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('203.0.113.3', 443)),
+        ]
+        timeouts, closed = [], []
+
+        class FakeSocket:
+            def settimeout(self, value):
+                timeouts.append(value)
+
+            def connect(self, target):
+                raise socket.timeout('timed out')
+
+            def close(self):
+                closed.append(True)
+
+        with patch.object(public_transport, 'resolve', return_value=rows), \
+                patch.object(public_transport.socket, 'socket',
+                             side_effect=lambda *a, **k: FakeSocket()), \
+                patch.object(public_transport.time, 'monotonic',
+                             side_effect=[100.0, 100.0, 102.5, 103.6]):
+            with self.assertRaises(OSError):
+                public_transport.connect(('example.com', 443), 3, None)
+        self.assertEqual(len(timeouts), 2)
+        self.assertAlmostEqual(timeouts[0], 3.0)
+        self.assertAlmostEqual(timeouts[1], 0.5)
+        self.assertEqual(len(closed), 2)
 
     def test_owner_diagnostics(self):
         def diag():
@@ -291,6 +322,78 @@ class WebSearchResilience(unittest.TestCase):
         combined = out + '\n'.join(logs.output)
         self.assertNotIn('Q_SECRET', combined)
         self.assertIn('web_search failed', combined)
+
+    def test_total_budget_bounds_slow_source_and_returns_partial(self):
+        release = threading.Event()
+        bing_html = (
+            '<h2><a href="https://example.com/result">测试标题</a></h2>'
+            '<p>测试摘要</p>')
+
+        def fetch(url):
+            name = self.source_for(url)
+            if name == 'cnbing':
+                return bing_html
+            if name == 'duckduckgo':
+                release.wait(5)
+                return '<html></html>'
+            raise features.FetchError('connection_failed')
+
+        started = time.monotonic()
+        try:
+            with self.assertLogs(features.logger, 'INFO') as logs:
+                out = features.web_search(
+                    '预算测试', fetcher=fetch, retries=2, budget=0.2)
+        finally:
+            release.set()
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.5)
+        self.assertIn('测试标题', out)
+        combined = '\n'.join(logs.output)
+        self.assertIn("'duckduckgo': 'timeout'", combined)
+        self.assertIn("'cnbing': 1", combined)
+        self.assertNotIn('预算测试', combined)
+
+    def test_per_attempt_timeout_shrinks_within_budget(self):
+        seen = []
+        lock = threading.Lock()
+
+        def raw(url, timeout=15, **kwargs):
+            with lock:
+                seen.append(timeout)
+            time.sleep(0.03)
+            raise TimeoutError('slow')
+
+        one = [('cnbing', 'https://cn.bing.com/', 'html', '')]
+        with patch.object(features, '_search_sources', return_value=one), \
+                patch.object(features, '_raw_fetch', side_effect=raw), \
+                self.assertLogs(features.logger, 'WARNING'):
+            with self.assertRaises(features.FetchError) as caught:
+                features.web_search('q', retries=2, timeout=0.2,
+                                    budget=0.15)
+        self.assertIn('timeout', str(caught.exception))
+        self.assertGreaterEqual(len(seen), 2)
+        self.assertTrue(all(t <= 0.201 for t in seen))
+        self.assertGreater(seen[0], seen[-1])
+
+    def test_tool_passes_configured_lookup_budgets(self):
+        cfg = self.search_cfg(
+            web_tool_timeout_seconds=15,
+            web_search_timeout_seconds=6,
+            android_package_lookup_timeout_seconds=5,
+        )
+        with patch.object(features, 'web_search',
+                          return_value='search-ok') as search:
+            self.assertEqual(features.run_web_tool(
+                'web_search', {'query': 'q'}, cfg), 'search-ok')
+        self.assertEqual(search.call_args.kwargs['timeout'], 15.0)
+        self.assertEqual(search.call_args.kwargs['budget'], 6.0)
+        with patch.object(features, 'android_package_lookup',
+                          return_value='pkg-ok') as lookup:
+            self.assertEqual(features.run_web_tool(
+                'android_package_lookup',
+                {'package': 'com.example.demo'}, cfg), 'pkg-ok')
+        self.assertEqual(lookup.call_args.kwargs['timeout'], 15.0)
+        self.assertEqual(lookup.call_args.kwargs['budget'], 5.0)
 
     def test_empty_results_do_not_retry(self):
         counts = defaultdict(int)
@@ -496,6 +599,29 @@ class AndroidPackageLookup(unittest.TestCase):
         self.assertIn('matched=2', combined)
         for secret in ('secret.example', 'LEAK_MARKER', 'timed out'):
             self.assertNotIn(secret, combined)
+
+    def test_total_budget_bounds_slow_source(self):
+        pages = self.pages()
+        release = threading.Event()
+
+        def fetch(url):
+            host = urllib.parse.urlparse(url).hostname
+            if host == 'f-droid.org':
+                release.wait(5)
+            return pages[host]
+
+        started = time.monotonic()
+        try:
+            with self.assertLogs(features.logger, 'INFO') as logs:
+                out = features.android_package_lookup(
+                    self.PACKAGE, fetcher=fetch, retries=0, budget=0.2)
+        finally:
+            release.set()
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.5)
+        self.assertIn('[腾讯应用宝] 示例应用', out)
+        self.assertIn('F-Droid=超时[timeout]', out)
+        self.assertIn("'fdroid': 'timeout'", '\n'.join(logs.output))
 
     def test_no_match_is_not_an_error(self):
         def fetch(url):
