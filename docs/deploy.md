@@ -56,6 +56,8 @@ fetch 成功后，`refresh_resolve_config()` 会检查仓库本地与全局 `htt
 
 `self_heal.py` 会读取 `deploy_state.json` 中的 `git_config.warnings`，对上述锁相关白名单警告码（`stale_*`、`active_*`、`resolve_update_blocked_by_lock`）做去重告警与恢复通知：首次出现时在 `latest.json` 的 `warnings` 追加一条固定文案，持续存在不重复告警；警告消失后追加一条恢复提示并清零，之后再次出现重新告警。未知警告码不会进入状态/日志；`deploy_state.json` 暂时缺失或旧版不含 `git_config` 时保持既有告警状态、不误报恢复。告警状态只保存固定警告码列表与时间戳。
 
+自治巡检简报中的自动部署摘要同样按白名单精简：`last_result`/`fetch_alert.state`/`ops_sync.state`/`error_kind` 仅接受固定枚举，`recommended_action` 仅接受固定动作码，`git_config.warnings` 仅保留固定警告码并去重限幅，`deployed_sha`/`previous_sha`/`blocked_sha` 与 `ops_sync` digest 仅接受十六进制（SHA 截断为 12 位，非法为空串），计数/时间戳限幅且拒绝布尔/非法类型，`last_error`/`ops_sync.error` 去除换行并截断 160 字符；缺失或畸形字段返回固定空值/零值，不抛异常、不倒出额外字段。
+
 `self_heal.py` 每次非 dry-run 运行还会清理状态目录内超过 1 小时、文件名严格匹配已知运维状态文件前缀与数字 PID 的原子写入遗留临时文件（`.<latest.json|guardian_state.json|work_orders_index.json|evolution_state.json|dispatch_state.json|deploy_state.json>.<pid>.tmp`）；跳过当前进程、未超龄文件、符号链接、目录及任何其他文件，绝不触碰业务 state/logs。清理结果仅以固定计数字段写入报告 `tmp_cleanup`（`removed`/`kept_recent`/`kept_current`/`failed`/`error`，不含文件名或 PID）。
 
 守护状态写入默认采用“临时文件 + flush + 原子替换”，不执行阻塞式 `fsync`：状态目录位于 btrfs 且与自动部署 fetch/timer 并发时，`fsync` 可能阻塞十余秒，叠加守护查询超时后会使 systemd `TimeoutStartSec=45` 杀掉进程并留下陈旧临时文件；如需显式持久化屏障，可在守护环境设置 `QQ_BRIDGE_OPS_FSYNC=1` 恢复每次写入调用 `fsync`。非 dry-run 的持久化顺序固定为 `guardian_state.json` → `latest.json` → 追加 `history.jsonl`，确保进程被终止时不会出现报告已更新而日志偏移/趋势/告警去重状态回退导致重复计数。守护只读查询使用有界的短超时（`systemctl show`/`journalctl` 各 4 秒、本机 HTTP 探测单次 1.5 秒），查询超时或命令不可用只以固定错误码降级（如 `_unit` 返回 `state=unavailable`、`error=systemctl_timeout` 或 `systemctl_unavailable`，`_scan_journal` 返回全零计数）；修复命令超时同样收敛为有界失败记录（`rc=-1`、`proof=command_timeout` 或 `command_unavailable`），不会让整轮守护异常退出。
@@ -105,10 +107,12 @@ python3 /home/hazure/qq-bridge/ops/deploy.py --bootstrap-ops
 - 问题消失后进入 `pending_resolution`（首次健康采样写入一次状态迁移记录），连续 `3` 次健康采样未复发后转为 `resolved` 并追加一次 `event=resolved` 归档记录，后续健康采样不再重复通知；
 - 已归档工单在保留期（7 天）后从 `guardian_state.json` 清理；归档后问题再次出现会重新打开并重置确认计数；
 - 生命周期元数据存放在 `guardian_state.json` 的 `work_order_lifecycle`，同时保留旧版 `work_orders`（签名 -> 最近发出时间戳）映射，便于回滚到旧版守护时继续读取；旧版仅含时间戳的工单会自动迁移为 `open` 状态；
-- 守护报告新增 `work_order_summary`（`counts`、`unresolved`、`unresolved_signatures`、`file`），其中 `unresolved` 与 `work_orders.jsonl` 中各签名最后状态统计一致；自治巡检简报在 `工单状态` 字段展示相同脱敏摘要，并以白名单精简字段 `file`（`rotated`/`rotation_count`/`index_signatures`/`archive_present`）透出工单轮转与索引元数据，缺失时返回固定零值，不透出 `detail` 或原始路径；
+- 守护报告新增 `work_order_summary`（`counts`、`unresolved`、`unresolved_signatures`、`file`），其中 `unresolved` 与 `work_orders.jsonl` 中各签名最后状态统计一致；自治巡检简报在 `工单状态` 字段展示相同脱敏摘要，并以白名单精简字段 `file`（`rotated`/`rotation_count`/`index_signatures`/`archive_present`）透出工单轮转与索引元数据，缺失时返回固定零值，不透出 `detail` 或原始路径；`unresolved_signatures` 仅接受 `qq-bridge`/`openchamber` 服务前缀且匹配 `service:code` 字符集的签名，去重并限幅 64 个；计数与 `file` 数值限幅 `0..1_000_000`，非法/布尔/非数字回退 0，布尔字段严格 `is True`；
 - 状态只保存固定状态、严重级别、时间戳与计数，工单记录只保留脱敏的 `service`/`code`/`detail` 等既有字段，不写入原始日志行、用户标识或消息正文。
 - `work_orders.jsonl` 追加前按大小（默认 `1_000_000` 字节）或文件年龄（默认 `7` 天）轮转，将上一份事件文件原子移动到 `work_orders.jsonl.1`（只保留一份归档）；当前文件只追加本次事件，不重写归档内容。
 - 每次写入同目录下的紧凑索引 `work_orders_index.json`（0600）：仅保存 `version`、`updated_at`、`rotation_count`、`last_rotated_at` 与每个合法签名的 `status`/`event`/`at`/`severity`，不保存 `detail`、`suggested_plan`、原始日志或标识；索引缺失或损坏时从 `work_orders.jsonl.1` 与 `work_orders.jsonl` 重建最新状态。报告 `work_order_summary.file` 提供 `rotated`、`rotation_count`、`index_signatures`、`archive_present`，用于与轮转后的文件核对，`unresolved` 仍与归档+当前文件的每签名最后状态一致。
+
+守护最新脱敏摘要的通用白名单与容错口径：`issues` 仅接受 `qq-bridge`/`openchamber` 服务前缀与合法错误码并去重限幅 64 个；`warnings` 仅接受字符串或 `code` 字段，去除 `\r`/`\n` 并截断 160 字符、最多 64 条；`日志计数`/`journal计数` 仅输出固定键并限幅 `0..1_000_000`；状态/模式等枚举仅接受固定字符集，未知值回退 `unknown`；布尔字段严格 `is True`，数字字段拒绝布尔/NaN/非数字并回退 0，畸形或缺失字段不导致简报生成失败，也不透出原始日志、路径、用户标识或消息正文。
 
 ## Problem.md 完成项与 production 落地一致性
 
@@ -128,7 +132,7 @@ python3 /home/hazure/qq-bridge/ops/deploy.py --bootstrap-ops
 - 最近一次调用七个源全部失败时发出一次全源失败告警；恢复为至少一个源成功或窗口过期后发出恢复提示并清除全源告警状态。
 - 聚合指标写入守护报告 `observed.logs.web_search`（`calls`、`sources`、`healthy_sources`、`failed_sources`、`full_failures`、`full_failure_active`、`alerted_sources`、`full_alerted`、`alerted`），其中 `healthy_sources` 为窗口内至少成功一次且最近一次成功的固定源名。
 - 另维护 24 小时（`trend_window_seconds=86400`、最多保留 2000 条事件）滚动可用率趋势：`trend_calls`、`trend_sources`（每固定源 `ok/failed/last_error`）、`trend_healthy_sources`（24 小时内至少成功一次）、`trend_healthy_providers`（健康源映射到固定上游提供商并按固定顺序去重，`cnbing` 与 `bing_rss` 共用 `bing`）、`trend_degraded_sources`（失败过但从未成功）、`trend_unstable_sources`（既有成功又有失败，提示间歇反爬/超时/解析波动）、`trend_single_source_dependency`（仅剩 1 个健康源且存在降级源时提示单点依赖风险）、`trend_single_provider_dependency`（仅剩 1 个健康上游提供商且存在降级源时提示单提供商依赖风险，覆盖同主机多端点的伪冗余）。提供商维度同时给出 `trend_stable_providers`（窗口内成功且零失败）、`trend_unstable_providers`（既有成功又有失败）与 `trend_degraded_providers`（失败过但从未成功）；`trend_single_stable_provider_dependency` 在仅剩 1 个稳定提供商且存在降级或波动提供商时为真，用于把带反爬波动的提供商从“稳定冗余”中剔除。另有 `trend_truncated`（曾因容量上限丢弃未过期事件）。长期趋势在 900 秒窗口过期与守护/桥接重启后仍保留（仅存源名、固定错误码、计数与时间戳），不保存查询词、URL 或原始异常。
-- 自治巡检 JSON 简报在 `搜索源窗口` 字段中展示精简摘要（窗口 `calls`/`healthy_sources`/`failed_sources`/`anti_bot_sources`/`parse_error_sources`/`full_failures`/`alerted` + 24 小时 `trend_*` 字段，含 `trend_healthy_providers`/`trend_unstable_sources`/`trend_stable_providers`/`trend_unstable_providers`/`trend_degraded_providers`/`trend_anti_bot_sources`/`trend_parse_error_sources`/`trend_single_provider_dependency`/`trend_single_stable_provider_dependency`，仅接受固定源与提供商白名单并限幅；布尔字段严格 `is True`），便于判断是否出现单一搜索源、单一上游提供商或单一稳定提供商依赖、反爬波动与上游可达性变化。
+- 自治巡检 JSON 简报在 `搜索源窗口` 字段中展示精简摘要（窗口 `calls`/`healthy_sources`/`failed_sources`/`anti_bot_sources`/`parse_error_sources`/`full_failures`/`alerted` + 24 小时 `trend_*` 字段，含 `trend_healthy_providers`/`trend_unstable_sources`/`trend_stable_providers`/`trend_unstable_providers`/`trend_degraded_providers`/`trend_anti_bot_sources`/`trend_parse_error_sources`/`trend_single_provider_dependency`/`trend_single_stable_provider_dependency`，所有来源/提供商列表（包括 `failed_sources`、`anti_bot_sources`、`parse_error_sources`）仅接受固定白名单交集并按固定顺序去重，窗口与趋势计数均限幅 `0..1_000_000`/秒数 `0..86400`；布尔字段严格 `is True`），便于判断是否出现单一搜索源、单一上游提供商或单一稳定提供商依赖、反爬波动与上游可达性变化。
 
 ## 插件发现/加载失败事件窗口观测
 
@@ -142,7 +146,7 @@ plugin_event stage=<discover|load> category=<manifest_invalid|incompatible|impor
 
 `self_heal.py` 从新增 `daemon.log` 行解析该模板，在 900 秒滑动窗口内按固定失败分类统计次数，并将安全插件名（不合法时用 `idx-<序号>`）聚合到 `failed_plugins`。同一分类窗口内失败达到阈值（默认 3 次）只首次告警一次，持续失败不重复告警；窗口过期清零后发出恢复提示，之后再次达到阈值会重新告警。状态只保存时间戳、固定分类与白名单插件键，不保存原始日志行或异常内容。
 
-- 聚合指标写入守护报告 `observed.logs.plugins`（`window_seconds`、`events`、`categories`、`failed_plugins`、`alerted_categories`、`alerted`），自治巡检 JSON 简报在 `插件失败窗口` 字段中展示精简摘要。
+- 聚合指标写入守护报告 `observed.logs.plugins`（`window_seconds`、`events`、`categories`、`failed_plugins`、`alerted_categories`、`alerted`），自治巡检 JSON 简报在 `插件失败窗口` 字段中展示精简摘要（`events`、`categories`、`failed_plugins`、`alerted`）：`categories` 仅保留固定失败分类并限幅 `0..1_000_000`，`failed_plugins` 仅接受 `_PLUGIN_KEY_RE` 安全插件键（或 `idx-<序号>`）并去重限幅 64 个，`events` 限幅 `0..1_000_000`，`alerted` 严格 `is True`，额外字段与不安全插件名不会进入简报。
 
 ## 视觉接口失败事件窗口观测
 
@@ -154,7 +158,7 @@ vision_event stage=<call|parse> category=<http_4xx|http_5xx|timeout|invalid_json
 
 事件仅含阶段与白名单分类，不记录视觉端点 URL、`VISION_API_KEY`、用户问题文本、图片 URL、响应体或原始异常消息；未知分类归一为 `other`。`self_heal.py` 从新增 `daemon.log` 行解析该模板，在 900 秒滑动窗口内按固定分类计数。同一分类窗口内失败达到阈值（默认 3 次）只首次告警一次，持续失败不重复告警；窗口过期清零后发出恢复提示，之后再次达到阈值会重新告警。状态只保存时间戳与固定分类。
 
-- 聚合指标写入守护报告 `observed.logs.vision`（`window_seconds`、`events`、`categories`、`alerted_categories`、`alerted`），自治巡检 JSON 简报在 `视觉接口窗口` 字段中展示精简摘要（`events`、`categories`、`alerted`）。
+- 聚合指标写入守护报告 `observed.logs.vision`（`window_seconds`、`events`、`categories`、`alerted_categories`、`alerted`），自治巡检 JSON 简报在 `视觉接口窗口` 字段中展示精简摘要（`events`、`categories`、`alerted`）：`categories` 仅保留固定分类（`http_4xx`/`http_5xx`/`timeout`/`invalid_json`/`bad_structure`/`empty_result`/`low_quality`/`connection`/`other`）且计数限幅 `0..1_000_000`，`events` 同样限幅，`alerted` 严格 `is True`，未知分类与额外字段不会进入简报。
 
 ## 反馈修复通知合并/限速观测
 
