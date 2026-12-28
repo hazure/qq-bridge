@@ -11,7 +11,7 @@
 - 同标题近似去重、每小时限频；`Problem.md` 只记录脱敏摘要，不写完整 openid、原始消息或凭据
 - 特色格式：`### [ ] fb-xxxxxxxx — [P1][feature] 标题`，附状态/时间/来源/详情/理由/验收修复；修复后把 `[ ]` 改 `[x]`、状态改 `done` 并补补丁与测试结果
 - 自治巡检计划任务会优先读取 `Problem.md` 待处理条目，做针对性彻底修复
-- 修复后提醒：`Problem.md` 条目标为 `done` 后，后台会发一条简略提醒（含标题短句与反馈编号）；能找到原委人时群聊 `@` 原委人/私聊直接发，找不到原委人时广播给已知全部会话。完整会话目标只保存在私有 `state/feedback_targets.json`（0600），广播从已登记群/私聊会话与已保存反馈目标收集（不把 union id 当发送目标），已通知状态在 `state/feedback_notify.json`，日志不记目标/正文，升级时不补发历史已完成条目
+- 修复后提醒：`Problem.md` 条目标为 `done` 后，后台会发一条简略提醒（含标题短句与反馈编号）；能找到原委人时群聊 `@` 原委人/私聊直接发，找不到原委人时广播给已知全部会话。同一会话的多条提醒会合并为一条（单条最多 `feedback_notify_max_per_message` 个编号，其余下轮再发），每个会话每小时最多 `feedback_notify_max_chat_per_hour` 条，避免集中修好时刷屏。完整会话目标只保存在私有 `state/feedback_targets.json`（0600），广播从已登记群/私聊会话与已保存反馈目标收集（不把 union id 当发送目标），已通知状态与哈希限速记录在 `state/feedback_notify.json`（不含原始会话目标），日志不记目标/正文，升级时不补发历史已完成条目
 - 不是实时直达：机器人不承诺马上完成，不编造已修好；连接器 API（`GET /api/feedback`、`POST /api/feedback/ack`）仍可读写 `state/feedback.jsonl`
 
 ## api_issue_log（API 哪里坏了 → 官方）

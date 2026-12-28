@@ -131,8 +131,10 @@
 - `feedback_notify_enabled` = `true`
 - `feedback_notify_interval_seconds` = `30`
 - `feedback_notify_max_attempts` = `3`
+- `feedback_notify_max_per_message` = `3`
+- `feedback_notify_max_chat_per_hour` = `3`
 - `Problem.md`（本地工作区根目录，默认是 `state/` 的上级目录；无额外路径配置项）：由 `feature_feedback` 追加，包含编号、优先级、kind、标题、来源短码、详情、理由与验收/修复状态；自治巡检任务读取待处理条目，修复后标 `[x]` + `done` 并写补丁/测试结果。自然调用需要 `plugins.feedback.enabled=true` 且 `allowFrom` 包含 `*` 或发送者 OpenID。
-- 修复通知：后台约每 `feedback_notify_interval_seconds` 秒扫描 `Problem.md` 中状态 `done` 的条目，未通知过的新完成条目会发一条简短提醒。能定位原委人（私有 `state/feedback_targets.json`，0600，仅本地保存完整会话目标，不写日志/Problem.md/队列）则群聊 `@` 原委人、私聊直接私信；找不到原委人则广播给已登记的已知会话（`identities.json` 的群/私聊登记 + `last_group.json` + 已保存反馈目标；不把 union id 当发送目标）。发送失败最多重试 `feedback_notify_max_attempts` 次，已通知/失败状态记在私有 `state/feedback_notify.json`；升级时已有 `done` 条目只做基线，不补发历史通知。
+- 修复通知：后台约每 `feedback_notify_interval_seconds` 秒扫描 `Problem.md` 中状态 `done` 的条目，未通知过的新完成条目会发一条简短提醒。能定位原委人（私有 `state/feedback_targets.json`，0600，仅本地保存完整会话目标，不写日志/Problem.md/队列）则群聊 `@` 原委人、私聊直接私信；找不到原委人则广播给已登记的已知会话（`identities.json` 的群/私聊登记 + `last_group.json` + 已保存反馈目标；不把 union id 当发送目标）。同一会话待发的多条提醒合并为一条（单条最多 `feedback_notify_max_per_message` 个编号，其余留到下一轮），每个会话每小时最多发 `feedback_notify_max_chat_per_hour` 条（`0` 关闭上限）；发送失败最多重试 `feedback_notify_max_attempts` 次。已通知/失败状态与按会话的哈希限速记录记在私有 `state/feedback_notify.json`（不保存原始会话目标）；升级时已有 `done` 条目只做基线，不补发历史通知。
 
 ### gateway_*
 
