@@ -1530,6 +1530,88 @@ def test_capability():
           and "命中直接撤回" not in readme)
 
 
+def test_web_tool_readiness_and_fetch_binding():
+    print("== web tool readiness gating and user-url fetch binding ==")
+    from features import (web_tools_ready, natural_tool_definitions,
+                          capability_prompt)
+    base = {"feedback_tool_enabled": False,
+            "web_tools_enabled": True,
+            "plugins": {"web": {"enabled": True, "allowFrom": ["*"]}}}
+    check("web tools ready with enabled non-empty policy",
+          web_tools_ready(base) is True)
+    check("web tools readiness legacy empty cfg default on",
+          web_tools_ready({}) is True)
+    check("web tools not ready when legacy switch off",
+          web_tools_ready({"web_tools_enabled": False}) is False)
+    check("web tools not ready when plugins empty",
+          web_tools_ready({"plugins": {}}) is False)
+    check("web tools not ready when policy disabled",
+          web_tools_ready({"plugins": {"web": {
+              "enabled": False, "allowFrom": ["*"]}}}) is False)
+    check("web tools not ready when allowFrom empty",
+          web_tools_ready({"plugins": {"web": {
+              "enabled": True, "allowFrom": []}}}) is False)
+    offline = dict(base, offline_safe=True)
+    check("web tools not ready offline_safe",
+          web_tools_ready(offline) is False)
+    for label, cfg in (
+            ("offline", offline),
+            ("empty policy", {"plugins": {}}),
+            ("switch off", dict(base, web_tools_enabled=False)),
+            ("policy disabled", {"plugins": {"web": {
+                "enabled": False, "allowFrom": ["*"]}}})):
+        cap = capability_prompt(cfg)
+        check(f"capability hides web claims ({label})",
+              "web_search/web_fetch" not in cap
+              and "android_package_lookup" not in cap
+              and "能上网" not in cap)
+    cap_ready = capability_prompt(base)
+    check("capability claims web when ready",
+          "web_search/web_fetch" in cap_ready
+          and "android_package_lookup" in cap_ready)
+
+    def names(cfg, scene="group", sender="any-user", user_urls=None):
+        return {d["function"]["name"]
+                for d in natural_tool_definitions(
+                    cfg, "member", scene, sender, user_urls=user_urls)}
+
+    check("natural web_fetch hidden without user urls",
+          "web_fetch" not in names(base))
+    with_url = names(base, user_urls=["https://example.com/a"])
+    check("natural web_fetch offered with user url",
+          "web_fetch" in with_url and "web_search" in with_url)
+    check("natural web_fetch offered stays group-only wildcard",
+          "web_fetch" not in names(
+              base, "private", "any-user",
+              user_urls=["https://example.com/a"]))
+    explicit = {"web_tools_enabled": True,
+                "plugins": {"web": {
+                    "enabled": True, "allowFrom": ["allowed"]}}}
+    check("natural web_fetch explicit sender private allowed",
+          "web_fetch" in names(
+              explicit, "private", "allowed",
+              user_urls=["https://example.com/a"])
+          and "web_fetch" not in names(
+              explicit, "private", "denied",
+              user_urls=["https://example.com/a"]))
+    check("natural web_fetch hidden when web policy disabled",
+          "web_fetch" not in names(
+              {"web_tools_enabled": True,
+               "offline_safe": True,
+               "plugins": {"web": {"enabled": True,
+                                   "allowFrom": ["*"]}}},
+              user_urls=["https://example.com/a"]))
+    root = Path(__file__).resolve().parent.parent
+    daemon_src = (root / "daemon.py").read_text(encoding="utf-8")
+    check("daemon prompt gated on web readiness",
+          "web_tools_ready(self.cfg)" in daemon_src)
+    check("daemon wires user-url bound natural web_fetch",
+          "user_urls=_turn_urls" in daemon_src
+          and "_authorize_natural_call(" in daemon_src
+          and "web_fetch refused: url not from user message"
+          in daemon_src)
+
+
 def test_markdown_and_cache():
     # fb-487967f4: strong formatting triggers, idle chat does not.
     for md in ("## 结论\n正文", "这是**重点**啊",
@@ -4359,6 +4441,7 @@ def main():
     test_daemon_wiring()
     test_decision()
     test_capability()
+    test_web_tool_readiness_and_fetch_binding()
     test_markdown_and_cache()
     test_tool_registry()
     print(f"\nALL {PASS} CHECKS PASSED")

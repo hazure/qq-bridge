@@ -125,7 +125,7 @@ from features import (
     strip_null_leak, parse_dsml_tool_calls, strip_tool_markup,
     parse_unsilence_command, run_tool, tool_definitions,
     natural_tool_definitions, diagnose_web_fetch,
-    vision_tool_ready,
+    vision_tool_ready, web_tools_ready,
     safe_exception_summary,
     log_exception_summary,
     _write_json_atomic, read_queue_json,
@@ -1202,6 +1202,41 @@ def _strip_annotations(text: str) -> str:
         "", text)
     text = _ANNOTATION_RE.sub("", text)
     return text
+
+
+_URL_RE = re.compile(r'https?://[^\s<>「」【】，。！？、]+', re.I)
+
+
+def _user_urls(record) -> list:
+    """URLs the user actually wrote in this turn (never model-invented)."""
+    record = record or {}
+    text = str(record.get("content_display")
+               or record.get("content") or "")
+    urls = []
+    for raw in _URL_RE.findall(text):
+        url = raw.rstrip('.,!?；;')
+        if url and url not in urls:
+            urls.append(url)
+    return urls
+
+
+def _authorize_natural_call(name: str, args, user_urls) -> tuple:
+    """Check a model-chosen natural tool call before dispatch.
+
+    Returns ``(ok, refusal_text)``.  Natural ``web_fetch`` may only
+    read a URL the user wrote in this turn; ``/tool`` explicit calls
+    keep their own approval path.  Other natural tools are already
+    bounded by ``_natural_names`` and the registry gate.
+    """
+    if name != "web_fetch":
+        return True, ""
+    want = args.get("url") if isinstance(args, dict) else None
+    allowed = {str(u).strip().rstrip('.,!?；;')
+               for u in (user_urls or []) if u}
+    if (not isinstance(want, str)
+            or want.strip().rstrip('.,!?；;') not in allowed):
+        return False, "工具调用失败：web_fetch 只能读取用户本轮消息里给出的链接。"
+    return True, ""
 
 
 def _fmt_uptime(seconds: float) -> str:
@@ -2973,7 +3008,7 @@ class Bridge(OutboundSender):
         # Web lookup bias: before the [记住 early return so a
         # preserved live config gains it too; skipped only when the
         # configured prompt already carries the strong wording.
-        if self.cfg.get("web_tools_enabled", True) \
+        if web_tools_ready(self.cfg) \
                 and "不凭印象编" not in system:
             parts.append(
                 "你能上网：web_fetch相当于无头浏览器，你自己决定去"
@@ -4473,9 +4508,11 @@ class Bridge(OutboundSender):
                     _tools = [d for d in _definitions
                               if d['function']['name'] == _approval[0]] or None
                 else:
+                    _turn_urls = _user_urls(record)
                     _natural_defs = natural_tool_definitions(
                         self.cfg, _bot_role_tools, _scene_tools,
-                        str(record.get("user_openid") or ""))
+                        str(record.get("user_openid") or ""),
+                        user_urls=_turn_urls)
                     _tools = _natural_defs or None
                     _natural_names = {
                         d['function']['name'] for d in _natural_defs}
@@ -4762,6 +4799,18 @@ class Bridge(OutboundSender):
                             # The tool was offered to the model this turn;
                             # the registry still re-checks enabled/policy,
                             # sender allowlist and argument schema.
+                            # natural web_fetch binds to user-written URLs.
+                            _nat_ok, _nat_refusal = _authorize_natural_call(
+                                _call_name, _args, _user_urls(record))
+                            if not _nat_ok:
+                                logger.warning(
+                                    'web_fetch refused: url not from user message')
+                                messages.append({
+                                    "role": "tool",
+                                    "tool_call_id": _call.get("id") or "",
+                                    "content": _nat_refusal,
+                                })
+                                continue
                             _grant = (_call_name, _args)
                         logger.info('tool dispatch: explicit_request=%s', bool(_grant))
                         _result = await asyncio.to_thread(
