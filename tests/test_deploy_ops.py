@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Offline tests for ops/deploy.py using temporary git repositories."""
+import base64
+import datetime
 import io
 import json
 import os
@@ -8,6 +10,8 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.error
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -41,6 +45,23 @@ class FakeOps:
         if not self.health:
             return False
         return bool(self.health.pop(0) if len(self.health) > 1 else self.health[0])
+
+
+class FakeApiResponse:
+    def __init__(self, payload, status=200):
+        self._data = json.dumps(payload).encode("utf-8")
+        self.status = status
+
+    def read(self, limit=-1):
+        if limit is None or limit < 0:
+            return self._data
+        return self._data[:limit]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
 
 
 class DeployOpsTests(unittest.TestCase):
@@ -115,6 +136,174 @@ class DeployOpsTests(unittest.TestCase):
             state_dir=self.state_dir, ops=ops or FakeOps(),
             fetch_timeout=20, poll_seconds=0.01, wait_seconds=1,
             ops_install_dir=self.ops_dir)
+
+    def _git_bytes(self, *args, cwd=None):
+        proc = subprocess.run(
+            ["git", *args], cwd=str(cwd or self.src),
+            capture_output=True, check=False)
+        if proc.returncode != 0:
+            raise AssertionError(proc.stderr.decode("utf-8", "replace"))
+        return proc.stdout
+
+    def _set_github_remote(self):
+        git("remote", "set-url", "origin",
+            "https://github.com/hazure/qq-bridge.git", cwd=self.project)
+
+    @staticmethod
+    def _timeout_fetch(project, remote, branch, timeout, state_dir=None,
+                       diagnostics=None):
+        if isinstance(diagnostics, dict):
+            diagnostics.update({
+                "attempts": 1,
+                "failed_attempts": 1,
+                "configured_candidates": 1,
+                "error_kind": "timeout",
+            })
+        return False, "timeout"
+
+    def _prime_fetch_failures(self, count):
+        states = []
+        with mock.patch.object(deploy_mod, "fetch_branch",
+                               side_effect=self._timeout_fetch):
+            for _ in range(count):
+                states.append(self.deploy(FakeOps([True])))
+        return states
+
+    def _identity_json(self, line_bytes):
+        text = line_bytes.decode("utf-8")
+        _role, rest = text.split(" ", 1)
+        name_part, rest = rest.split("<", 1)
+        email, date_part = rest.split(">", 1)
+        stamp, tz = date_part.strip().split()
+        sign = 1 if tz[0] == "+" else -1
+        hours = int(tz[1:3])
+        minutes = int(tz[3:5])
+        offset = datetime.timedelta(
+            seconds=sign * (hours * 3600 + minutes * 60))
+        moment = datetime.datetime.fromtimestamp(
+            int(stamp), tz=datetime.timezone(offset))
+        return {
+            "name": name_part.strip(),
+            "email": email.strip(),
+            "date": moment.isoformat(timespec="seconds"),
+        }
+
+    def _api_payloads(self, base, target, signed=None):
+        signed = signed or {}
+        payloads = {
+            "/repos/hazure/qq-bridge/git/ref/heads/production": {
+                "ref": "refs/heads/production",
+                "object": {"sha": target, "type": "commit"},
+            },
+        }
+        added_trees = set()
+
+        def add_tree(tree_sha):
+            if tree_sha in added_trees:
+                return
+            added_trees.add(tree_sha)
+            raw_entries = self._git_bytes("ls-tree", "-z", tree_sha)
+            entries = []
+            for item in raw_entries.split(b"\0"):
+                if not item:
+                    continue
+                meta, name = item.split(b"\t", 1)
+                mode, kind, obj_sha = meta.decode("ascii").split()
+                entries.append({
+                    "path": name.decode("utf-8"),
+                    "mode": mode,
+                    "type": kind,
+                    "sha": obj_sha,
+                })
+                if kind == "tree":
+                    add_tree(obj_sha)
+                elif kind == "blob":
+                    blob = self._git_bytes("cat-file", "blob", obj_sha)
+                    payloads[
+                        f"/repos/hazure/qq-bridge/git/blobs/{obj_sha}"] = {
+                        "sha": obj_sha,
+                        "encoding": "base64",
+                        "content": base64.b64encode(blob).decode("ascii"),
+                        "size": len(blob),
+                    }
+            payloads[f"/repos/hazure/qq-bridge/git/trees/{tree_sha}"] = {
+                "sha": tree_sha,
+                "tree": entries,
+                "truncated": False,
+            }
+
+        def add_commit(sha):
+            raw = self._git_bytes("cat-file", "commit", sha)
+            header_block, _sep, message = raw.partition(b"\n\n")
+            filtered = []
+            skip_continuation = False
+            for line in header_block.split(b"\n"):
+                if line.startswith(b"gpgsig "):
+                    skip_continuation = True
+                    continue
+                if skip_continuation and line.startswith(b" "):
+                    continue
+                skip_continuation = False
+                filtered.append(line)
+            tree_sha = ""
+            parents = []
+            author_line = b""
+            committer_line = b""
+            for line in filtered:
+                if line.startswith(b"tree "):
+                    tree_sha = line[5:].decode("ascii")
+                elif line.startswith(b"parent "):
+                    parents.append(line[7:].decode("ascii"))
+                elif line.startswith(b"author "):
+                    author_line = line
+                elif line.startswith(b"committer "):
+                    committer_line = line
+            add_tree(tree_sha)
+            payload = {
+                "sha": sha,
+                "tree": {"sha": tree_sha},
+                "parents": [{"sha": parent} for parent in parents],
+                "author": self._identity_json(author_line),
+                "committer": self._identity_json(committer_line),
+                "message": message.decode("utf-8"),
+                "verification": {"verified": False},
+            }
+            if sha in signed:
+                payload["verification"] = {
+                    "verified": True,
+                    "payload": (
+                        b"\n".join(filtered) + b"\n\n" + message
+                    ).decode("utf-8"),
+                    "signature": signed[sha],
+                }
+            payloads[
+                f"/repos/hazure/qq-bridge/git/commits/{sha}"] = payload
+
+        if target != base:
+            revs = self._git_bytes(
+                "rev-list", "--reverse", f"{base}..{target}").decode().split()
+            payloads[
+                f"/repos/hazure/qq-bridge/compare/{base}...{target}"] = {
+                "status": "ahead",
+                "base_commit": {"sha": base},
+                "merge_base_commit": {"sha": base},
+                "total_commits": len(revs),
+                "commits": [{"sha": sha} for sha in revs],
+            }
+            for sha in revs:
+                add_commit(sha)
+        return payloads
+
+    @staticmethod
+    def _api_urlopen(payloads, calls):
+        def fake_urlopen(request, timeout=None):
+            url = request.full_url
+            calls.append(url)
+            path = urllib.parse.urlsplit(url).path
+            if path not in payloads:
+                raise AssertionError(f"unexpected API path: {path}")
+            return FakeApiResponse(payloads[path])
+        return fake_urlopen
 
     def test_initial_baseline_sync_does_not_restart(self):
         ops = FakeOps([True])
@@ -327,6 +516,275 @@ class DeployOpsTests(unittest.TestCase):
         self.assertEqual(cleaned["resolve_local"], "updated")
         self.assertEqual(cleaned["error_kind"], "")
         self.assertEqual(cleaned["resolve_global"], "")
+
+    def test_api_fallback_only_triggers_at_threshold_and_deploys(self):
+        self.deploy(FakeOps([True]))
+        old_sha = self.head()
+        self.push_change(content="v = 2\n")
+        (self.src / "sub").mkdir(exist_ok=True)
+        (self.src / "sub" / "note.txt").write_text(
+            "nested-content\n", encoding="utf-8")
+        git("add", "sub/note.txt", cwd=self.src)
+        git("commit", "-m", "add nested note", cwd=self.src)
+        git("push", "origin", "production", cwd=self.src)
+        target = self.head(self.src)
+        self._set_github_remote()
+        payloads = self._api_payloads(old_sha, target)
+        calls = []
+        env = {"GH_TOKEN": "test-secret-token-value"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(
+                deploy_mod, "fetch_branch",
+                side_effect=self._timeout_fetch), mock.patch.object(
+                deploy_mod.urllib.request, "urlopen",
+                side_effect=self._api_urlopen(payloads, calls)):
+            first = self.deploy(FakeOps([True]))
+            second = self.deploy(FakeOps([True]))
+            self.assertEqual(first["last_result"], "fetch_failed")
+            self.assertEqual(second["last_result"], "fetch_failed")
+            self.assertEqual(calls, [])
+            self.assertFalse(first["fetch_edge"]["api_fallback_used"])
+            self.assertEqual(first["fetch_edge"]["api_requests"], 0)
+            self.assertEqual(self.head(), old_sha)
+            ops = FakeOps([True])
+            third = self.deploy(ops)
+        self.assertEqual(third["last_result"], "deployed")
+        self.assertEqual(third["deployed_sha"], target)
+        self.assertEqual(self.head(), target)
+        self.assertEqual((self.project / "app.py").read_text(), "v = 2\n")
+        self.assertEqual(
+            (self.project / "sub" / "note.txt").read_text(),
+            "nested-content\n")
+        self.assertEqual(len(ops.restarts), 1)
+        self.assertEqual(third["consecutive_fetch_failures"], 0)
+        self.assertEqual(third["fetch_alert"]["state"], "recovered")
+        self.assertEqual(third["fetch_alert"]["recovered_from"], 2)
+        edge = third["fetch_edge"]
+        self.assertTrue(edge["api_fallback_used"])
+        self.assertEqual(edge["fetch_source"], "github_api")
+        self.assertEqual(edge["api_result"], "objects_fetched")
+        self.assertEqual(edge["error_kind"], "")
+        self.assertGreater(edge["api_requests"], 0)
+        self.assertGreater(edge["api_objects"], 0)
+        self.assertEqual(edge["api_requests"], len(calls))
+        for path in (
+                self.state_dir / "deploy_state.json",
+                self.state_dir / "deploy_history.jsonl"):
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("test-secret-token-value", text)
+            self.assertNotIn("api.github.com", text)
+            self.assertNotIn("/repos/", text)
+            self.assertNotIn("hazure/qq-bridge", text)
+            self.assertNotIn("v = 2", text)
+            self.assertNotIn("nested-content", text)
+
+    def test_api_fallback_unchanged_ref_recovers_fetch_alert(self):
+        self.deploy(FakeOps([True]))
+        old_sha = self.head()
+        self._set_github_remote()
+        payloads = self._api_payloads(old_sha, old_sha)
+        self._prime_fetch_failures(2)
+        calls = []
+        ops = FakeOps([True])
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "test-token"}), \
+                mock.patch.object(deploy_mod, "fetch_branch",
+                                  side_effect=self._timeout_fetch), \
+                mock.patch.object(deploy_mod.urllib.request, "urlopen",
+                                  side_effect=self._api_urlopen(payloads, calls)):
+            state = self.deploy(ops)
+        self.assertEqual(state["last_result"], "idle")
+        self.assertEqual(state["deployed_sha"], old_sha)
+        self.assertEqual(self.head(), old_sha)
+        self.assertEqual(ops.restarts, [])
+        self.assertEqual(state["consecutive_fetch_failures"], 0)
+        self.assertEqual(state["fetch_alert"]["state"], "recovered")
+        self.assertEqual(state["fetch_alert"]["recovered_from"], 2)
+        edge = state["fetch_edge"]
+        self.assertTrue(edge["api_fallback_used"])
+        self.assertEqual(edge["fetch_source"], "github_api")
+        self.assertEqual(edge["api_result"], "ref_unchanged")
+        self.assertEqual(edge["api_requests"], 1)
+        self.assertEqual(len(calls), 1)
+
+    def test_api_fallback_deploy_failure_rolls_back_and_blocks(self):
+        self.deploy(FakeOps([True]))
+        old_sha = self.head()
+        target = self.push_change(content="v = 2\n")
+        self._set_github_remote()
+        payloads = self._api_payloads(old_sha, target)
+        self._prime_fetch_failures(2)
+        calls = []
+        ops = FakeOps([False, True])
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "test-token"}), \
+                mock.patch.object(deploy_mod, "fetch_branch",
+                                  side_effect=self._timeout_fetch), \
+                mock.patch.object(deploy_mod.urllib.request, "urlopen",
+                                  side_effect=self._api_urlopen(payloads, calls)):
+            state = self.deploy(ops)
+        self.assertEqual(state["last_result"], "rolled_back")
+        self.assertEqual(state["blocked_sha"], target)
+        self.assertEqual(state["deployed_sha"], old_sha)
+        self.assertEqual(self.head(), old_sha)
+        self.assertEqual((self.project / "app.py").read_text(), "v = 1\n")
+        self.assertEqual(len(ops.restarts), 2)
+        self.assertTrue(state["rollback_healthy"])
+        self.assertIn("health_check_failed", state["last_error"])
+        self.assertEqual(state["fetch_edge"]["api_result"], "objects_fetched")
+
+    def test_api_fallback_tampered_blob_rejected_without_overwrite(self):
+        self.deploy(FakeOps([True]))
+        old_sha = self.head()
+        target = self.push_change(content="v = 2\n")
+        self._set_github_remote()
+        payloads = self._api_payloads(old_sha, target)
+        blob_path = next(
+            path for path in payloads if "/git/blobs/" in path)
+        tampered = b"tampered-blob-content\n"
+        payloads[blob_path] = dict(
+            payloads[blob_path],
+            content=base64.b64encode(tampered).decode("ascii"),
+            size=len(tampered))
+        self._prime_fetch_failures(2)
+        remote_ref = "refs/remotes/origin/production"
+        ref_before = git("rev-parse", remote_ref, cwd=self.project).stdout.strip()
+        calls = []
+        ops = FakeOps([True])
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "test-token"}), \
+                mock.patch.object(deploy_mod, "fetch_branch",
+                                  side_effect=self._timeout_fetch), \
+                mock.patch.object(deploy_mod.urllib.request, "urlopen",
+                                  side_effect=self._api_urlopen(payloads, calls)):
+            state = self.deploy(ops)
+        self.assertEqual(state["last_result"], "fetch_failed")
+        self.assertEqual(state["last_error"], "timeout")
+        self.assertEqual(self.head(), old_sha)
+        self.assertEqual((self.project / "app.py").read_text(), "v = 1\n")
+        self.assertEqual(
+            git("rev-parse", remote_ref, cwd=self.project).stdout.strip(),
+            ref_before)
+        self.assertEqual(ops.restarts, [])
+        self.assertEqual(state["consecutive_fetch_failures"], 3)
+        self.assertEqual(state["fetch_alert"]["state"], "alerted")
+        edge = state["fetch_edge"]
+        self.assertTrue(edge["api_fallback_used"])
+        self.assertEqual(edge["api_result"], "object_mismatch")
+        self.assertEqual(edge["api_objects"], 0)
+        for path in (
+                self.state_dir / "deploy_state.json",
+                self.state_dir / "deploy_history.jsonl"):
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("test-token", text)
+            self.assertNotIn("api.github.com", text)
+            self.assertNotIn("tampered-blob-content", text)
+
+    def test_api_fallback_reconstructs_signed_commit(self):
+        self.deploy(FakeOps([True]))
+        old_sha = self.head()
+        self._set_github_remote()
+        tree_sha = git(
+            "rev-parse", f"{old_sha}^{{tree}}",
+            cwd=self.project).stdout.strip()
+        message = b"signed api fallback\n"
+        signature = (
+            "-----BEGIN PGP SIGNATURE-----\n"
+            "FAKEBODY\n"
+            "-----END PGP SIGNATURE-----\n")
+        headers = (
+            f"tree {tree_sha}\n"
+            f"parent {old_sha}\n"
+            "author tester <tester@example.com> 1700000000 +0000\n"
+            "committer tester <tester@example.com> 1700000000 +0000").encode()
+        gpgsig = ("gpgsig " + signature.replace("\n", "\n ")).encode()
+        raw_commit = headers + b"\n" + gpgsig + b"\n\n" + message
+        written = subprocess.run(
+            ["git", "-C", str(self.src), "hash-object", "-t", "commit", "-w",
+             "--stdin"],
+            input=raw_commit, capture_output=True, check=True)
+        signed_sha = written.stdout.decode("ascii").strip()
+        payloads = self._api_payloads(
+            old_sha, signed_sha, signed={signed_sha: signature})
+        calls = []
+        diag = {}
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "test-token"}), \
+                mock.patch.object(deploy_mod.urllib.request, "urlopen",
+                                  side_effect=self._api_urlopen(payloads, calls)):
+            ok, error = deploy_mod.fetch_via_github_api(
+                self.project, "origin", "production", timeout=2,
+                diagnostics=diag)
+        self.assertTrue(ok)
+        self.assertEqual(error, "")
+        self.assertEqual(diag["fetch_source"], "github_api")
+        self.assertEqual(diag["api_result"], "objects_fetched")
+        self.assertTrue(diag["api_fallback_used"])
+        self.assertEqual(diag["api_objects"], 1)
+        self.assertEqual(
+            git("rev-parse", "refs/remotes/origin/production",
+                cwd=self.project).stdout.strip(),
+            signed_sha)
+        self.assertEqual(self.head(), old_sha)
+        self.assertEqual((self.project / "app.py").read_text(), "v = 1\n")
+
+    def test_fetch_via_github_api_rejects_non_fast_forward_and_sanitizes_errors(self):
+        self._set_github_remote()
+        base = self.head()
+        target = "b" * 40
+        payloads = {
+            "/repos/hazure/qq-bridge/git/ref/heads/production": {
+                "ref": "refs/heads/production",
+                "object": {"sha": target, "type": "commit"},
+            },
+            f"/repos/hazure/qq-bridge/compare/{base}...{target}": {
+                "status": "diverged",
+            },
+        }
+        diag = {}
+        calls = []
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "test-token"}), \
+                mock.patch.object(deploy_mod.urllib.request, "urlopen",
+                                  side_effect=self._api_urlopen(payloads, calls)):
+            ok, error = deploy_mod.fetch_via_github_api(
+                self.project, "origin", "production", timeout=2,
+                diagnostics=diag)
+        self.assertFalse(ok)
+        self.assertEqual(error, "not_fast_forward")
+        self.assertEqual(diag["api_result"], "not_fast_forward")
+        self.assertEqual(diag["fetch_source"], "")
+        self.assertEqual(
+            git("rev-parse", "refs/remotes/origin/production",
+                cwd=self.project).stdout.strip(),
+            base)
+
+        diag = {}
+
+        def raise_rate_limit(request, timeout=None):
+            raise urllib.error.HTTPError(
+                request.full_url, 403, "Forbidden",
+                {"x-ratelimit-remaining": "0"}, io.BytesIO())
+
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "test-token"}), \
+                mock.patch.object(deploy_mod.urllib.request, "urlopen",
+                                  side_effect=raise_rate_limit):
+            ok, error = deploy_mod.fetch_via_github_api(
+                self.project, "origin", "production", timeout=2,
+                diagnostics=diag)
+        self.assertFalse(ok)
+        self.assertEqual(error, "rate_limit")
+        self.assertEqual(diag["api_result"], "rate_limit")
+        diag_text = json.dumps(diag)
+        for forbidden in ("test-token", "api.github.com", "hazure/qq-bridge",
+                          "Forbidden"):
+            self.assertNotIn(forbidden, diag_text)
+
+        diag = {}
+        with mock.patch.object(deploy_mod, "_github_api_token",
+                               return_value=""), \
+                mock.patch.object(deploy_mod.urllib.request, "urlopen",
+                                  side_effect=AssertionError("unexpected")):
+            ok, error = deploy_mod.fetch_via_github_api(
+                self.project, "origin", "production", timeout=2,
+                diagnostics=diag)
+        self.assertFalse(ok)
+        self.assertEqual(error, "auth")
+        self.assertEqual(diag["api_result"], "auth")
 
     def test_probe_github_edge_checks_git_endpoint_and_status(self):
         raw = mock.MagicMock()

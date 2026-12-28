@@ -20,12 +20,16 @@ touched by the fast-forward merge.
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import concurrent.futures
+import datetime
 import fcntl
 import hashlib
 import ipaddress
 import json
 import os
+import re
 import signal
 import socket
 import ssl
@@ -33,6 +37,8 @@ import stat
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -757,8 +763,11 @@ def _github_ips() -> list[str]:
 
 FETCH_EDGE_INT_KEYS = (
     "attempts", "failed_attempts", "configured_candidates",
+    "api_requests", "api_objects",
 )
-FETCH_EDGE_BOOL_KEYS = ("fresh_discovery", "cache_preserved")
+FETCH_EDGE_BOOL_KEYS = (
+    "fresh_discovery", "cache_preserved", "api_fallback_used",
+)
 FETCH_EDGE_FIXED_KEYS = {
     "resolve_refresh": (
         "", "updated", "partial", "noop", "skipped", "failed"),
@@ -772,6 +781,14 @@ FETCH_EDGE_FIXED_KEYS = {
     "error_kind": (
         "", "missing_remote_ref", "timeout", "dns", "auth", "not_found",
         "tls", "network", "fetch_failed"),
+    "fetch_source": ("", "git", "github_api"),
+    "api_result": (
+        "", "not_applicable", "ref_unchanged", "objects_fetched",
+        "timeout", "network", "auth", "not_found", "http_error",
+        "rate_limit", "invalid_json", "response_too_large",
+        "object_mismatch", "tree_truncated", "too_many_commits",
+        "blob_too_large", "not_fast_forward", "history_mismatch",
+        "ref_update_failed", "git_write_failed", "failed"),
 }
 
 
@@ -804,6 +821,9 @@ def fetch_branch(project: Path, remote: str, branch: str,
             result = git(project, ["fetch", "--no-tags", remote, refspec],
                          timeout=timeout)
             if result.returncode == 0:
+                if isinstance(diagnostics, dict):
+                    diagnostics["fetch_source"] = "git"
+                    diagnostics["error_kind"] = ""
                 return True, ""
             detail = (result.stderr or result.stdout or "").strip().splitlines()
             error = (detail[-1][:120] if detail else
@@ -871,6 +891,7 @@ def fetch_branch(project: Path, remote: str, branch: str,
 
     ok, ip, _ = attempt(candidates)
     if ok:
+        diag["fetch_source"] = "git"
         return True, ""
     if not env_ips:
         fresh = discover_github_ips(
@@ -878,6 +899,7 @@ def fetch_branch(project: Path, remote: str, branch: str,
         diag["fresh_discovery"] = True
         ok, ip, _ = attempt(fresh[:3])
         if ok:
+            diag["fetch_source"] = "git"
             return True, ""
     if state_dir is not None:
         diag["cache_preserved"] = (
@@ -909,6 +931,542 @@ def classify_fetch_error(error: str) -> str:
     if "connect" in raw or "connection" in raw or "network" in raw or "unreachable" in raw:
         return "network"
     return "fetch_failed"
+
+
+GITHUB_API_BASE = "https://api.github.com"
+GITHUB_API_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+GITHUB_API_MAX_BLOB_BYTES = 10 * 1024 * 1024
+GITHUB_API_MAX_TREE_ENTRIES = 5000
+GITHUB_API_MAX_COMMITS = 50
+GITHUB_API_MAX_TREE_DEPTH = 64
+_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+class _GitHubApiError(Exception):
+    """Fixed, sanitized classification for safe API fallback failures."""
+
+    def __init__(self, kind: str) -> None:
+        super().__init__(kind)
+        self.kind = kind
+
+
+def _github_api_token() -> str:
+    """Resolve a GitHub API token without ever logging or persisting it."""
+    for name in ("GH_TOKEN", "GITHUB_TOKEN"):
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    try:
+        proc = subprocess.run(
+            ["gh", "auth", "token"], capture_output=True, text=True,
+            timeout=5, check=False)
+    except Exception:
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return (proc.stdout or "").strip()
+
+
+def _github_api_get_json(url: str, token: str, timeout: float,
+                         diagnostics, *,
+                         max_bytes: int = GITHUB_API_MAX_RESPONSE_BYTES):
+    diag = diagnostics if isinstance(diagnostics, dict) else {}
+    diag["api_requests"] = int(diag.get("api_requests") or 0) + 1
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "qq-bridge-ops-autodeploy",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            status = getattr(response, "status", 200)
+            if status != 200:
+                raise _GitHubApiError("http_error")
+            data = response.read(max_bytes + 1)
+    except _GitHubApiError:
+        raise
+    except urllib.error.HTTPError as exc:
+        code = int(getattr(exc, "code", 0) or 0)
+        remaining = None
+        retry_after = None
+        try:
+            if exc.headers is not None:
+                remaining = exc.headers.get("x-ratelimit-remaining")
+                retry_after = exc.headers.get("retry-after")
+        except Exception:
+            pass
+        try:
+            exc.close()
+        except Exception:
+            pass
+        if code == 429 or (code == 403 and (
+                remaining == "0" or retry_after)):
+            raise _GitHubApiError("rate_limit")
+        if code in (401, 403):
+            raise _GitHubApiError("auth")
+        if code == 404:
+            raise _GitHubApiError("not_found")
+        raise _GitHubApiError("http_error")
+    except (socket.timeout, TimeoutError):
+        raise _GitHubApiError("timeout")
+    except urllib.error.URLError as exc:
+        reason = getattr(exc, "reason", None)
+        if (isinstance(reason, (socket.timeout, TimeoutError))
+                or "timed out" in str(reason).lower()
+                or "timeout" in str(reason).lower()):
+            raise _GitHubApiError("timeout")
+        raise _GitHubApiError("network")
+    except Exception:
+        raise _GitHubApiError("network")
+    if len(data) > max_bytes:
+        raise _GitHubApiError("response_too_large")
+    try:
+        return json.loads(data.decode("utf-8"))
+    except Exception:
+        raise _GitHubApiError("invalid_json")
+
+
+def _is_sha40(value) -> bool:
+    return isinstance(value, str) and bool(_SHA40_RE.match(value))
+
+
+def _local_git_objects(project: Path) -> dict[str, str]:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(project), "cat-file", "--batch-all-objects",
+             "--batch-check=%(objectname) %(objecttype)"],
+            capture_output=True, text=True, timeout=GIT_TIMEOUT, check=False)
+    except subprocess.TimeoutExpired:
+        raise _GitHubApiError("timeout")
+    except OSError:
+        raise _GitHubApiError("git_write_failed")
+    if proc.returncode != 0:
+        raise _GitHubApiError("git_write_failed")
+    objects: dict[str, str] = {}
+    for line in (proc.stdout or "").splitlines():
+        parts = line.split()
+        if (len(parts) == 2 and _is_sha40(parts[0])
+                and parts[1] in ("blob", "tree", "commit", "tag")):
+            objects[parts[0]] = parts[1]
+    return objects
+
+
+def _write_git_object(project: Path, kind: str, data: bytes,
+                      expected: str, objects: dict[str, str],
+                      diagnostics=None) -> None:
+    if not _is_sha40(expected):
+        raise _GitHubApiError("object_mismatch")
+    computed = hashlib.sha1(
+        f"{kind} {len(data)}\0".encode("ascii") + data).hexdigest()
+    if computed != expected:
+        raise _GitHubApiError("object_mismatch")
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(project), "hash-object", "-t", kind, "-w",
+             "--stdin"],
+            input=data, capture_output=True, timeout=GIT_TIMEOUT, check=False)
+    except subprocess.TimeoutExpired:
+        raise _GitHubApiError("timeout")
+    except OSError:
+        raise _GitHubApiError("git_write_failed")
+    if proc.returncode != 0:
+        raise _GitHubApiError("git_write_failed")
+    written = (proc.stdout or b"").strip().decode("ascii", "ignore")
+    if written != expected:
+        raise _GitHubApiError("object_mismatch")
+    objects[expected] = kind
+    if isinstance(diagnostics, dict):
+        diagnostics["api_objects"] = int(
+            diagnostics.get("api_objects") or 0) + 1
+
+
+def _api_commit_from_signed_payload(payload: str, signature: str) -> bytes:
+    if not payload or not signature:
+        raise _GitHubApiError("object_mismatch")
+    if "\x00" in payload or "\x00" in signature:
+        raise _GitHubApiError("object_mismatch")
+    payload_bytes = payload.encode("utf-8")
+    head, sep, message = payload_bytes.partition(b"\n\n")
+    if not sep or not head:
+        raise _GitHubApiError("object_mismatch")
+    sig = signature.replace("\r\n", "\n")
+    gpgsig = ("gpgsig " + sig.replace("\n", "\n ")).encode("utf-8")
+    return head + b"\n" + gpgsig + b"\n\n" + message
+
+
+def _api_identity_line(role: str, identity) -> bytes:
+    if not isinstance(identity, dict):
+        raise _GitHubApiError("invalid_json")
+    name = identity.get("name")
+    email = identity.get("email")
+    date = identity.get("date")
+    if not all(isinstance(value, str) for value in (name, email, date)):
+        raise _GitHubApiError("invalid_json")
+    if not name.strip() or not email.strip():
+        raise _GitHubApiError("invalid_json")
+    for value in (name, email):
+        if any(ch in value for ch in ("\n", "\r", "\0", "<", ">")):
+            raise _GitHubApiError("object_mismatch")
+    raw_date = date.strip()
+    if raw_date.endswith("Z"):
+        raw_date = raw_date[:-1] + "+00:00"
+    try:
+        parsed = datetime.datetime.fromisoformat(raw_date)
+    except ValueError:
+        raise _GitHubApiError("invalid_json")
+    offset = parsed.utcoffset()
+    if parsed.tzinfo is None or offset is None:
+        raise _GitHubApiError("invalid_json")
+    offset_seconds = int(offset.total_seconds())
+    if offset_seconds % 60 != 0:
+        raise _GitHubApiError("object_mismatch")
+    minutes = abs(offset_seconds) // 60
+    hours, mins = divmod(minutes, 60)
+    sign = "-" if offset_seconds < 0 else "+"
+    tz = f"{sign}{hours:02d}{mins:02d}"
+    stamp = int(parsed.timestamp())
+    return (f"{role} {name} <{email}> {stamp} {tz}\n").encode("utf-8")
+
+
+def _api_commit_from_fields(tree_sha: str, parent_shas: list[str],
+                            payload: dict) -> bytes:
+    message = payload.get("message")
+    if not isinstance(message, str) or "\x00" in message:
+        raise _GitHubApiError("invalid_json")
+    lines = [f"tree {tree_sha}\n".encode("ascii")]
+    for parent in parent_shas:
+        lines.append(f"parent {parent}\n".encode("ascii"))
+    lines.append(_api_identity_line("author", payload.get("author")))
+    lines.append(_api_identity_line("committer", payload.get("committer")))
+    lines.append(b"\n")
+    lines.append(message.encode("utf-8"))
+    return b"".join(lines)
+
+
+def _parse_commit_headers(raw: bytes) -> dict:
+    head, sep, _ = raw.partition(b"\n\n")
+    if not sep:
+        raise _GitHubApiError("object_mismatch")
+    tree = ""
+    parents: list[str] = []
+    for line in head.split(b"\n"):
+        if line.startswith(b" "):
+            continue
+        if line.startswith(b"tree "):
+            value = line[5:].decode("ascii", "ignore")
+            if tree or not _is_sha40(value):
+                raise _GitHubApiError("object_mismatch")
+            tree = value
+        elif line.startswith(b"parent "):
+            value = line[7:].decode("ascii", "ignore")
+            if not _is_sha40(value):
+                raise _GitHubApiError("object_mismatch")
+            parents.append(value)
+    if not tree:
+        raise _GitHubApiError("object_mismatch")
+    return {"tree": tree, "parents": parents}
+
+
+def _fetch_api_commit(repo: str, sha: str, token: str, timeout: float,
+                      diagnostics) -> dict:
+    payload = _github_api_get_json(
+        f"{GITHUB_API_BASE}/repos/{repo}/git/commits/{sha}",
+        token, timeout, diagnostics)
+    if not isinstance(payload, dict) or payload.get("sha") != sha:
+        raise _GitHubApiError("object_mismatch")
+    tree = payload.get("tree")
+    tree_sha = tree.get("sha") if isinstance(tree, dict) else None
+    if not _is_sha40(tree_sha):
+        raise _GitHubApiError("invalid_json")
+    parents_raw = payload.get("parents")
+    if not isinstance(parents_raw, list):
+        raise _GitHubApiError("invalid_json")
+    parent_shas: list[str] = []
+    for entry in parents_raw:
+        parent_sha = entry.get("sha") if isinstance(entry, dict) else None
+        if not _is_sha40(parent_sha):
+            raise _GitHubApiError("invalid_json")
+        parent_shas.append(parent_sha)
+    if len(parent_shas) != len(set(parent_shas)):
+        raise _GitHubApiError("object_mismatch")
+    raw = None
+    verification = payload.get("verification")
+    if isinstance(verification, dict):
+        signed_payload = verification.get("payload")
+        signature = verification.get("signature")
+        if (isinstance(signed_payload, str) and signed_payload
+                and isinstance(signature, str) and signature):
+            raw = _api_commit_from_signed_payload(signed_payload, signature)
+    if raw is None:
+        raw = _api_commit_from_fields(tree_sha, parent_shas, payload)
+    parsed = _parse_commit_headers(raw)
+    if parsed["tree"] != tree_sha or parsed["parents"] != parent_shas:
+        raise _GitHubApiError("object_mismatch")
+    if hashlib.sha1(
+            f"commit {len(raw)}\0".encode("ascii") + raw).hexdigest() != sha:
+        raise _GitHubApiError("object_mismatch")
+    return {
+        "sha": sha,
+        "tree": tree_sha,
+        "parents": parent_shas,
+        "raw": raw,
+    }
+
+
+def _ensure_api_blob(project: Path, repo: str, sha: str, token: str,
+                     timeout: float, diagnostics,
+                     objects: dict[str, str]) -> None:
+    if objects.get(sha) == "blob":
+        return
+    payload = _github_api_get_json(
+        f"{GITHUB_API_BASE}/repos/{repo}/git/blobs/{sha}",
+        token, timeout, diagnostics)
+    if not isinstance(payload, dict) or payload.get("sha") != sha:
+        raise _GitHubApiError("object_mismatch")
+    if payload.get("encoding") != "base64":
+        raise _GitHubApiError("object_mismatch")
+    content = payload.get("content")
+    if not isinstance(content, str):
+        raise _GitHubApiError("invalid_json")
+    try:
+        raw = base64.b64decode("".join(content.split()), validate=True)
+    except (binascii.Error, ValueError):
+        raise _GitHubApiError("object_mismatch")
+    if len(raw) > GITHUB_API_MAX_BLOB_BYTES:
+        raise _GitHubApiError("blob_too_large")
+    declared = payload.get("size")
+    if declared is not None and (
+            not isinstance(declared, int) or isinstance(declared, bool)
+            or declared != len(raw)):
+        raise _GitHubApiError("object_mismatch")
+    _write_git_object(project, "blob", raw, sha, objects, diagnostics)
+
+
+def _ensure_api_tree(project: Path, repo: str, sha: str, token: str,
+                     timeout: float, diagnostics,
+                     objects: dict[str, str], depth: int = 0) -> None:
+    if objects.get(sha) == "tree":
+        return
+    if depth > GITHUB_API_MAX_TREE_DEPTH:
+        raise _GitHubApiError("tree_truncated")
+    payload = _github_api_get_json(
+        f"{GITHUB_API_BASE}/repos/{repo}/git/trees/{sha}",
+        token, timeout, diagnostics)
+    if not isinstance(payload, dict) or payload.get("sha") != sha:
+        raise _GitHubApiError("object_mismatch")
+    if payload.get("truncated") is not False:
+        raise _GitHubApiError("tree_truncated")
+    entries = payload.get("tree")
+    if not isinstance(entries, list):
+        raise _GitHubApiError("invalid_json")
+    if len(entries) > GITHUB_API_MAX_TREE_ENTRIES:
+        raise _GitHubApiError("tree_truncated")
+    normalized = []
+    seen_names: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise _GitHubApiError("invalid_json")
+        name = entry.get("path")
+        mode = entry.get("mode")
+        kind = entry.get("type")
+        obj_sha = entry.get("sha")
+        if not isinstance(name, str) or not name:
+            raise _GitHubApiError("object_mismatch")
+        if (name in (".", "..") or "/" in name
+                or any(ch in name for ch in ("\n", "\r", "\0"))):
+            raise _GitHubApiError("object_mismatch")
+        if name in seen_names:
+            raise _GitHubApiError("object_mismatch")
+        seen_names.add(name)
+        if not isinstance(mode, str) or not _is_sha40(obj_sha):
+            raise _GitHubApiError("object_mismatch")
+        if kind == "tree":
+            if mode not in ("040000", "40000"):
+                raise _GitHubApiError("object_mismatch")
+            normalized_mode = "40000"
+            _ensure_api_tree(project, repo, obj_sha, token, timeout,
+                             diagnostics, objects, depth + 1)
+        elif kind == "blob":
+            if mode not in ("100644", "100755", "120000"):
+                raise _GitHubApiError("object_mismatch")
+            normalized_mode = mode
+            _ensure_api_blob(project, repo, obj_sha, token, timeout,
+                             diagnostics, objects)
+        elif kind == "commit":
+            if mode != "160000":
+                raise _GitHubApiError("object_mismatch")
+            normalized_mode = mode
+        else:
+            raise _GitHubApiError("object_mismatch")
+        normalized.append((normalized_mode, kind, obj_sha, name))
+
+    def sort_key(item):
+        mode, _kind, _obj_sha, name = item
+        suffix = b"/" if mode == "40000" else b""
+        return name.encode("utf-8") + suffix
+
+    normalized.sort(key=sort_key)
+    raw = bytearray()
+    for mode, _kind, obj_sha, name in normalized:
+        raw.extend(f"{mode} ".encode("ascii"))
+        raw.extend(name.encode("utf-8"))
+        raw.extend(b"\x00")
+        raw.extend(bytes.fromhex(obj_sha))
+    _write_git_object(project, "tree", bytes(raw), sha, objects, diagnostics)
+
+
+def fetch_via_github_api(project: Path, remote: str, branch: str, *,
+                         timeout: float = 8.0,
+                         diagnostics: dict | None = None) -> tuple[bool, str]:
+    """Read-only GitHub Git Data API fallback for github.com fetch outages.
+
+    Reconstructs missing commits/trees/blobs from api.github.com, verifies
+    every object hash and fast-forward ancestry, then advances only the
+    remote-tracking ref. Never touches the worktree or deployed HEAD.
+    """
+    project = Path(project)
+    diag = diagnostics if isinstance(diagnostics, dict) else {}
+    try:
+        try:
+            url_proc = git(project, ["remote", "get-url", remote], timeout=8)
+        except subprocess.TimeoutExpired:
+            raise _GitHubApiError("not_applicable")
+        url = (url_proc.stdout or "").strip() if url_proc.returncode == 0 else ""
+        repo = _github_repo_path(url)
+        if not url.startswith("https://github.com/") or not repo:
+            raise _GitHubApiError("not_applicable")
+        diag["api_fallback_used"] = True
+        token = _github_api_token()
+        if not token:
+            raise _GitHubApiError("auth")
+        request_timeout = max(2.0, min(float(timeout), 8.0))
+        remote_ref = f"refs/remotes/{remote}/{branch}"
+
+        ref_data = _github_api_get_json(
+            f"{GITHUB_API_BASE}/repos/{repo}/git/ref/heads/"
+            f"{urllib.parse.quote(branch, safe='')}",
+            token, request_timeout, diag)
+        if not isinstance(ref_data, dict):
+            raise _GitHubApiError("invalid_json")
+        target = ""
+        obj = ref_data.get("object")
+        if isinstance(obj, dict):
+            if obj.get("type") in (None, "commit"):
+                target = obj.get("sha") if isinstance(obj.get("sha"), str) else ""
+        if not target:
+            top_sha = ref_data.get("sha")
+            target = top_sha if isinstance(top_sha, str) else ""
+        if not _is_sha40(target):
+            raise _GitHubApiError("invalid_json")
+
+        objects = _local_git_objects(project)
+        head = rev_parse(project, "HEAD")
+        local_ref = rev_parse(project, remote_ref)
+        base = head or local_ref
+        if not base or not _is_sha40(base):
+            raise _GitHubApiError("not_fast_forward")
+
+        def sync_ref(result_kind: str) -> tuple[bool, str]:
+            try:
+                updated = git(project, ["update-ref", remote_ref, target],
+                              timeout=10)
+            except subprocess.TimeoutExpired:
+                raise _GitHubApiError("ref_update_failed")
+            if (updated.returncode != 0
+                    or rev_parse(project, remote_ref) != target):
+                raise _GitHubApiError("ref_update_failed")
+            diag["fetch_source"] = "github_api"
+            diag["api_result"] = result_kind
+            diag["error_kind"] = ""
+            return True, ""
+
+        if target == base and objects.get(target) == "commit":
+            return sync_ref("ref_unchanged")
+
+        compare = _github_api_get_json(
+            f"{GITHUB_API_BASE}/repos/{repo}/compare/{base}...{target}",
+            token, request_timeout, diag)
+        if not isinstance(compare, dict):
+            raise _GitHubApiError("invalid_json")
+        status = compare.get("status")
+        if status == "identical":
+            if target != base or objects.get(target) != "commit":
+                raise _GitHubApiError("history_mismatch")
+            return sync_ref("ref_unchanged")
+        if status != "ahead":
+            raise _GitHubApiError("not_fast_forward")
+        base_commit = compare.get("base_commit")
+        merge_base = compare.get("merge_base_commit")
+        if (not isinstance(base_commit, dict)
+                or base_commit.get("sha") != base):
+            raise _GitHubApiError("history_mismatch")
+        if (not isinstance(merge_base, dict)
+                or merge_base.get("sha") != base):
+            raise _GitHubApiError("not_fast_forward")
+        total = compare.get("total_commits")
+        commits = compare.get("commits")
+        if (not isinstance(total, int) or isinstance(total, bool)
+                or total < 0 or not isinstance(commits, list)):
+            raise _GitHubApiError("invalid_json")
+        if total > GITHUB_API_MAX_COMMITS or len(commits) > GITHUB_API_MAX_COMMITS:
+            raise _GitHubApiError("too_many_commits")
+        if len(commits) != total:
+            raise _GitHubApiError("history_mismatch")
+        for item in commits:
+            if not isinstance(item, dict) or not _is_sha40(item.get("sha")):
+                raise _GitHubApiError("invalid_json")
+
+        needed: list[dict] = []
+        seen: set[str] = set()
+        pending = [target]
+        while pending:
+            sha = pending.pop()
+            if objects.get(sha) == "commit":
+                continue
+            if sha in seen:
+                continue
+            if len(seen) >= GITHUB_API_MAX_COMMITS or len(seen) >= total:
+                raise _GitHubApiError("too_many_commits")
+            seen.add(sha)
+            detail = _fetch_api_commit(repo, sha, token, request_timeout, diag)
+            needed.append(detail)
+            for parent in detail["parents"]:
+                if objects.get(parent) != "commit" and parent not in seen:
+                    pending.append(parent)
+
+        for detail in needed:
+            _ensure_api_tree(project, repo, detail["tree"], token,
+                             request_timeout, diag, objects)
+        for detail in needed:
+            _write_git_object(project, "commit", detail["raw"], detail["sha"],
+                              objects, diag)
+        for detail in needed:
+            for parent in detail["parents"]:
+                if objects.get(parent) != "commit":
+                    raise _GitHubApiError("history_mismatch")
+        try:
+            ancestor = git(
+                project, ["merge-base", "--is-ancestor", base, target],
+                timeout=20)
+        except subprocess.TimeoutExpired:
+            raise _GitHubApiError("timeout")
+        if ancestor.returncode != 0:
+            raise _GitHubApiError("history_mismatch")
+        return sync_ref("objects_fetched")
+    except _GitHubApiError as exc:
+        kind = exc.kind
+        if kind not in FETCH_EDGE_FIXED_KEYS["api_result"]:
+            kind = "failed"
+        diag["api_result"] = kind
+        diag["fetch_source"] = ""
+        return False, kind
+    except Exception:
+        diag["api_result"] = "failed"
+        diag["fetch_source"] = ""
+        return False, "failed"
 
 
 def _record_fetch_success(state: dict, now: float) -> None:
@@ -1459,6 +2017,24 @@ def deploy_once(project: Path, *, remote: str = DEFAULT_REMOTE,
                 diagnostics=fetch_diag)
         except Exception as exc:
             fetched, fetch_error = False, type(exc).__name__
+        if not fetched:
+            upcoming_failures = int(
+                state.get("consecutive_fetch_failures") or 0) + 1
+            if upcoming_failures >= FETCH_ALERT_THRESHOLD:
+                try:
+                    api_fetched, _api_error = fetch_via_github_api(
+                        project, remote, branch,
+                        timeout=min(float(fetch_timeout), 8.0),
+                        diagnostics=fetch_diag)
+                except Exception:
+                    api_fetched = False
+                    fetch_diag["api_result"] = "failed"
+                    fetch_diag["fetch_source"] = ""
+                if api_fetched:
+                    fetched = True
+                    fetch_error = ""
+                elif fetch_diag.get("api_result") == "not_applicable":
+                    fetch_diag.pop("api_result", None)
         state["fetch_edge"] = _sanitize_fetch_diagnostics(fetch_diag)
         if not fetched:
             kind = classify_fetch_error(fetch_error)
