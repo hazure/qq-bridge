@@ -22,9 +22,11 @@ A future exception must be added to the whitelist explicitly with a
 comment explaining why the value is safe; do not echo raw content.
 """
 import ast
+import os
 import re
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -51,6 +53,12 @@ SENSITIVE_TOKENS = {
     "scope", "scopes", "speaker", "speakers", "key", "keys",
     "user", "raw", "body", "exc", "exception",
     "msg", "message", "messages", "reply", "replies",
+    # Filesystem paths/filenames are opaque identifiers too: inbox, outbox
+    # and proactive queue files are named after raw message ids, so even a
+    # bare basename/stem/destination path must never be logged verbatim.
+    "path", "paths", "file", "files", "filename", "filenames",
+    "stem", "stems", "dest", "dests", "dir", "dirs",
+    "directory", "directories",
 }
 
 # Explicit structural whitelist: only these suffixes are trusted as
@@ -436,6 +444,13 @@ class TestLogRedactionStaticGate(unittest.TestCase):
             'logger.info("x=%s", msg_id)',
             'logger.info("x=%s", record.get("msg_id"))',
             'logger.info("x=%s", reply)',
+            'logger.info("x=%s", path.stem)',
+            'logger.info("x=%s", path.name)',
+            'logger.info("x=%s", out_path.name)',
+            'logger.error("moved to %s", dest)',
+            'logger.warning("queue file %s unreadable", self.path.name)',
+            'try:\n x()\nexcept Exception as exc:\n'
+            ' log_exception_summary(logger, "failed", exc, path.name)',
             'logger.info(f"id={sender!r}")',
             'try:\n x()\nexcept Exception as exc:\n'
             ' logger.warning("failed: %s", exc)',
@@ -487,9 +502,18 @@ class TestLogRedactionStaticGate(unittest.TestCase):
             'logger.info("msg_fp=%s msg_len=%d", '
             '_id_digest(msg_id), len(str(msg_id or "")))',
             'logger.info("reply_len=%d", len(str(reply or "")))',
+            'logger.info("inbox sweep: msg_fp=%s msg_len=%d",'
+            ' _id_digest(path.stem), len(path.stem))',
+            'logger.warning("queue file file_fp=%s corrupt",'
+            ' _id_digest(path.name))',
+            'logger.warning("queue file file_fp=%s",'
+            ' _id_digest(self.path.name))',
             'try:\n x()\nexcept Exception as exc:\n'
             ' log_exception_summary(logger, "failed for msg_fp=%s", exc,'
             ' _id_digest(msg_id))',
+            'try:\n x()\nexcept Exception as exc:\n'
+            ' log_exception_summary(logger, "flush failed file_fp=%s", exc,'
+            ' _id_digest(self.path.name))',
         ]
         for sample in good_samples:
             with self.subTest(sample=sample):
@@ -726,6 +750,59 @@ class TestMessageIdentifierLogRuntime(unittest.TestCase):
         self.assertIn("web_search", out)
         self.assertIn("other", out)
         self.assertEqual(len(daemon._id_digest(raw_id)), 8)
+
+    def test_queue_file_logs_redact_fingerprint_and_quarantine_path(self):
+        raw_id = "ROBOT1.0_" + "Q" * 48
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            queue = root / "outbox"
+            queue.mkdir()
+            done = root / "done"
+            path = queue / f"{raw_id}.json"
+            path.write_text("{broken", encoding="utf-8")
+            now = time.time()
+            os.utime(path, (now - 60, now - 60))
+            with self.assertLogs(features.logger, level="ERROR") as logs:
+                self.assertIsNone(features.read_queue_json(
+                    path, done, grace_seconds=5.0, now=now))
+            out = "\n".join(logs.output)
+            self.assertIn("queue file", out)
+            self.assertIn("file_fp=" + features._id_digest(path.name), out)
+            self.assertIn("moved to quarantine", out)
+            self.assertNotIn(raw_id, out)
+            self.assertNotIn("ROBOT1.0_", out)
+            self.assertNotIn(str(done), out)
+
+    def test_queue_unreadable_and_failed_quarantine_redact_filename(self):
+        raw_id = "ROBOT1.0_" + "U" * 48
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bad_dir = root / f"{raw_id}.json"
+            bad_dir.mkdir()
+            with self.assertLogs(features.logger, level="WARNING") as logs:
+                self.assertIsNone(features.read_queue_json(
+                    bad_dir, root / "done"))
+            out = "\n".join(logs.output)
+            self.assertIn("unreadable", out)
+            self.assertIn("file_fp=" + features._id_digest(bad_dir.name), out)
+            self.assertNotIn(raw_id, out)
+            self.assertNotIn("ROBOT1.0_", out)
+
+            corrupt = root / f"{raw_id}.corrupt.json"
+            corrupt.write_text("{broken", encoding="utf-8")
+            now = time.time()
+            os.utime(corrupt, (now - 60, now - 60))
+            with patch.object(features.os, "replace",
+                              side_effect=OSError("replace failed")):
+                with self.assertLogs(features.logger,
+                                     level="WARNING") as logs:
+                    self.assertIsNone(features.read_queue_json(
+                        corrupt, root / "done", grace_seconds=5.0, now=now))
+            out = "\n".join(logs.output)
+            self.assertIn("quarantine failed", out)
+            self.assertIn("file_fp=" + features._id_digest(corrupt.name), out)
+            self.assertNotIn(raw_id, out)
+            self.assertNotIn("ROBOT1.0_", out)
 
 
 if __name__ == "__main__":
