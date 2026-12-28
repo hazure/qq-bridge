@@ -527,6 +527,47 @@ class WebSearchResilience(unittest.TestCase):
         self.assertNotIn('emptyquery', msg + '\n'.join(logs.output))
         self.assertIn('web_search failed', '\n'.join(logs.output))
 
+    def test_challenge_page_is_classified_anti_bot_without_retry(self):
+        challenge = (
+            '<html><head><title>百度安全验证</title></head>'
+            '<body><div id="captcha">请完成验证</div></body></html>')
+        result = json.dumps({'query': {'pages': {'1': {
+            'index': 1, 'title': '正常结果',
+            'fullurl': 'https://zh.moegirl.org.cn/正常结果',
+            'extract': '结果摘要'}}}}, ensure_ascii=False)
+        counts = defaultdict(int)
+        lock = threading.Lock()
+
+        def fetch(url):
+            name = self.source_for(url)
+            with lock:
+                counts[name] += 1
+            if name == 'baidu':
+                return challenge
+            if name == 'moegirl':
+                return result
+            raise features.FetchError('timeout')
+
+        with self.assertLogs(features.logger, 'INFO') as logs:
+            out = features.web_search('challengequery', fetcher=fetch, retries=2)
+        self.assertIn('[moegirl] 正常结果', out)
+        self.assertEqual(counts['baidu'], 1)
+        self.assertEqual(counts['moegirl'], 1)
+        combined = '\n'.join(logs.output)
+        self.assertIn("'baidu': 'anti_bot'", combined)
+        self.assertNotIn('challengequery', combined)
+        self.assertNotIn('安全验证', combined)
+
+        with self.assertLogs(features.logger, 'WARNING') as logs:
+            with self.assertRaises(features.FetchError) as caught:
+                features.web_search(
+                    'challengeonly', retries=0,
+                    fetcher=lambda _url: challenge)
+        message = str(caught.exception)
+        self.assertIn('反爬/验证码拦截[anti_bot]', message)
+        self.assertNotIn('challengeonly', message)
+        self.assertNotIn('安全验证', message + '\n'.join(logs.output))
+
     def test_error_codes_and_labels_are_fixed(self):
         self.assertEqual(features._search_error_code(TimeoutError()),
                          'timeout')
@@ -548,8 +589,12 @@ class WebSearchResilience(unittest.TestCase):
                 features.FetchError('non-public destination')),
             'non_public')
         self.assertEqual(
+            features._search_error_code(
+                features.FetchError('anti_bot')), 'anti_bot')
+        self.assertEqual(
             features._search_error_code(RuntimeError('raw secret')), 'other')
         self.assertIn('HTTP 429', features._search_error_label('http_429'))
+        self.assertIn('反爬', features._search_error_label('anti_bot'))
         self.assertIn('Fake-IP', features._search_error_label('fake_ip_denied'))
         self.assertEqual(features._search_retry_limit('bad'), 1)
         self.assertEqual(features._search_retry_limit(9), 3)
