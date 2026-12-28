@@ -143,3 +143,9 @@ vision_event stage=<call|parse> category=<http_4xx|http_5xx|timeout|invalid_json
 `daemon.py` 的修复提醒循环每轮有活动时只输出脱敏汇总日志 `feedback_notify summary messages=... merged_messages=... merged_entries=... delayed=... delayed_per_message=... delayed_rate_limit=... chats_sent=... chats_failed=... entries_sent=... entries_failed=... skipped_no_recipient=...`（仅固定计数，不含目标、标题或正文），并通过 `FeedbackStore.record_notify_observability()` 将同一组白名单计数及 `runs`/UTC `updated_at` 写入私有 `state/feedback_notify.json` 的 `observability` 字段；任意额外键或字符串（例如目标标识、标题、正文）都会被忽略。
 
 `self_heal.py` 仅以白名单数值读取该文件并写入报告 `observed.feedback_notify`（`available`、`updated_at`、`updated_ts`、`runs`、`last`），UTC 时间格式不合法时清空、缺失或损坏文件返回可用性 `false` 与全零计数；自治巡检 JSON 简报在 `反馈通知观测` 字段展示同一白名单摘要，不读取 `notified`/`attempts`/`chat_sends` 或任何文本字段。日常核对口径：`merged_messages`/`merged_entries` 为实际发送的合并消息数与其包含条目数，`delayed_per_message`/`delayed_rate_limit` 为因单消息上限/每会话每小时上限被延迟的去重反馈数（`delayed_entries` 为两者并集），延迟条目保留待发并在恢复窗口后发送，不消耗失败重试次数。
+
+## SDK 预期权限探测计数观测
+
+`daemon.py` 在群角色探测（`get_bot_role`）与成员昵称回填（`_learn_member_name`）中，对每次实际 API 探测按固定来源与固定分类做进程内累计计数：来源仅 `bot_role`/`member_info`，分类仅 `ok`/`permission_denied`/`http_4xx`/`http_5xx`/`timeout`/`connection`/`other`（单个计数上限 `1_000_000`）。预期 `403`/`11253`/`permission denied`/`Forbidden`/无接口访问权限归入 `permission_denied`，意外 `5xx` 归入 `http_5xx` 且不会计入预期权限类；原有 quiet 上下文日志降级、SDK 日志脱敏及 500 保持 ERROR 的行为不变。计数只有整数，不记录群/成员标识、请求路径、异常文本或原始日志行；累计快照通过心跳 `state/heartbeat.json` 的 `probe_stats` 字段暴露。
+
+`self_heal.py` 对相邻心跳的累计计数求差（心跳缺失/非法时 `available=false` 与全零；守护看到 daemon PID 变化或任一计数回退时只重置基线、不产生负增量），在 900 秒滑动窗口内按固定分类聚合，写入报告 `observed.probes`（`available`、`counts`、`window_counts`、`window_seconds`、`threshold`、`events`、`alerted`）。`permission_denied` 窗口计数达到阈值 `5` 时只首次追加一条固定文案告警，持续超阈值不重复；窗口过期回落后追加一次恢复提示，再次超阈值重新告警。告警状态仅保存时间戳、固定分类/来源和整数计数。自治巡检 JSON 简报在 `预期权限探测` 字段展示同口径白名单摘要（`available`、`alerted`、`window_seconds`、`threshold`、`events`、`counts`、`window_counts`），额外键或字符串（如标识、标题、正文、路径）会被忽略，不进入状态或报告。

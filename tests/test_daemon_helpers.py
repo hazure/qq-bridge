@@ -951,6 +951,131 @@ class TestSDKLogRedaction(unittest.TestCase):
         self.assertEqual(seen, [("role", True), ("member", True)])
         self.assertFalse(daemon._SDK_QUIET_EXPECTED.get())
 
+    def test_probe_stats_count_expected_permission_without_leaks(self):
+        daemon.reset_probe_stats()
+        self.addCleanup(daemon.reset_probe_stats)
+        group = self.GROUP
+        member = self.MEMBER
+
+        async def fake_request(method, path, body):
+            raise RuntimeError(f"[403] 11253 permission denied {path}")
+
+        store = Mock()
+        store.get.return_value = "unknown"
+        store.should_probe.return_value = True
+        bridge = object.__new__(daemon.Bridge)
+        bridge.cfg = dict(
+            daemon.DEFAULT_CONFIG, bot_role_check_enabled=True,
+            bot_role_probe_ttl_seconds=3600,
+            bot_member_openids=[member])
+        bridge.bot_openids = set()
+        bridge.qq = SimpleNamespace(
+            c=SimpleNamespace(request=fake_request))
+        bridge._bot_role_store = lambda: store
+        with self.assertLogs(daemon.logger, "DEBUG") as logs:
+            result = asyncio.run(bridge.get_bot_role(group, probe=True))
+        self.assertEqual(result, "unknown")
+        snapshot = daemon.probe_stats_snapshot()
+        self.assertEqual(snapshot["bot_role"]["permission_denied"], 1)
+        self.assertEqual(sum(snapshot["bot_role"].values()), 1)
+        output = "\n".join(logs.output)
+        self.assertNotIn("ERROR", output)
+        self.assertNotIn(group, output)
+        self.assertNotIn(member, output)
+
+        bridge2 = object.__new__(daemon.Bridge)
+        bridge2.cfg = dict(
+            daemon.DEFAULT_CONFIG, identity_tracking_enabled=False,
+            member_info_backoff_seconds=0)
+        bridge2._identities = {}
+        bridge2._save_identity_registry = Mock()
+
+        async def fake_req(method, path):
+            raise RuntimeError(f"[403] permission denied {path}")
+
+        bridge2.qq = SimpleNamespace(_req=fake_req)
+        with self.assertLogs(daemon.logger, "DEBUG") as logs2:
+            asyncio.run(bridge2._learn_member_name(group, member))
+        snapshot = daemon.probe_stats_snapshot()
+        self.assertEqual(snapshot["member_info"]["permission_denied"], 1)
+        self.assertEqual(sum(snapshot["member_info"].values()), 1)
+        output2 = "\n".join(logs2.output)
+        self.assertNotIn("ERROR", output2)
+        self.assertNotIn(group, output2)
+        self.assertNotIn(member, output2)
+
+    def test_probe_stats_classify_5xx_unexpected_and_export_heartbeat(self):
+        daemon.reset_probe_stats()
+        self.addCleanup(daemon.reset_probe_stats)
+        group = self.GROUP
+        member = self.MEMBER
+
+        async def fake_request(method, path, body):
+            raise RuntimeError(f"API GET {path} failed: status=500")
+
+        store = Mock()
+        store.get.return_value = "unknown"
+        store.should_probe.return_value = True
+        bridge = object.__new__(daemon.Bridge)
+        bridge.cfg = dict(
+            daemon.DEFAULT_CONFIG, bot_role_check_enabled=True,
+            bot_role_probe_ttl_seconds=3600,
+            bot_member_openids=[member])
+        bridge.bot_openids = set()
+        bridge.qq = SimpleNamespace(
+            c=SimpleNamespace(request=fake_request))
+        bridge._bot_role_store = lambda: store
+        with self.assertLogs(daemon.logger, "DEBUG"):
+            asyncio.run(bridge.get_bot_role(group, probe=True))
+        snapshot = daemon.probe_stats_snapshot()
+        self.assertEqual(snapshot["bot_role"]["http_5xx"], 1)
+        self.assertEqual(snapshot["bot_role"]["permission_denied"], 0)
+
+        bridge2 = object.__new__(daemon.Bridge)
+        bridge2.cfg = dict(
+            daemon.DEFAULT_CONFIG, identity_tracking_enabled=False,
+            member_info_backoff_seconds=0)
+        bridge2._identities = {}
+        bridge2._save_identity_registry = Mock()
+        bridge2.qq = SimpleNamespace(_req=AsyncMock(return_value={
+            "username": "SecretNick"}))
+        with self.assertLogs(daemon.logger, "INFO"):
+            asyncio.run(bridge2._learn_member_name(group, member))
+        snapshot = daemon.probe_stats_snapshot()
+        self.assertEqual(snapshot["member_info"]["ok"], 1)
+        self.assertEqual(snapshot["member_info"]["permission_denied"], 0)
+
+        bridge2.gateway_down_since = None
+        bridge2.started_at = daemon.time.time()
+        bridge2._retract_handler = SimpleNamespace(
+            latency_stats=lambda: {}, state_dir=daemon.STATE,
+            cfg=bridge2.cfg, qq=bridge2.qq)
+        bridge2.bot_openids = set()
+        bridge2._msg_inflight = 0
+        bridge2._msg_timeouts = 0
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(daemon, "INBOX", Path(tmp)):
+            payload = bridge2.heartbeat_payload()
+        self.assertEqual(payload["probe_stats"], snapshot)
+        self.assertEqual(set(payload["probe_stats"]),
+                         set(daemon._PROBE_SOURCES))
+        for source in daemon._PROBE_SOURCES:
+            self.assertEqual(set(payload["probe_stats"][source]),
+                             set(daemon._PROBE_CATEGORIES))
+            self.assertTrue(all(
+                isinstance(value, int) and 0 <= value <= 1_000_000
+                for value in payload["probe_stats"][source].values()))
+        dumped = json.dumps(payload, ensure_ascii=False)
+        self.assertNotIn(group, dumped)
+        self.assertNotIn(member, dumped)
+        self.assertNotIn("SecretNick", dumped)
+        self.assertEqual(
+            daemon._member_info_error_kind(RuntimeError("status=500")),
+            "http_5xx")
+        self.assertEqual(
+            daemon._member_info_error_kind(RuntimeError("status=403")),
+            "permission_denied")
+
     def test_install_sdk_log_filter_idempotent_and_setup_logging(self):
         root = logging.getLogger()
         handler = logging.Handler()

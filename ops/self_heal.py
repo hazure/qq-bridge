@@ -118,6 +118,13 @@ _VISION_EVENT_RE = re.compile(
     r"\bvision_event stage=(?:call|parse) "
     r"category=([a-z0-9_]{1,32})\b"
 )
+PROBE_SOURCES = ("bot_role", "member_info")
+PROBE_CATEGORIES = (
+    "ok", "permission_denied", "http_4xx", "http_5xx",
+    "timeout", "connection", "other",
+)
+PROBE_WINDOW_SECONDS = 900
+PROBE_ALERT_THRESHOLD = 5
 GIT_CONFIG_ALERT_CODES = (
     "stale_global_gitconfig_lock",
     "stale_local_gitconfig_lock",
@@ -910,6 +917,8 @@ def _load_state(path: Path) -> dict:
     state.setdefault("search_window", {"events": [], "alerted_sources": [], "full_alerted": False})
     state.setdefault("plugin_window", {"events": [], "alerted_categories": []})
     state.setdefault("vision_window", {"events": [], "alerted_categories": []})
+    state.setdefault("probe_window", {
+        "events": [], "last_totals": None, "last_pid": 0, "alerted": False})
     state.setdefault("git_config_alerts", {"active": [], "updated_at": 0})
     return state
 
@@ -976,6 +985,168 @@ def _feedback_notify_metrics(project: Path) -> dict:
         "runs": runs,
         "last": last,
     }
+
+
+def _probe_metrics(heartbeat: dict | None) -> dict:
+    """Whitelist cumulative fixed-category probe counters from heartbeat."""
+    counts = {
+        source: {category: 0 for category in PROBE_CATEGORIES}
+        for source in PROBE_SOURCES
+    }
+    result = {"available": False, "counts": counts}
+    if not isinstance(heartbeat, dict):
+        return result
+    raw = heartbeat.get("probe_stats")
+    if not isinstance(raw, dict) or not any(
+            isinstance(raw.get(source), dict) for source in PROBE_SOURCES):
+        return result
+    for source in PROBE_SOURCES:
+        raw_source = raw.get(source)
+        raw_source = raw_source if isinstance(raw_source, dict) else {}
+        for category in PROBE_CATEGORIES:
+            value = raw_source.get(category, 0)
+            try:
+                count = int(value)
+            except (TypeError, ValueError):
+                count = 0
+            counts[source][category] = max(0, min(count, 1_000_000))
+    result["available"] = True
+    return result
+
+
+def _probe_window(state: dict) -> dict:
+    window = state.get("probe_window")
+    if not isinstance(window, dict):
+        window = {}
+        state["probe_window"] = window
+    events = window.get("events")
+    if not isinstance(events, list):
+        events = []
+        window["events"] = events
+    if not isinstance(window.get("alerted"), bool):
+        window["alerted"] = False
+    return window
+
+
+def _normalize_probe_event(item: object) -> dict | None:
+    if not isinstance(item, dict):
+        return None
+    at = item.get("at")
+    source = item.get("source")
+    category = item.get("category")
+    if not isinstance(at, (int, float)) or isinstance(at, bool):
+        return None
+    if source not in PROBE_SOURCES or category not in PROBE_CATEGORIES:
+        return None
+    try:
+        count = int(item.get("count", 0) or 0)
+    except (TypeError, ValueError):
+        return None
+    if count <= 0:
+        return None
+    return {
+        "at": float(at),
+        "source": source,
+        "category": category,
+        "count": min(count, 1_000_000),
+    }
+
+
+def _update_probe_window(state: dict, heartbeat: dict | None,
+                         now: float) -> tuple[dict, list[dict]]:
+    """Track fixed-category probe deltas in a sliding window.
+
+    Delta baselines live in guardian state; a daemon PID change or any
+    counter regression resets the baseline instead of producing negative
+    deltas. Only fixed categories and counts are persisted.
+    """
+    window = _probe_window(state)
+    probe_metrics = _probe_metrics(heartbeat)
+    counts = probe_metrics["counts"]
+    pid = 0
+    if isinstance(heartbeat, dict):
+        try:
+            pid = int(heartbeat.get("pid") or 0)
+        except (TypeError, ValueError):
+            pid = 0
+    if probe_metrics["available"]:
+        previous = window.get("last_totals")
+        previous_pid = window.get("last_pid")
+        usable = isinstance(previous, dict) and previous_pid == pid
+        if usable:
+            try:
+                for source in PROBE_SOURCES:
+                    prev_source = previous.get(source)
+                    if not isinstance(prev_source, dict):
+                        usable = False
+                        break
+                    for category in PROBE_CATEGORIES:
+                        prev_count = int(prev_source.get(category, 0) or 0)
+                        if prev_count < 0 or counts[source][category] < prev_count:
+                            usable = False
+                            break
+                    if not usable:
+                        break
+            except (TypeError, ValueError):
+                usable = False
+        if usable:
+            for source in PROBE_SOURCES:
+                prev_source = previous.get(source, {})
+                for category in PROBE_CATEGORIES:
+                    prev_count = int(prev_source.get(category, 0) or 0)
+                    delta = counts[source][category] - prev_count
+                    if delta > 0:
+                        window["events"].append({
+                            "at": float(now),
+                            "source": source,
+                            "category": category,
+                            "count": min(delta, 1_000_000),
+                        })
+        window["last_totals"] = {
+            source: dict(counts[source]) for source in PROBE_SOURCES
+        }
+        window["last_pid"] = pid
+    cutoff = now - PROBE_WINDOW_SECONDS
+    events = []
+    for item in window["events"]:
+        event = _normalize_probe_event(item)
+        if event is not None and event["at"] >= cutoff:
+            events.append(event)
+    events.sort(key=lambda item: (item["at"], item["source"], item["category"]))
+    window["events"] = events
+    window_counts = {category: 0 for category in PROBE_CATEGORIES}
+    total_events = 0
+    for event in events:
+        category = event["category"]
+        window_counts[category] = min(
+            window_counts[category] + event["count"], 1_000_000)
+        total_events = min(total_events + event["count"], 1_000_000)
+    active = window_counts["permission_denied"] >= PROBE_ALERT_THRESHOLD
+    previous_alerted = bool(window.get("alerted", False))
+    notices: list[dict] = []
+    if active and not previous_alerted:
+        notices.append({
+            "type": "probe_frequency",
+            "category": "permission_denied",
+            "count": window_counts["permission_denied"],
+            "threshold": PROBE_ALERT_THRESHOLD,
+        })
+    elif not active and previous_alerted:
+        notices.append({"type": "probe_recovered",
+                        "category": "permission_denied"})
+    window["alerted"] = active
+    metrics = {
+        "available": probe_metrics["available"],
+        "counts": counts,
+        "window_seconds": PROBE_WINDOW_SECONDS,
+        "threshold": PROBE_ALERT_THRESHOLD,
+        "events": total_events,
+        "window_counts": window_counts,
+        "alerted": active,
+    }
+    window["metrics"] = metrics
+    window["updated_at"] = now
+    return metrics, notices
 
 
 def _observe(project: Path, state: dict, now: float,
@@ -1126,6 +1297,19 @@ def _observe(project: Path, state: dict, now: float,
             )
         elif kind == "vision_recovered":
             warnings.append(f"视觉接口失败已恢复：{notice['category']} 类")
+    probe_metrics, probe_notices = _update_probe_window(
+        state, heartbeat, now)
+    for notice in probe_notices:
+        kind = notice.get("type")
+        if kind == "probe_frequency":
+            warnings.append(
+                f"预期权限探测失败告警：{notice['category']} 类窗口内 "
+                f"{notice['count']} 次（阈值 {notice['threshold']}，"
+                f"窗口 {PROBE_WINDOW_SECONDS // 60} 分钟）"
+            )
+        elif kind == "probe_recovered":
+            warnings.append(
+                f"预期权限探测失败已恢复：{notice['category']} 类")
     git_config_metrics, git_config_notices = (
         _update_git_config_alerts(state, state_dir, now))
     for notice in git_config_notices:
@@ -1164,6 +1348,7 @@ def _observe(project: Path, state: dict, now: float,
                  "web_search": search_metrics, "plugins": plugin_metrics,
                  "vision": vision_metrics},
         "feedback_notify": _feedback_notify_metrics(project),
+        "probes": probe_metrics,
         "deploy": {"git_config": git_config_metrics},
     }
     return issues, observation, warnings
