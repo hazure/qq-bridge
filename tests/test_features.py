@@ -4637,6 +4637,64 @@ def test_feedback_notify_batch_ratelimit(tmp):
           state_now["chat_sends"][digest] == [t0 + 3601])
 
 
+def test_feedback_notify_observability(tmp):
+    from features import FeedbackStore
+    base = Path(tmp) / "feedback_notify_obs"
+    state = base / "state"
+    state.mkdir(parents=True)
+    store = FeedbackStore(state)
+    stats = {
+        "messages_sent": 2,
+        "merged_messages": 1,
+        "merged_entries": 3,
+        "delayed_entries": 4,
+        "delayed_per_message": 1,
+        "delayed_rate_limit": 3,
+        "chats_sent": 2,
+        "chats_failed": 1,
+        "entries_sent": 3,
+        "entries_failed": 1,
+        "skipped_no_recipient": 2,
+        "target": "GROUPOIDOBS001",
+        "title": "敏感标题不能入状态",
+        "text": "正文不能入状态",
+    }
+    obs = store.record_notify_observability(stats, now=60000.0)
+    check("observability stores whitelisted counts only",
+          set(obs["last"]) == set(FeedbackStore._NOTIFY_OBS_COUNTERS)
+          and obs["last"]["merged_messages"] == 1
+          and obs["last"]["merged_entries"] == 3
+          and obs["last"]["delayed_entries"] == 4
+          and obs["last"]["delayed_per_message"] == 1
+          and obs["last"]["delayed_rate_limit"] == 3
+          and obs["last"]["chats_sent"] == 2
+          and obs["last"]["chats_failed"] == 1
+          and obs["last"]["skipped_no_recipient"] == 2
+          and obs["runs"] == 1
+          and obs["updated_at"].endswith("+00:00"))
+    raw = store.notify_path.read_text(encoding="utf-8")
+    check("observability state excludes injected secrets",
+          "GROUPOIDOBS001" not in raw
+          and "敏感标题不能入状态" not in raw
+          and "正文不能入状态" not in raw)
+    bad = store.record_notify_observability({
+        "messages_sent": -5,
+        "merged_entries": "not-a-number",
+        "chats_failed": True,
+        "delayed_entries": 10 ** 12,
+        "unknown_field": 9,
+    }, now=60001.0)
+    check("observability clamps invalid counters and increments runs",
+          bad["runs"] == 2
+          and bad["last"]["messages_sent"] == 0
+          and bad["last"]["merged_entries"] == 0
+          and bad["last"]["chats_failed"] == 1
+          and bad["last"]["delayed_entries"] == 1_000_000
+          and "unknown_field" not in bad["last"]
+          and "unknown_field" not in store.notify_path.read_text(
+              encoding="utf-8"))
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         test_memory(tmp)
@@ -4649,6 +4707,7 @@ def main():
         test_problem_md_feedback(tmp)
         test_feedback_notify(tmp)
         test_feedback_notify_batch_ratelimit(tmp)
+        test_feedback_notify_observability(tmp)
         test_feedback_concurrency(tmp)
         test_log_redaction(tmp)
         test_stickers(tmp)

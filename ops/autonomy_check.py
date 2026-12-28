@@ -63,6 +63,14 @@ _PR_MARK_RE = re.compile(r"PR\s*#(\d{1,5})\b")
 _COMMIT_PR_RE = re.compile(r"\(#(\d{1,5})\)")
 PATCH_COVERAGE_THRESHOLD = 0.6
 _CONSISTENCY_GIT_TIMEOUT = 10.0
+_FEEDBACK_NOTIFY_COUNTERS = (
+    "messages_sent", "merged_messages", "merged_entries",
+    "delayed_entries", "delayed_per_message", "delayed_rate_limit",
+    "chats_sent", "chats_failed", "entries_sent", "entries_failed",
+    "skipped_no_recipient",
+)
+_FEEDBACK_NOTIFY_TS_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?\+00:00$")
 
 
 def read_json(path: Path) -> dict:
@@ -378,6 +386,29 @@ def health_summary(latest: dict) -> str:
         work_order_summary.get("file")
         if isinstance(work_order_summary.get("file"), dict) else {}
     )
+    feedback_notify = (
+        obs.get("feedback_notify")
+        if isinstance(obs.get("feedback_notify"), dict) else {}
+    )
+    feedback_last = (
+        feedback_notify.get("last")
+        if isinstance(feedback_notify.get("last"), dict) else {}
+    )
+    feedback_updated_at = feedback_notify.get("updated_at")
+    if not isinstance(feedback_updated_at, str) or not (
+            _FEEDBACK_NOTIFY_TS_RE.match(feedback_updated_at)):
+        feedback_updated_at = ""
+    try:
+        feedback_runs = max(0, int(feedback_notify.get("runs", 0) or 0))
+    except (TypeError, ValueError):
+        feedback_runs = 0
+    feedback_counts = {}
+    for name in _FEEDBACK_NOTIFY_COUNTERS:
+        try:
+            value = int(feedback_last.get(name, 0) or 0)
+        except (TypeError, ValueError):
+            value = 0
+        feedback_counts[name] = max(0, min(value, 1_000_000))
     fields = {
         "守护状态": str(latest.get("status") or "unknown"),
         "守护报告时间": stamp(float(latest.get("at") or 0)),
@@ -405,6 +436,12 @@ def health_summary(latest: dict) -> str:
             "events": vision.get("events", 0),
             "categories": vision.get("categories") or {},
             "alerted": bool(vision.get("alerted")),
+        },
+        "反馈通知观测": {
+            "available": bool(feedback_notify.get("available", False)),
+            "updated_at": feedback_updated_at,
+            "runs": feedback_runs,
+            "last": feedback_counts,
         },
         "未闭环问题": issues,
         "工单状态": {

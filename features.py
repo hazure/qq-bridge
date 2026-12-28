@@ -4959,6 +4959,13 @@ class FeedbackStore:
         r"^### \[[ xX]\] (fb-[0-9A-Za-z]+)\b([^\n]*)\n(.*?)(?=^### |\Z)",
         re.M | re.S)
     _CHAT_NOTICE_HISTORY_CAP = 64
+    _NOTIFY_OBS_COUNTERS = (
+        "messages_sent", "merged_messages", "merged_entries",
+        "delayed_entries", "delayed_per_message", "delayed_rate_limit",
+        "chats_sent", "chats_failed", "entries_sent", "entries_failed",
+        "skipped_no_recipient",
+    )
+    _NOTIFY_OBS_MAX_COUNT = 1_000_000
 
     def __init__(self, state_dir: Path, problem_path: Optional[Path] = None) -> None:
         self.state_dir = Path(state_dir)
@@ -5195,7 +5202,47 @@ class FeedbackStore:
             state["attempts"] = {}
         if not isinstance(state.get("chat_sends"), dict):
             state["chat_sends"] = {}
+        if not isinstance(state.get("observability"), dict):
+            state["observability"] = {}
         return state
+
+    def record_notify_observability(
+            self, stats: dict, now: Optional[float] = None) -> dict:
+        """Persist redacted counters for the latest notice pass.
+
+        Only fixed non-negative integer counters, a run count and a UTC
+        timestamp are stored; arbitrary keys/strings are ignored so no
+        target ids, titles or message bodies can enter state.
+        """
+        now = time.time() if now is None else float(now)
+        stats = stats if isinstance(stats, dict) else {}
+        last = {}
+        for field in self._NOTIFY_OBS_COUNTERS:
+            value = stats.get(field, 0)
+            try:
+                count = int(value)
+            except (TypeError, ValueError):
+                count = 0
+            last[field] = max(0, min(count, self._NOTIFY_OBS_MAX_COUNT))
+        with _state_lock(self.notify_path):
+            state = self._load_notify_state()
+            previous = state.get("observability")
+            runs = 0
+            if isinstance(previous, dict):
+                try:
+                    runs = max(0, int(previous.get("runs", 0)))
+                except (TypeError, ValueError):
+                    runs = 0
+            obs = {
+                "updated_at": datetime.fromtimestamp(
+                    now, timezone.utc).isoformat(),
+                "updated_ts": now,
+                "runs": runs + 1,
+                "last": last,
+            }
+            state["observability"] = obs
+            _write_json_atomic(self.notify_path, state)
+        return obs
 
     def _ensure_notify_state(self) -> None:
         """Baseline already-done entries once, so upgrading never
