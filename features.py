@@ -4086,6 +4086,28 @@ def _search_error_code(exc) -> str:
     return "other"
 
 
+_SEARCH_RETRYABLE_CODES = frozenset({
+    "timeout", "connection_failed", "other", "http_408",
+})
+
+
+def _search_error_retryable(code: str) -> bool:
+    """Only transient failures justify an immediate retry.
+
+    Deterministic local policy/SSRF refusals, redirect limits, upstream
+    anti-bot responses, 4xx client errors and parse failures must not be
+    retried: repeating them wastes the shared budget and can aggravate
+    anti-bot throttling.
+    """
+    code = str(code or "").strip().lower()
+    if code in _SEARCH_RETRYABLE_CODES:
+        return True
+    if (code.startswith("http_") and len(code) == 8
+            and code[5:].isdigit()):
+        return 500 <= int(code[5:]) <= 599
+    return False
+
+
 def _search_error_label(code: str) -> str:
     labels = {
         "fake_ip_denied": "代理 Fake-IP 解析被拒（检查 web_allow_proxy_fake_ip）",
@@ -4199,6 +4221,8 @@ def web_search(query: str, *, timeout: float = 15, limit: int = 5,
                 break
             except Exception as exc:
                 last_code = _search_error_code(exc)
+                if not _search_error_retryable(last_code):
+                    return name, [], last_code
                 if attempt + 1 >= attempts:
                     return name, [], last_code
         try:
@@ -4576,6 +4600,8 @@ def android_package_lookup(package: str, *, timeout: float = 15,
                 last_code = _search_error_code(exc)
                 if last_code in ("http_404", "http_410"):
                     return name, None, "not_found"
+                if not _search_error_retryable(last_code):
+                    return name, None, last_code
                 if attempt + 1 >= attempts:
                     return name, None, last_code
                 continue
