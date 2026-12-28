@@ -6085,16 +6085,21 @@ class Bridge(OutboundSender):
         Skipped group full-messages (and any message the agent chose not
         to answer) otherwise stay in inbox/ forever: _archive only ran
         when a reply file appeared, so inbox_pending grew without bound.
+        Group records use the shorter group_reply_window_seconds, matching
+        outbox expiry and reconnect recovery.
         """
         while True:
             try:
-                window = float(self.cfg["reply_window_seconds"])
+                c2c_window = float(self.cfg["reply_window_seconds"])
+                group_window = float(self.cfg.get(
+                    "group_reply_window_seconds", 270))
                 now = time.time()
                 for path in sorted(INBOX.glob("*.json")):
                     if path.name.startswith("."):
                         continue
                     if (OUTBOX / path.name).exists():
                         continue  # a reply is queued; outbox loop owns it
+                    record = {}
                     try:
                         record = json.loads(path.read_text(encoding="utf-8"))
                         if record.get('recall_authorized') and record.get('bound_target'):
@@ -6102,11 +6107,15 @@ class Bridge(OutboundSender):
                         received_ts = _parse_iso(str(record.get("received_at", "")))
                     except (json.JSONDecodeError, OSError):
                         received_ts = None
+                    if not isinstance(record, dict):
+                        record = {}
                     if received_ts is None:
                         try:
                             received_ts = path.stat().st_mtime
                         except OSError:
                             continue
+                    window = (group_window if record.get("scene") == "group"
+                              else c2c_window)
                     if now - received_ts > window:
                         logger.info(
                             "inbox sweep: archiving unanswered msg_fp=%s msg_len=%d (age %.0fs)",

@@ -13,6 +13,7 @@ import os
 import subprocess
 import tempfile
 import threading
+import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import AsyncMock, Mock, patch
@@ -558,6 +559,61 @@ class TestInboundLogRedaction(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(raw_id, output)
             self.assertNotIn("ROBOT1.0_", output)
             self.assertTrue((done / f"{raw_id}.SKIPPED").exists())
+
+    async def test_inbox_sweep_uses_group_window_for_group_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inbox = root / "inbox"
+            outbox = root / "outbox"
+            done = root / "done"
+            inbox.mkdir()
+            outbox.mkdir()
+            done.mkdir()
+            now = time.time()
+            old_group = "ROBOT1.0_" + "G" * 48
+            old_c2c = "ROBOT1.0_" + "C" * 48
+            fresh_group = "ROBOT1.0_" + "F" * 48
+            records = [
+                (old_group, "group", now - 600),
+                (old_c2c, "c2c", now - 600),
+                (fresh_group, "group", now - 100),
+            ]
+            for msg_id, scene, ts in records:
+                record = {
+                    "msg_id": msg_id,
+                    "scene": scene,
+                    "received_at": time.strftime(
+                        "%Y-%m-%dT%H:%M:%S+00:00",
+                        time.gmtime(ts)),
+                }
+                (inbox / f"{msg_id}.json").write_text(
+                    json.dumps(record), encoding="utf-8")
+            with patch.multiple(daemon, INBOX=inbox, OUTBOX=outbox,
+                                DONE=done):
+                bridge = self._bridge(
+                    reply_window_seconds=3300,
+                    group_reply_window_seconds=270)
+                bridge._progress_file = root / "progress.json"
+                with self.assertLogs(daemon.logger, "INFO") as logs:
+                    task = asyncio.create_task(bridge.inbox_sweep_loop())
+                    await asyncio.sleep(0)
+                    await asyncio.sleep(0)
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+            output = "\n".join(logs.output)
+            self.assertTrue((done / f"{old_group}.SKIPPED").exists())
+            self.assertFalse((inbox / f"{old_group}.json").exists())
+            self.assertTrue((inbox / f"{old_c2c}.json").exists())
+            self.assertFalse((done / f"{old_c2c}.SKIPPED").exists())
+            self.assertTrue((inbox / f"{fresh_group}.json").exists())
+            self.assertFalse((done / f"{fresh_group}.SKIPPED").exists())
+            self.assertNotIn(old_group, output)
+            self.assertNotIn(old_c2c, output)
+            self.assertNotIn(fresh_group, output)
+            self.assertIn("msg_fp=" + daemon._id_digest(old_group), output)
 
     def test_moderation_skip_logs_redact_group_id(self):
         group = 'SECRET-GROUP-ID-9876543210'
