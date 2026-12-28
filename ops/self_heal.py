@@ -9,8 +9,10 @@ conditions that need a human or an isolated coding worker.
 from __future__ import annotations
 
 import argparse
+import copy
 import fcntl
 import json
+import math
 import os
 import re
 import socket
@@ -125,6 +127,13 @@ PROBE_CATEGORIES = (
 )
 PROBE_WINDOW_SECONDS = 900
 PROBE_ALERT_THRESHOLD = 5
+TREND_WINDOW_SECONDS = 900
+TREND_SUSTAINED_THRESHOLD = 3
+TREND_FLAP_EPISODES_THRESHOLD = 3
+TREND_GAP_SECONDS = 100
+TREND_STATUSES = ("healthy", "repaired", "degraded", "repair_failed")
+_TREND_STATUSES = frozenset(TREND_STATUSES)
+TREND_MAX_ENTRIES = 120
 GIT_CONFIG_ALERT_CODES = (
     "stale_global_gitconfig_lock",
     "stale_local_gitconfig_lock",
@@ -919,6 +928,10 @@ def _load_state(path: Path) -> dict:
     state.setdefault("vision_window", {"events": [], "alerted_categories": []})
     state.setdefault("probe_window", {
         "events": [], "last_totals": None, "last_pid": 0, "alerted": False})
+    state.setdefault("health_trend", {
+        "entries": [], "last_at": 0.0,
+        "degraded_alerted": False, "gap_alerted": False,
+    })
     state.setdefault("git_config_alerts", {"active": [], "updated_at": 0})
     return state
 
@@ -1147,6 +1160,185 @@ def _update_probe_window(state: dict, heartbeat: dict | None,
     window["metrics"] = metrics
     window["updated_at"] = now
     return metrics, notices
+
+
+def _trend_state(state: dict) -> dict:
+    """Normalize the minute-level health trend to a strict whitelist."""
+    raw = state.get("health_trend")
+    if not isinstance(raw, dict):
+        raw = {}
+    entries: list[dict] = []
+    raw_entries = raw.get("entries")
+    if isinstance(raw_entries, list):
+        for item in raw_entries:
+            if not isinstance(item, dict):
+                continue
+            at = item.get("at")
+            status = item.get("status")
+            if not isinstance(at, (int, float)) or isinstance(at, bool):
+                continue
+            at = float(at)
+            if not math.isfinite(at) or at <= 0:
+                continue
+            if not isinstance(status, str) or status not in _TREND_STATUSES:
+                continue
+            entries.append({"at": at, "status": status})
+    entries.sort(key=lambda entry: entry["at"])
+    entries = entries[-TREND_MAX_ENTRIES:]
+    last_at = raw.get("last_at")
+    if not isinstance(last_at, (int, float)) or isinstance(last_at, bool):
+        last_at = 0.0
+    last_at = float(last_at)
+    if not math.isfinite(last_at) or last_at < 0:
+        last_at = 0.0
+    if last_at <= 0 and entries:
+        last_at = entries[-1]["at"]
+    trend = {
+        "entries": entries,
+        "last_at": last_at,
+        "degraded_alerted": raw.get("degraded_alerted") is True,
+        "gap_alerted": raw.get("gap_alerted") is True,
+    }
+    state["health_trend"] = trend
+    return trend
+
+
+def _trend_metrics(trend: dict, now: float, last_gap_s: float = 0.0,
+                   gap_missed: int = 0) -> dict:
+    cutoff = now - TREND_WINDOW_SECONDS
+    entries = [
+        entry for entry in trend["entries"]
+        if entry["at"] >= cutoff and entry["at"] <= now + 5
+    ]
+    counts = {status: 0 for status in TREND_STATUSES}
+    for entry in entries:
+        counts[entry["status"]] = counts.get(entry["status"], 0) + 1
+    healthy = counts["healthy"]
+    abnormal = len(entries) - healthy
+    consecutive = 0
+    for entry in reversed(entries):
+        if entry["status"] == "healthy":
+            break
+        consecutive += 1
+    episodes = 0
+    in_abnormal = False
+    missed = 0
+    max_gap = 0.0
+    for index, entry in enumerate(entries):
+        is_abnormal = entry["status"] != "healthy"
+        if is_abnormal and not in_abnormal:
+            episodes += 1
+        in_abnormal = is_abnormal
+        if index:
+            gap = entry["at"] - entries[index - 1]["at"]
+            if gap > max_gap:
+                max_gap = gap
+            if gap > TREND_GAP_SECONDS:
+                missed += max(1, int(gap // 60) - 1)
+    if last_gap_s > TREND_GAP_SECONDS and not any(
+            abs(entry["at"] - (now - last_gap_s)) < 1e-6 for entry in entries):
+        missed += gap_missed
+    if last_gap_s > max_gap:
+        max_gap = last_gap_s
+    degraded_alerted = trend.get("degraded_alerted") is True
+    gap_alerted = trend.get("gap_alerted") is True
+    return {
+        "window_seconds": TREND_WINDOW_SECONDS,
+        "runs": len(entries),
+        "healthy": healthy,
+        "repaired": counts["repaired"],
+        "degraded": counts["degraded"],
+        "repair_failed": counts["repair_failed"],
+        "abnormal": abnormal,
+        "consecutive_abnormal": consecutive,
+        "abnormal_episodes": episodes,
+        "missed_runs": missed,
+        "max_gap_s": round(max_gap, 1),
+        "last_gap_s": round(max(0.0, last_gap_s), 1),
+        "degraded_alerted": degraded_alerted,
+        "gap_alerted": gap_alerted,
+        "alerted": bool(degraded_alerted or gap_alerted),
+    }
+
+
+def _update_health_trend(state: dict, status: str, now: float,
+                         *, dry_run: bool = False) -> tuple[dict, list[dict]]:
+    """Aggregate minute-level health into a 15-minute deduplicated trend."""
+    if dry_run:
+        snapshot = {"health_trend": copy.deepcopy(state.get("health_trend"))}
+        return _trend_metrics(_trend_state(snapshot), now), []
+    trend = _trend_state(state)
+    if status not in _TREND_STATUSES:
+        status = "degraded"
+    previous_last_at = trend["last_at"]
+    gap_s = 0.0
+    if previous_last_at > 0 and previous_last_at <= now + 5:
+        gap_s = max(0.0, now - previous_last_at)
+    missed_now = 0
+    if gap_s > TREND_GAP_SECONDS:
+        missed_now = max(1, int(gap_s // 60) - 1)
+    notices: list[dict] = []
+    gap_active = gap_s > TREND_GAP_SECONDS
+    if gap_active and not trend["gap_alerted"]:
+        trend["gap_alerted"] = True
+        notices.append({
+            "type": "trend_gap", "gap_s": round(gap_s, 1),
+            "missed_runs": missed_now,
+        })
+    elif not gap_active and trend["gap_alerted"]:
+        trend["gap_alerted"] = False
+        notices.append({"type": "trend_gap_recovered"})
+    cutoff = now - TREND_WINDOW_SECONDS
+    entries = [
+        entry for entry in trend["entries"]
+        if entry["at"] >= cutoff and entry["at"] <= now + 5
+    ]
+    entries.append({"at": float(now), "status": status})
+    entries.sort(key=lambda entry: entry["at"])
+    trend["entries"] = entries[-TREND_MAX_ENTRIES:]
+    trend["last_at"] = float(now)
+    metrics = _trend_metrics(
+        trend, now, last_gap_s=gap_s, gap_missed=missed_now)
+    active = (
+        metrics["consecutive_abnormal"] >= TREND_SUSTAINED_THRESHOLD
+        or metrics["abnormal_episodes"] >= TREND_FLAP_EPISODES_THRESHOLD
+    )
+    if active and not trend["degraded_alerted"]:
+        trend["degraded_alerted"] = True
+        notices.append({
+            "type": "trend_degraded",
+            "consecutive": metrics["consecutive_abnormal"],
+            "episodes": metrics["abnormal_episodes"],
+        })
+    elif not active and trend["degraded_alerted"]:
+        trend["degraded_alerted"] = False
+        notices.append({"type": "trend_recovered"})
+    metrics["degraded_alerted"] = trend["degraded_alerted"]
+    metrics["alerted"] = bool(
+        trend["degraded_alerted"] or trend["gap_alerted"])
+    return metrics, notices
+
+
+def _trend_notice_warnings(notices: list[dict]) -> list[str]:
+    warnings: list[str] = []
+    for notice in notices:
+        kind = notice.get("type")
+        if kind == "trend_degraded":
+            warnings.append(
+                f"健康趋势告警：窗口内异常运行连续 "
+                f"{notice['consecutive']} 次/异常片段 "
+                f"{notice['episodes']} 段（窗口 "
+                f"{TREND_WINDOW_SECONDS // 60} 分钟）")
+        elif kind == "trend_recovered":
+            warnings.append("健康趋势已恢复：窗口内指标回到正常范围")
+        elif kind == "trend_gap":
+            warnings.append(
+                f"守护运行间隔告警：本次距上次成功报告约 "
+                f"{round(notice['gap_s'])} 秒，疑似漏跑 "
+                f"{notice['missed_runs']} 次")
+        elif kind == "trend_gap_recovered":
+            warnings.append("守护运行间隔已恢复正常")
+    return warnings
 
 
 def _observe(project: Path, state: dict, now: float,
@@ -1852,6 +2044,14 @@ def run(args: argparse.Namespace) -> dict:
             status = "degraded"
         else:
             status = "healthy"
+        if args.dry_run:
+            observation["trend"], _ = _update_health_trend(
+                state, status, now, dry_run=True)
+        else:
+            trend_metrics, trend_notices = _update_health_trend(
+                state, status, now)
+            observation["trend"] = trend_metrics
+            warnings.extend(_trend_notice_warnings(trend_notices))
         report = {
             "version": VERSION, "at": now, "status": status,
             "observed": observation, "issues": issues, "warnings": warnings,

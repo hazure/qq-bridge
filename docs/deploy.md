@@ -149,3 +149,13 @@ vision_event stage=<call|parse> category=<http_4xx|http_5xx|timeout|invalid_json
 `daemon.py` 在群角色探测（`get_bot_role`）与成员昵称回填（`_learn_member_name`）中，对每次实际 API 探测按固定来源与固定分类做进程内累计计数：来源仅 `bot_role`/`member_info`，分类仅 `ok`/`permission_denied`/`http_4xx`/`http_5xx`/`timeout`/`connection`/`other`（单个计数上限 `1_000_000`）。预期 `403`/`11253`/`permission denied`/`Forbidden`/无接口访问权限归入 `permission_denied`，`400`/`404` 归入 `http_4xx`（视为预期探测噪声，不计入 `permission_denied`），意外 `5xx` 归入 `http_5xx` 且不会计入预期权限类；quiet 上下文中预期失败（400/403/404，含成员探测 `[400]`，及 11253/permission denied）的 SDK 错误日志在过滤器内直接抑制、不输出 traceback，不触发守护 `runtime_traceback` 工单，意外 `5xx` 仍保持脱敏 ERROR 输出，SDK 日志脱敏行为不变。计数只有整数，不记录群/成员标识、请求路径、异常文本或原始日志行；累计快照通过心跳 `state/heartbeat.json` 的 `probe_stats` 字段暴露。
 
 `self_heal.py` 对相邻心跳的累计计数求差（心跳缺失/非法时 `available=false` 与全零；守护看到 daemon PID 变化或任一计数回退时只重置基线、不产生负增量），在 900 秒滑动窗口内按固定分类聚合，写入报告 `observed.probes`（`available`、`counts`、`window_counts`、`window_seconds`、`threshold`、`events`、`alerted`）。`permission_denied` 窗口计数达到阈值 `5` 时只首次追加一条固定文案告警，持续超阈值不重复；窗口过期回落后追加一次恢复提示，再次超阈值重新告警。告警状态仅保存时间戳、固定分类/来源和整数计数。自治巡检 JSON 简报在 `预期权限探测` 字段展示同口径白名单摘要（`available`、`alerted`、`window_seconds`、`threshold`、`events`、`counts`、`window_counts`），额外键或字符串（如标识、标题、正文、路径）会被忽略，不进入状态或报告。
+
+## 健康趋势窗口与告警去重
+
+`self_heal.py` 在每次守护运行结束后，将本次结果按固定白名单枚举（`healthy`、`repaired`、`degraded`、`repair_failed`）追加到 `guardian_state.json` 的 `health_trend`：只保存时间戳与固定状态，不保存原始日志、错误详情、用户/群标识或消息正文；读取时丢弃非法条目并最多保留最近 `120` 条。
+
+- 900 秒滑动窗口内聚合当前与历史运行：统计各状态次数、异常次数、末尾连续异常次数、异常片段数、漏跑次数与最大/最近运行间隔。
+- 持续异常（末尾连续非 `healthy` 达到 `3` 次）或抖动（窗口内异常片段达到 `3` 段）只首次追加一条固定中文告警；条件解除后追加一次恢复提示，之后再次满足才重新告警。窗口内旧条目滑出后重新计算，避免重复刷屏。
+- 相邻两次成功报告间隔超过 `100` 秒视为疑似漏跑（例如 guardian 因 I/O 阻塞被 systemd 超时终止），首次出现追加间隔告警并估算漏跑次数，恢复正常间隔后追加一次恢复提示；再次超时重新告警。
+- 指标写入守护报告 `observed.trend`（`window_seconds`、`runs`、`healthy`、`repaired`、`degraded`、`repair_failed`、`abnormal`、`consecutive_abnormal`、`abnormal_episodes`、`missed_runs`、`max_gap_s`、`last_gap_s`、`degraded_alerted`、`gap_alerted`、`alerted`），`--dry-run` 只读计算快照，不修改状态也不追加告警。
+- 自治巡检 JSON 简报在 `健康趋势` 字段展示同口径白名单摘要；整数限幅 `0..1_000_000`，间隔秒数限幅 `0..86400`，布尔字段仅接受 JSON `true`，字符串或额外键被忽略，缺失时默认 `0`/`false`。
