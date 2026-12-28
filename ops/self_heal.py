@@ -90,6 +90,18 @@ SEARCH_SOURCES = (
     "moegirl", "wikipedia", "cnbing", "bing_rss", "baidu", "sogou",
     "duckduckgo",
 )
+SEARCH_SOURCE_PROVIDERS = {
+    "moegirl": "moegirl",
+    "wikipedia": "wikipedia",
+    "cnbing": "bing",
+    "bing_rss": "bing",
+    "baidu": "baidu",
+    "sogou": "sogou",
+    "duckduckgo": "duckduckgo",
+}
+SEARCH_PROVIDERS = (
+    "moegirl", "wikipedia", "bing", "baidu", "sogou", "duckduckgo",
+)
 _SEARCH_SOURCES = frozenset(SEARCH_SOURCES)
 _SEARCH_ERROR_RE = re.compile(
     r"^(?:http_[1-5]\d\d|http_error|timeout|fake_ip_denied|allowlist|"
@@ -689,6 +701,17 @@ def _update_search_window(state: dict, now: float) -> tuple[dict, list[dict]]:
         len(trend_healthy_sources) == 1
         and bool(trend_degraded_sources)
     )
+    healthy_providers = {
+        SEARCH_SOURCE_PROVIDERS[name] for name in trend_healthy_sources
+    }
+    trend_healthy_providers = [
+        provider for provider in SEARCH_PROVIDERS
+        if provider in healthy_providers
+    ]
+    single_provider_dependency = (
+        len(trend_healthy_providers) == 1
+        and bool(trend_degraded_sources)
+    )
     anti_bot_sources = [
         name for name in SEARCH_SOURCES if stats[name]["anti_bot"] > 0
     ]
@@ -718,10 +741,12 @@ def _update_search_window(state: dict, now: float) -> tuple[dict, list[dict]]:
         "trend_calls": len(trend_events),
         "trend_sources": trend_stats,
         "trend_healthy_sources": trend_healthy_sources,
+        "trend_healthy_providers": trend_healthy_providers,
         "trend_degraded_sources": trend_degraded_sources,
         "trend_anti_bot_sources": trend_anti_bot_sources,
         "trend_parse_error_sources": trend_parse_error_sources,
         "trend_single_source_dependency": single_source_dependency,
+        "trend_single_provider_dependency": single_provider_dependency,
         "trend_truncated": bool(window["trend_truncated"]),
     }
     window["metrics"] = metrics
