@@ -398,7 +398,7 @@ class WebSearchResilience(unittest.TestCase):
         self.assertIn('web_search failed', combined)
         self.assertIn('web_search rejected', combined)
 
-    def test_http_error_classification_retries_only_allowed_source(self):
+    def test_http_403_and_policy_failures_are_not_retried(self):
         cfg = self.search_cfg(web_search_allowed_hosts=['baidu.com'],
                               web_search_retries=1)
         opened = []
@@ -420,13 +420,81 @@ class WebSearchResilience(unittest.TestCase):
                 self.assertLogs(features.logger, 'WARNING') as logs:
             out = features.run_web_tool(
                 'web_search', {'query': 'Q_SECRET'}, cfg)
-        self.assertEqual(opened, ['www.baidu.com', 'www.baidu.com'])
+        # Only the allowlisted source is contacted, and HTTP 403 anti-bot
+        # responses are not retried; the other sources fail local policy
+        # checks and are also attempted once.
+        self.assertEqual(opened, ['www.baidu.com'])
         self.assertIn('工具调用失败', out)
         self.assertIn('HTTP 403 失败[http_403]', out)
         self.assertIn('域名不在搜索白名单', out)
         combined = out + '\n'.join(logs.output)
         self.assertNotIn('Q_SECRET', combined)
         self.assertIn('web_search failed', combined)
+
+    def test_retry_classification_skips_deterministic_failures(self):
+        for code in ('timeout', 'connection_failed', 'other',
+                     'http_408', 'http_500', 'http_502', 'http_503'):
+            self.assertTrue(features._search_error_retryable(code), code)
+        for code in ('fake_ip_denied', 'allowlist', 'dns_resolve_failed',
+                     'non_public', 'redirect_limit', 'anti_bot',
+                     'parse_error', 'empty', 'http_302', 'http_400',
+                     'http_404', 'http_410', 'http_429'):
+            self.assertFalse(features._search_error_retryable(code), code)
+
+        bing_html = (
+            '<h2><a href="https://example.com/result">QWORD 结果</a></h2>'
+            '<p>QWORD 摘要</p>')
+        failures = {
+            'moegirl': 'fake_ip_denied',
+            'wikipedia': 'non-public destination',
+            'bing_rss': 'HTTP 403',
+            'baidu': 'HTTP 302',
+            'sogou': 'HTTP 429',
+        }
+        counts = defaultdict(int)
+        lock = threading.Lock()
+
+        def fetch(url):
+            name = self.source_for(url)
+            with lock:
+                counts[name] += 1
+            if name == 'cnbing':
+                return bing_html
+            if name == 'duckduckgo':
+                raise features.FetchError('connection_failed')
+            raise features.FetchError(failures[name])
+
+        with self.assertLogs(features.logger, 'INFO') as logs:
+            out = features.web_search(
+                'QWORD', fetcher=fetch, retries=2)
+        self.assertIn('QWORD 结果', out)
+        self.assertEqual(dict(counts), {
+            'moegirl': 1, 'wikipedia': 1, 'cnbing': 1, 'bing_rss': 1,
+            'baidu': 1, 'sogou': 1, 'duckduckgo': 3})
+        combined = '\n'.join(logs.output)
+        for pair in ("'moegirl': 'fake_ip_denied'",
+                     "'wikipedia': 'non_public'",
+                     "'bing_rss': 'http_403'",
+                     "'baidu': 'http_302'",
+                     "'sogou': 'http_429'",
+                     "'duckduckgo': 'connection_failed'"):
+            self.assertIn(pair, combined)
+        self.assertNotIn('QWORD', combined)
+
+        calls = []
+
+        def flaky(url):
+            calls.append(url)
+            if len(calls) == 1:
+                raise features.FetchError('HTTP 503')
+            return bing_html
+
+        one = [('cnbing', 'https://cn.bing.com/', 'html', '')]
+        with patch.object(features, '_search_sources', return_value=one), \
+                self.assertLogs(features.logger, 'INFO'):
+            out = features.web_search('QWORD', fetcher=flaky, retries=1)
+        self.assertEqual(len(calls), 2)
+        self.assertIn('QWORD 结果', out)
 
     def test_total_budget_bounds_slow_source_and_returns_partial(self):
         release = threading.Event()
@@ -753,6 +821,38 @@ class AndroidPackageLookup(unittest.TestCase):
         self.assertIn('matched=2', combined)
         for secret in ('secret.example', 'LEAK_MARKER', 'timed out'):
             self.assertNotIn(secret, combined)
+
+    def test_deterministic_failures_are_not_retried(self):
+        counts = defaultdict(int)
+        lock = threading.Lock()
+
+        def fetch(url):
+            host = urllib.parse.urlparse(url).hostname
+            with lock:
+                counts[host] += 1
+            if host == 'sj.qq.com':
+                raise features.FetchError('HTTP 403')
+            if host == 'app.mi.com':
+                raise features.FetchError('fake_ip_denied')
+            if host == 'play.google.com':
+                raise features.FetchError('HTTP 404')
+            raise TimeoutError('timed out https://secret.example/ LEAK')
+
+        with self.assertLogs(features.logger, 'INFO') as logs:
+            out = features.android_package_lookup(
+                self.PACKAGE, fetcher=fetch, retries=2)
+        self.assertEqual(dict(counts), {
+            'sj.qq.com': 1, 'app.mi.com': 1, 'play.google.com': 1,
+            'f-droid.org': 3})
+        self.assertIn('未在固定应用商店来源查到该包名', out)
+        self.assertIn('HTTP 403 失败[http_403]', out)
+        self.assertIn('代理 Fake-IP 解析被拒', out)
+        self.assertIn('未收录[not_found]', out)
+        self.assertIn('超时[timeout]', out)
+        combined = out + '\n'.join(logs.output)
+        for secret in ('secret.example', 'LEAK'):
+            self.assertNotIn(secret, combined)
+        self.assertNotIn(self.PACKAGE, '\n'.join(logs.output))
 
     def test_total_budget_bounds_slow_source(self):
         pages = self.pages()
