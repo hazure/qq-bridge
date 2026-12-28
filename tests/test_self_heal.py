@@ -1813,6 +1813,282 @@ class ProbeObservabilityTests(unittest.TestCase):
             set(self_heal.PROBE_CATEGORIES))
 
 
+class HealthTrendTests(unittest.TestCase):
+    def state(self):
+        return self_heal._load_state(
+            Path(tempfile.gettempdir()) / "nonexistent-trend-state.json")
+
+    def test_healthy_sequence_metrics(self):
+        state = self.state()
+        metrics, notices = self_heal._update_health_trend(
+            state, "healthy", BASE)
+        self.assertEqual(notices, [])
+        self.assertEqual(metrics["runs"], 1)
+        self.assertEqual(metrics["healthy"], 1)
+        self.assertEqual(metrics["abnormal"], 0)
+        self.assertEqual(metrics["last_gap_s"], 0.0)
+        self.assertFalse(metrics["alerted"])
+        metrics, notices = self_heal._update_health_trend(
+            state, "repaired", BASE + 60)
+        self.assertEqual(notices, [])
+        self.assertEqual(metrics["runs"], 2)
+        self.assertEqual(metrics["healthy"], 1)
+        self.assertEqual(metrics["repaired"], 1)
+        self.assertEqual(metrics["abnormal"], 1)
+        self.assertEqual(metrics["consecutive_abnormal"], 1)
+        self.assertEqual(metrics["abnormal_episodes"], 1)
+        self.assertEqual(metrics["last_gap_s"], 60.0)
+        metrics, notices = self_heal._update_health_trend(
+            state, "healthy", BASE + 120)
+        self.assertEqual(notices, [])
+        self.assertEqual(metrics["runs"], 3)
+        self.assertEqual(metrics["consecutive_abnormal"], 0)
+        self.assertEqual(metrics["abnormal_episodes"], 1)
+        self.assertEqual(metrics["max_gap_s"], 60.0)
+
+    def test_sustained_abnormal_alerts_once_and_recovers(self):
+        state = self.state()
+        for index in range(2):
+            _, notices = self_heal._update_health_trend(
+                state, "degraded", BASE + index * 60)
+            self.assertEqual(notices, [])
+        metrics, notices = self_heal._update_health_trend(
+            state, "degraded", BASE + 120)
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(notices[0]["type"], "trend_degraded")
+        self.assertEqual(notices[0]["consecutive"], 3)
+        self.assertEqual(notices[0]["episodes"], 1)
+        self.assertTrue(metrics["degraded_alerted"])
+        self.assertTrue(metrics["alerted"])
+        metrics, notices = self_heal._update_health_trend(
+            state, "repair_failed", BASE + 180)
+        self.assertEqual(notices, [])
+        self.assertEqual(metrics["consecutive_abnormal"], 4)
+        self.assertTrue(metrics["alerted"])
+        metrics, notices = self_heal._update_health_trend(
+            state, "healthy", BASE + 240)
+        self.assertEqual(
+            [notice["type"] for notice in notices], ["trend_recovered"])
+        self.assertFalse(metrics["degraded_alerted"])
+        self.assertFalse(metrics["alerted"])
+        self.assertEqual(metrics["consecutive_abnormal"], 0)
+        self.assertEqual(metrics["abnormal_episodes"], 1)
+        metrics, notices = self_heal._update_health_trend(
+            state, "healthy", BASE + 300)
+        self.assertEqual(notices, [])
+        self.assertFalse(metrics["alerted"])
+
+    def test_flapping_alerts_once_and_recovers_after_window_slides(self):
+        state = self.state()
+        sequence = ["degraded", "healthy", "degraded", "healthy", "degraded"]
+        notices_seen = []
+        for index, status in enumerate(sequence):
+            _, notices = self_heal._update_health_trend(
+                state, status, BASE + index * 60)
+            notices_seen.extend(notices)
+        self.assertEqual(len(notices_seen), 1)
+        self.assertEqual(notices_seen[0]["type"], "trend_degraded")
+        self.assertEqual(notices_seen[0]["consecutive"], 1)
+        self.assertEqual(notices_seen[0]["episodes"], 3)
+        _, notices = self_heal._update_health_trend(
+            state, "healthy", BASE + 300)
+        self.assertEqual(notices, [])
+        recovery_at = None
+        for offset in range(360, 1200, 60):
+            _, notices = self_heal._update_health_trend(
+                state, "healthy", BASE + offset)
+            if notices:
+                self.assertEqual(
+                    [notice["type"] for notice in notices],
+                    ["trend_recovered"])
+                recovery_at = offset
+        self.assertEqual(recovery_at, 960)
+        notices = []
+        for index, status in enumerate(
+                ["degraded", "healthy", "degraded", "healthy", "degraded"]):
+            _, batch = self_heal._update_health_trend(
+                state, status, BASE + 1200 + index * 60)
+            notices.extend(batch)
+        self.assertEqual(
+            [notice["type"] for notice in notices], ["trend_degraded"])
+        self.assertEqual(notices[0]["episodes"], 3)
+
+    def test_gap_alerts_once_and_recovers(self):
+        state = self.state()
+        _, notices = self_heal._update_health_trend(
+            state, "healthy", BASE)
+        self.assertEqual(notices, [])
+        metrics, notices = self_heal._update_health_trend(
+            state, "healthy", BASE + 160)
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(notices[0]["type"], "trend_gap")
+        self.assertEqual(notices[0]["gap_s"], 160.0)
+        self.assertEqual(notices[0]["missed_runs"], 1)
+        self.assertEqual(metrics["last_gap_s"], 160.0)
+        self.assertEqual(metrics["missed_runs"], 1)
+        self.assertTrue(metrics["gap_alerted"])
+        self.assertTrue(metrics["alerted"])
+        metrics, notices = self_heal._update_health_trend(
+            state, "healthy", BASE + 220)
+        self.assertEqual(
+            [notice["type"] for notice in notices], ["trend_gap_recovered"])
+        self.assertFalse(metrics["gap_alerted"])
+        self.assertFalse(metrics["alerted"])
+        metrics, notices = self_heal._update_health_trend(
+            state, "healthy", BASE + 400)
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(notices[0]["type"], "trend_gap")
+        self.assertEqual(notices[0]["gap_s"], 180.0)
+        self.assertEqual(notices[0]["missed_runs"], 2)
+        self.assertTrue(metrics["gap_alerted"])
+
+    def test_state_whitelist_normalization_and_dry_run(self):
+        state = {
+            "health_trend": {
+                "entries": [
+                    "bad",
+                    {"at": "bad", "status": "healthy"},
+                    {"at": True, "status": "healthy"},
+                    {"at": float("nan"), "status": "healthy"},
+                    {"at": BASE - 60, "status": "repaired",
+                     "raw": "SECRET-RAW-LOG-LINE"},
+                    {"at": BASE, "status": "healthy",
+                     "note": "SENTINEL-USER-001"},
+                    {"at": BASE - 120, "status": "custom_secret"},
+                    {"at": BASE + 60, "status": "degraded"},
+                    {"at": BASE + 500, "status": "healthy"},
+                ],
+                "last_at": "bad",
+                "degraded_alerted": "yes",
+                "gap_alerted": 1,
+                "leaked": "SENTINEL-TOP-LEVEL",
+            },
+        }
+        metrics, notices = self_heal._update_health_trend(
+            state, "healthy", BASE + 120)
+        self.assertEqual(notices, [])
+        self.assertFalse(metrics["alerted"])
+        trend = state["health_trend"]
+        self.assertEqual(
+            set(trend),
+            {"entries", "last_at", "degraded_alerted", "gap_alerted"})
+        self.assertEqual(
+            [entry["status"] for entry in trend["entries"]],
+            ["repaired", "healthy", "degraded", "healthy"])
+        for entry in trend["entries"]:
+            self.assertEqual(set(entry), {"at", "status"})
+        self.assertFalse(trend["degraded_alerted"])
+        self.assertFalse(trend["gap_alerted"])
+        self.assertEqual(trend["last_at"], BASE + 120)
+        dumped = json.dumps(state, ensure_ascii=False)
+        for sentinel in ("SECRET-RAW-LOG-LINE", "SENTINEL-USER-001",
+                         "SENTINEL-TOP-LEVEL", "custom_secret"):
+            self.assertNotIn(sentinel, dumped)
+        before = json.dumps(state, sort_keys=True)
+        snapshot, notices = self_heal._update_health_trend(
+            state, "degraded", BASE + 180, dry_run=True)
+        self.assertEqual(notices, [])
+        self.assertEqual(snapshot["runs"], 4)
+        self.assertEqual(json.dumps(state, sort_keys=True), before)
+
+    def test_run_emits_deduped_trend_warning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            state_dir = root / "ops-state"
+            state_dir.mkdir()
+            args = argparse.Namespace(
+                project_dir=str(project), state_dir=str(state_dir),
+                dry_run=False)
+            issue = {
+                "service": "qq-bridge", "code": "bridge_http_down",
+                "severity": "critical", "repairable": False, "detail": "",
+            }
+            reports = []
+            for offset in (0, 60, 120, 180):
+                observation = {
+                    "bridge": {}, "openchamber": {}, "logs": {},
+                }
+                with mock.patch.object(
+                        self_heal, "_observe",
+                        return_value=([issue], observation, [])), \
+                     mock.patch.object(
+                        self_heal.time, "time",
+                        return_value=BASE + offset):
+                    reports.append(self_heal.run(args))
+            trend_warnings = [
+                warning for report in reports
+                for warning in report["warnings"]
+                if warning.startswith("健康趋势告警")
+            ]
+            self.assertEqual(len(trend_warnings), 1)
+            self.assertIn("连续 3 次", trend_warnings[0])
+            self.assertIn("异常片段 1 段", trend_warnings[0])
+            latest = json.loads(
+                (state_dir / "latest.json").read_text(encoding="utf-8"))
+            self.assertEqual(latest["observed"]["trend"]["runs"], 4)
+            self.assertEqual(
+                latest["observed"]["trend"]["consecutive_abnormal"], 4)
+            self.assertTrue(latest["observed"]["trend"]["alerted"])
+
+    def test_autonomy_summary_whitelists_health_trend(self):
+        expected_keys = {
+            "window_seconds", "runs", "healthy", "repaired", "degraded",
+            "repair_failed", "abnormal", "consecutive_abnormal",
+            "abnormal_episodes", "missed_runs", "max_gap_s", "last_gap_s",
+            "degraded_alerted", "gap_alerted", "alerted",
+        }
+        defaults = json.loads(
+            autonomy_check.health_summary({}))["健康趋势"]
+        self.assertEqual(set(defaults), expected_keys)
+        for key in expected_keys:
+            if key in ("max_gap_s", "last_gap_s"):
+                self.assertEqual(defaults[key], 0.0)
+            elif key in ("degraded_alerted", "gap_alerted", "alerted"):
+                self.assertFalse(defaults[key])
+            else:
+                self.assertEqual(defaults[key], 0)
+        payload = {"observed": {"trend": {
+            "window_seconds": 900, "runs": 5, "healthy": 2, "repaired": 1,
+            "degraded": 1, "repair_failed": 1, "abnormal": 3,
+            "consecutive_abnormal": 2, "abnormal_episodes": 2,
+            "missed_runs": 1, "max_gap_s": 160.5, "last_gap_s": 60.0,
+            "degraded_alerted": True, "gap_alerted": True, "alerted": True,
+            "extra": "SENTINEL-USER-001", "note": "敏感消息正文",
+            "raw_log": "SECRET-RAW-LOG-LINE",
+        }}}
+        summary = autonomy_check.health_summary(payload)
+        parsed = json.loads(summary)["健康趋势"]
+        self.assertEqual(set(parsed), expected_keys)
+        self.assertEqual(parsed["runs"], 5)
+        self.assertEqual(parsed["abnormal"], 3)
+        self.assertEqual(parsed["max_gap_s"], 160.5)
+        self.assertTrue(parsed["alerted"])
+        for leaked in ("SENTINEL-USER-001", "敏感消息正文",
+                       "SECRET-RAW-LOG-LINE", "raw_log"):
+            self.assertNotIn(leaked, summary)
+        injected = {"observed": {"trend": {
+            "window_seconds": 900, "runs": -5, "healthy": "bad",
+            "repaired": True, "degraded": 10 ** 9,
+            "max_gap_s": 10 ** 9, "last_gap_s": float("nan"),
+            "degraded_alerted": 1, "gap_alerted": 0, "alerted": "yes",
+            "extra": "ignored",
+        }}}
+        parsed = json.loads(
+            autonomy_check.health_summary(injected))["健康趋势"]
+        self.assertEqual(parsed["window_seconds"], 900)
+        self.assertEqual(parsed["runs"], 0)
+        self.assertEqual(parsed["healthy"], 0)
+        self.assertEqual(parsed["repaired"], 0)
+        self.assertEqual(parsed["degraded"], 1_000_000)
+        self.assertEqual(parsed["max_gap_s"], 86400.0)
+        self.assertEqual(parsed["last_gap_s"], 0.0)
+        self.assertFalse(parsed["degraded_alerted"])
+        self.assertFalse(parsed["gap_alerted"])
+        self.assertFalse(parsed["alerted"])
+
+
 def _vision_event(ts, stage, category):
     return _line(
         ts, "WARNING",

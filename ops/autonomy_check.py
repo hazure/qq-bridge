@@ -16,6 +16,7 @@ raw log lines or user identifiers are included.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -448,6 +449,30 @@ def health_summary(latest: dict) -> str:
             value = 0
         return max(0, min(value, maximum))
 
+    trend = obs.get("trend") if isinstance(obs.get("trend"), dict) else {}
+
+    def _bounded_trend_int(name: str, maximum: int = 1_000_000) -> int:
+        value = trend.get(name, 0)
+        if isinstance(value, bool):
+            return 0
+        try:
+            value = int(value)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+        return max(0, min(value, maximum))
+
+    def _bounded_trend_float(name: str) -> float:
+        value = trend.get(name, 0)
+        if isinstance(value, bool):
+            return 0.0
+        try:
+            value = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+        if not math.isfinite(value):
+            return 0.0
+        return max(0.0, min(value, 86400.0))
+
     fields = {
         "守护状态": str(latest.get("status") or "unknown"),
         "守护报告时间": stamp(float(latest.get("at") or 0)),
@@ -490,6 +515,24 @@ def health_summary(latest: dict) -> str:
             "events": _bounded_probe_int("events"),
             "counts": probe_counts,
             "window_counts": probe_window_counts,
+        },
+        "健康趋势": {
+            "window_seconds": _bounded_trend_int("window_seconds"),
+            "runs": _bounded_trend_int("runs"),
+            "healthy": _bounded_trend_int("healthy"),
+            "repaired": _bounded_trend_int("repaired"),
+            "degraded": _bounded_trend_int("degraded"),
+            "repair_failed": _bounded_trend_int("repair_failed"),
+            "abnormal": _bounded_trend_int("abnormal"),
+            "consecutive_abnormal": _bounded_trend_int(
+                "consecutive_abnormal"),
+            "abnormal_episodes": _bounded_trend_int("abnormal_episodes"),
+            "missed_runs": _bounded_trend_int("missed_runs"),
+            "max_gap_s": _bounded_trend_float("max_gap_s"),
+            "last_gap_s": _bounded_trend_float("last_gap_s"),
+            "degraded_alerted": trend.get("degraded_alerted") is True,
+            "gap_alerted": trend.get("gap_alerted") is True,
+            "alerted": trend.get("alerted") is True,
         },
         "未闭环问题": issues,
         "工单状态": {
