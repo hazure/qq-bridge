@@ -80,6 +80,8 @@ GATEWAY_DISCONNECT_RE = re.compile(
 )
 GATEWAY_RECOVERED_RE = re.compile(r"\bgateway connected\b", re.I)
 SEARCH_WINDOW_SECONDS = 900
+SEARCH_TREND_WINDOW_SECONDS = 86400
+SEARCH_TREND_MAX_EVENTS = 2000
 SEARCH_SOURCE_STREAK_THRESHOLD = 3
 SEARCH_SOURCES = ("moegirl", "wikipedia", "cnbing", "baidu", "sogou", "duckduckgo")
 _SEARCH_SOURCES = frozenset(SEARCH_SOURCES)
@@ -411,6 +413,12 @@ def _search_window(state: dict) -> dict:
     if not isinstance(events, list):
         events = []
         window["events"] = events
+    trend_events = window.get("trend_events")
+    if not isinstance(trend_events, list):
+        trend_events = []
+        window["trend_events"] = trend_events
+    if not isinstance(window.get("trend_truncated"), bool):
+        window["trend_truncated"] = False
     alerted = window.get("alerted_sources")
     if not isinstance(alerted, list):
         alerted = []
@@ -499,6 +507,22 @@ def _normalize_search_event(item: object) -> dict | None:
     return {"at": float(at), "sources": sources}
 
 
+def _append_search_event(window: dict, key: str, ts: float,
+                         sources: dict[str, str]) -> None:
+    events = window.get(key)
+    if not isinstance(events, list):
+        events = []
+        window[key] = events
+    last = events[-1] if events else None
+    if (isinstance(last, dict)
+            and isinstance(last.get("at"), (int, float))
+            and isinstance(last.get("sources"), dict)
+            and 0 <= float(ts) - float(last["at"]) <= 2):
+        last["sources"].update(sources)
+    else:
+        events.append({"at": float(ts), "sources": dict(sources)})
+
+
 def _record_search_line(state: dict, line: str, fallback_ts: float) -> None:
     info = _SEARCH_INFO_RE.search(line)
     failed = None if info else _SEARCH_FAILED_RE.search(line)
@@ -514,22 +538,16 @@ def _record_search_line(state: dict, line: str, fallback_ts: float) -> None:
             if reasons:
                 sources.update(_search_failure_sources(counts, reasons))
         if sources:
-            window["events"].append({"at": float(ts), "sources": sources})
+            _append_search_event(window, "events", ts, sources)
+            _append_search_event(window, "trend_events", ts, sources)
         return
     counts = _parse_search_counts(failed.group(1))
     reasons = _parse_search_reasons(failed.group(2))
     failures = _search_failure_sources(counts, reasons)
     if not failures:
         return
-    events = window["events"]
-    last = events[-1] if events else None
-    if (isinstance(last, dict)
-            and isinstance(last.get("at"), (int, float))
-            and isinstance(last.get("sources"), dict)
-            and 0 <= float(ts) - float(last["at"]) <= 2):
-        last["sources"].update(failures)
-    else:
-        events.append({"at": float(ts), "sources": failures})
+    _append_search_event(window, "events", ts, failures)
+    _append_search_event(window, "trend_events", ts, failures)
 
 
 def _update_search_window(state: dict, now: float) -> tuple[dict, list[dict]]:
@@ -542,6 +560,19 @@ def _update_search_window(state: dict, now: float) -> tuple[dict, list[dict]]:
             events.append(event)
     events.sort(key=lambda item: item["at"])
     window["events"] = events
+    trend_cutoff = now - SEARCH_TREND_WINDOW_SECONDS
+    trend_events = []
+    for item in window["trend_events"]:
+        event = _normalize_search_event(item)
+        if event is not None and event["at"] >= trend_cutoff:
+            trend_events.append(event)
+    trend_events.sort(key=lambda item: item["at"])
+    if len(trend_events) > SEARCH_TREND_MAX_EVENTS:
+        trend_events = trend_events[-SEARCH_TREND_MAX_EVENTS:]
+        window["trend_truncated"] = True
+    if not trend_events:
+        window["trend_truncated"] = False
+    window["trend_events"] = trend_events
     stats = {
         name: {"ok": 0, "failed": 0, "consecutive_failures": 0, "last_error": None}
         for name in SEARCH_SOURCES
@@ -598,16 +629,55 @@ def _update_search_window(state: dict, now: float) -> tuple[dict, list[dict]]:
         notices.append({"type": "search_recovered"})
         full_alerted = False
     window["full_alerted"] = full_alerted
+    healthy_sources = [
+        name for name in SEARCH_SOURCES
+        if stats[name]["ok"] > 0 and stats[name]["last_error"] is None
+    ]
+    trend_stats = {
+        name: {"ok": 0, "failed": 0, "last_error": None}
+        for name in SEARCH_SOURCES
+    }
+    for event in trend_events:
+        for name in SEARCH_SOURCES:
+            if name not in event["sources"]:
+                continue
+            entry = trend_stats[name]
+            status = event["sources"][name]
+            if status == "ok":
+                entry["ok"] += 1
+                entry["last_error"] = None
+            else:
+                entry["failed"] += 1
+                entry["last_error"] = status
+    trend_healthy_sources = [
+        name for name in SEARCH_SOURCES if trend_stats[name]["ok"] > 0
+    ]
+    trend_degraded_sources = [
+        name for name in SEARCH_SOURCES
+        if trend_stats[name]["failed"] > 0 and trend_stats[name]["ok"] == 0
+    ]
+    single_source_dependency = (
+        len(trend_healthy_sources) == 1
+        and bool(trend_degraded_sources)
+    )
     metrics = {
         "window_seconds": SEARCH_WINDOW_SECONDS,
         "calls": len(events),
         "sources": stats,
+        "healthy_sources": healthy_sources,
         "failed_sources": failed_sources,
         "full_failures": full_failures,
         "full_failure_active": full_active,
         "alerted_sources": list(failed_sources),
         "full_alerted": full_alerted,
         "alerted": bool(failed_sources) or full_active,
+        "trend_window_seconds": SEARCH_TREND_WINDOW_SECONDS,
+        "trend_calls": len(trend_events),
+        "trend_sources": trend_stats,
+        "trend_healthy_sources": trend_healthy_sources,
+        "trend_degraded_sources": trend_degraded_sources,
+        "trend_single_source_dependency": single_source_dependency,
+        "trend_truncated": bool(window["trend_truncated"]),
     }
     window["metrics"] = metrics
     window["updated_at"] = now
@@ -930,7 +1000,10 @@ def _load_state(path: Path) -> dict:
     state.setdefault("work_orders", {})
     state.setdefault("work_order_lifecycle", {})
     state.setdefault("gateway_window", {"events": [], "pending_since": None, "alerted": False})
-    state.setdefault("search_window", {"events": [], "alerted_sources": [], "full_alerted": False})
+    state.setdefault("search_window", {
+        "events": [], "trend_events": [], "trend_truncated": False,
+        "alerted_sources": [], "full_alerted": False,
+    })
     state.setdefault("plugin_window", {"events": [], "alerted_categories": []})
     state.setdefault("vision_window", {"events": [], "alerted_categories": []})
     state.setdefault("probe_window", {

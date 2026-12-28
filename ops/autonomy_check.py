@@ -77,6 +77,9 @@ _PROBE_CATEGORIES = (
     "ok", "permission_denied", "http_4xx", "http_5xx",
     "timeout", "connection", "other",
 )
+_SEARCH_SOURCES = (
+    "moegirl", "wikipedia", "cnbing", "baidu", "sogou", "duckduckgo",
+)
 
 
 def read_json(path: Path) -> dict:
@@ -451,6 +454,20 @@ def health_summary(latest: dict) -> str:
 
     trend = obs.get("trend") if isinstance(obs.get("trend"), dict) else {}
 
+    def _search_source_names(value: object) -> list[str]:
+        raw = value if isinstance(value, list) else []
+        return [name for name in _SEARCH_SOURCES if name in raw]
+
+    def _bounded_search_int(name: str, maximum: int = 1_000_000) -> int:
+        value = search.get(name, 0)
+        if isinstance(value, bool):
+            return 0
+        try:
+            value = int(value)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+        return max(0, min(value, maximum))
+
     def _bounded_trend_int(name: str, maximum: int = 1_000_000) -> int:
         value = trend.get(name, 0)
         if isinstance(value, bool):
@@ -486,9 +503,19 @@ def health_summary(latest: dict) -> str:
         "journal计数": {key: journal.get(key) for key in sorted(journal)},
         "搜索源窗口": {
             "calls": search.get("calls", 0),
+            "healthy_sources": _search_source_names(search.get("healthy_sources")),
             "failed_sources": search.get("failed_sources") or [],
             "full_failures": search.get("full_failures", 0),
             "alerted": bool(search.get("alerted")),
+            "trend_window_seconds": _bounded_search_int(
+                "trend_window_seconds", 86400),
+            "trend_calls": _bounded_search_int("trend_calls"),
+            "trend_healthy_sources": _search_source_names(
+                search.get("trend_healthy_sources")),
+            "trend_degraded_sources": _search_source_names(
+                search.get("trend_degraded_sources")),
+            "trend_single_source_dependency": (
+                search.get("trend_single_source_dependency") is True),
         },
         "插件失败窗口": {
             "events": plugins.get("events", 0),

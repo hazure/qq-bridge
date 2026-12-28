@@ -442,9 +442,15 @@ class SearchWindowTests(unittest.TestCase):
         fields = json.loads(autonomy_check.health_summary(payload))
         self.assertEqual(fields["搜索源窗口"], {
             "calls": 4,
+            "healthy_sources": [],
             "failed_sources": ["moegirl"],
             "full_failures": 1,
             "alerted": True,
+            "trend_window_seconds": 0,
+            "trend_calls": 0,
+            "trend_healthy_sources": [],
+            "trend_degraded_sources": [],
+            "trend_single_source_dependency": False,
         })
         self.assertEqual(fields["插件失败窗口"], {
             "events": 3,
@@ -473,6 +479,143 @@ class SearchWindowTests(unittest.TestCase):
             },
             "alerted": True,
         })
+
+
+class SearchTrendTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.project = Path(self.tmp.name)
+        (self.project / "logs").mkdir()
+        self.log = self.project / "logs" / "daemon.log"
+        self.log.write_text(
+            _line(BASE - 3600, "INFO", "startup"),
+            encoding="utf-8",
+        )
+        self.state = {}
+        self.heal = self_heal
+        self.heal._scan_logs(self.project, self.state, BASE)
+        self.heal._update_search_window(self.state, BASE)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def scan(self, text, now):
+        with self.log.open("a", encoding="utf-8") as handle:
+            handle.write(text)
+        self.heal._scan_logs(self.project, self.state, now)
+        return self.heal._update_search_window(self.state, now)
+
+    def test_trend_persists_beyond_window_and_flags_single_source(self):
+        counts = _counts(moegirl=0, wikipedia="error", baidu=0, sogou=0,
+                         duckduckgo="error")
+        reasons = {"wikipedia": "timeout", "duckduckgo": "timeout"}
+        metrics, _ = self.scan(
+            _search_info(BASE + 10, counts, 3, " query=SECRET_QUERY_XYZ",
+                         reasons=reasons), BASE + 11)
+        self.assertEqual(metrics["calls"], 1)
+        self.assertEqual(metrics["healthy_sources"], ["cnbing"])
+        self.assertEqual(metrics["trend_calls"], 1)
+        self.assertEqual(metrics["trend_healthy_sources"], ["cnbing"])
+        self.assertEqual(
+            metrics["trend_degraded_sources"],
+            ["moegirl", "wikipedia", "baidu", "sogou", "duckduckgo"])
+        self.assertEqual(metrics["trend_sources"]["wikipedia"],
+                         {"ok": 0, "failed": 1, "last_error": "timeout"})
+        self.assertTrue(metrics["trend_single_source_dependency"])
+        self.assertFalse(metrics["trend_truncated"])
+        # Beyond the 900s window: old event pruned from window but kept in trend.
+        later = BASE + 10 + self.heal.SEARCH_WINDOW_SECONDS + 60
+        metrics, _ = self.scan(
+            _search_info(later, counts, 3, reasons=reasons), later + 1)
+        self.assertEqual(metrics["calls"], 1)
+        self.assertEqual(metrics["trend_calls"], 2)
+        self.assertEqual(metrics["trend_sources"]["cnbing"]["ok"], 2)
+        self.assertEqual(metrics["trend_sources"]["wikipedia"]["failed"], 2)
+        self.assertTrue(metrics["trend_single_source_dependency"])
+        # Beyond 24h: first event pruned, second remains.
+        expired_one = BASE + 10 + self.heal.SEARCH_TREND_WINDOW_SECONDS + 5
+        metrics, _ = self.scan("", expired_one)
+        self.assertEqual(metrics["trend_calls"], 1)
+        self.assertEqual(metrics["trend_sources"]["cnbing"]["ok"], 1)
+        # Beyond 24h for both: trend resets.
+        expired_all = later + self.heal.SEARCH_TREND_WINDOW_SECONDS + 5
+        metrics, _ = self.scan("", expired_all)
+        self.assertEqual(metrics["trend_calls"], 0)
+        self.assertEqual(metrics["trend_healthy_sources"], [])
+        self.assertEqual(metrics["trend_degraded_sources"], [])
+        self.assertFalse(metrics["trend_single_source_dependency"])
+        dumped = json.dumps(self.state, ensure_ascii=False)
+        self.assertNotIn("SECRET_QUERY_XYZ", dumped)
+
+    def test_trend_capacity_truncation_and_state_normalization(self):
+        window = self.heal._search_window(self.state)
+        window["trend_events"] = [
+            "bad", {"at": "bad", "sources": {"cnbing": "ok"}},
+            {"at": BASE + 4, "sources": {"evil": "timeout", "cnbing": "ok"},
+             "query": "SECRET_QUERY_XYZ"},
+            {"at": BASE + 5, "sources": {"cnbing": "ok"}},
+            {"at": BASE + 6, "sources": {"cnbing": "SECRET_EXCEPTION_TEXT"}},
+        ]
+        with mock.patch.object(self.heal, "SEARCH_TREND_MAX_EVENTS", 2):
+            metrics, _ = self.heal._update_search_window(self.state, BASE + 10)
+        self.assertEqual(metrics["trend_calls"], 2)
+        self.assertTrue(metrics["trend_truncated"])
+        self.assertEqual(metrics["trend_healthy_sources"], ["cnbing"])
+        self.assertEqual(metrics["trend_sources"]["cnbing"],
+                         {"ok": 1, "failed": 1, "last_error": "other"})
+        self.assertEqual(metrics["trend_degraded_sources"], [])
+        for event in self.state["search_window"]["trend_events"]:
+            self.assertEqual(set(event), {"at", "sources"})
+            self.assertTrue(set(event["sources"]) <= set(SOURCES))
+        dumped = json.dumps(self.state, ensure_ascii=False)
+        self.assertNotIn("SECRET_QUERY_XYZ", dumped)
+        self.assertNotIn("SECRET_EXCEPTION_TEXT", dumped)
+        self.assertNotIn("evil", dumped)
+        # Truncation flag resets once the trend empties.
+        metrics, _ = self.heal._update_search_window(
+            self.state, BASE + self.heal.SEARCH_TREND_WINDOW_SECONDS + 100)
+        self.assertEqual(metrics["trend_calls"], 0)
+        self.assertFalse(metrics["trend_truncated"])
+
+    def test_health_summary_search_trend_whitelist(self):
+        payload = {
+            "status": "healthy",
+            "at": BASE,
+            "observed": {
+                "bridge": {}, "openchamber": {},
+                "logs": {
+                    "files": {}, "journal": {},
+                    "web_search": {
+                        "calls": 2,
+                        "healthy_sources": ["cnbing", "evil", {"x": 1}, "cnbing"],
+                        "failed_sources": ["wikipedia"],
+                        "full_failures": 0,
+                        "alerted": True,
+                        "trend_window_seconds": "999999999",
+                        "trend_calls": True,
+                        "trend_healthy_sources": ["cnbing", "secret_source"],
+                        "trend_degraded_sources": ["wikipedia", "secret_source"],
+                        "trend_single_source_dependency": "yes",
+                    },
+                },
+            },
+        }
+        fields = json.loads(autonomy_check.health_summary(payload))
+        search = fields["搜索源窗口"]
+        self.assertEqual(search["healthy_sources"], ["cnbing"])
+        self.assertEqual(search["trend_window_seconds"], 86400)
+        self.assertEqual(search["trend_calls"], 0)
+        self.assertEqual(search["trend_healthy_sources"], ["cnbing"])
+        self.assertEqual(search["trend_degraded_sources"], ["wikipedia"])
+        self.assertFalse(search["trend_single_source_dependency"])
+        summary = autonomy_check.health_summary(payload)
+        self.assertNotIn("evil", summary)
+        self.assertNotIn("secret_source", summary)
+        payload["observed"]["logs"]["web_search"][
+            "trend_single_source_dependency"] = True
+        fields = json.loads(autonomy_check.health_summary(payload))
+        self.assertTrue(
+            fields["搜索源窗口"]["trend_single_source_dependency"])
 
 
 class PluginWindowTests(unittest.TestCase):
