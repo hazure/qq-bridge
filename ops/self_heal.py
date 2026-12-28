@@ -56,7 +56,10 @@ _WORK_ORDER_SIGNATURE_RE = re.compile(
     r"^[a-z0-9][a-z0-9_-]{0,39}:[a-z0-9_]{1,60}$"
 )
 HTTP_ATTEMPTS = 3
-HTTP_TIMEOUT = 2.5
+HTTP_TIMEOUT = 1.5
+SYSTEMCTL_QUERY_TIMEOUT = 4
+JOURNAL_QUERY_TIMEOUT = 4
+OPS_FSYNC_ENV = "QQ_BRIDGE_OPS_FSYNC"
 STARTUP_GRACE = 90
 
 LOG_PATTERNS = {
@@ -184,7 +187,8 @@ def _atomic_write(path: Path, text: str) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(text)
             handle.flush()
-            os.fsync(handle.fileno())
+            if os.environ.get(OPS_FSYNC_ENV) == "1":
+                os.fsync(handle.fileno())
         os.replace(tmp, path)
     finally:
         try:
@@ -252,9 +256,17 @@ def _monotonic() -> float:
 
 def _unit(service: str) -> dict:
     props = "ActiveState,SubState,MainPID,NRestarts,ActiveEnterTimestampMonotonic,ExecMainStatus"
-    result = _run(["systemctl", "show", service, f"--property={props}", "--no-pager"], timeout=8)
     data = {"service": service, "active": False, "state": "unavailable", "substate": "", "pid": 0,
             "uptime_s": 0.0, "restarts": 0, "error": ""}
+    try:
+        result = _run(["systemctl", "show", service, f"--property={props}", "--no-pager"],
+                      timeout=SYSTEMCTL_QUERY_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        data["error"] = "systemctl_timeout"
+        return data
+    except OSError:
+        data["error"] = "systemctl_unavailable"
+        return data
     if result.returncode != 0:
         data["error"] = "systemctl_unavailable"
         return data
@@ -1007,8 +1019,12 @@ def _scan_journal(now: float, state: dict) -> dict:
     since = int(float(state.get("last_run", now - 60)))
     since = max(since, int(now - 120))
     counts = {key: 0 for key in JOURNAL_PATTERNS}
-    result = _run(["journalctl", "--no-pager", "-o", "cat", "-n", "200", "-p", "warning",
-                   "--since", f"@{since}", "-u", "qq-bridge.service", "-u", "openchamber.service"], timeout=7)
+    try:
+        result = _run(["journalctl", "--no-pager", "-o", "cat", "-n", "200", "-p", "warning",
+                       "--since", f"@{since}", "-u", "qq-bridge.service",
+                       "-u", "openchamber.service"], timeout=JOURNAL_QUERY_TIMEOUT)
+    except (subprocess.TimeoutExpired, OSError):
+        return counts
     if result.returncode != 0:
         return counts
     for line in result.stdout.splitlines():
@@ -1705,12 +1721,20 @@ def _repair(service: str, reason: str, project: Path, state: dict) -> dict:
     unit_name = f"{service}.service"
     before = _unit(unit_name)
     action = "restart" if before["active"] else "start"
-    result = _root_systemctl(["reset-failed", unit_name], timeout=10)
-    result = _root_systemctl([action, unit_name], timeout=30)
-    rc = result.returncode
-    ok, proof = (False, "command_failed")
-    if rc == 0:
-        ok, proof = _wait_healthy(service, project, now)
+    try:
+        _root_systemctl(["reset-failed", unit_name], timeout=10)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    try:
+        result = _root_systemctl([action, unit_name], timeout=30)
+        rc = result.returncode
+        ok, proof = (False, "command_failed")
+        if rc == 0:
+            ok, proof = _wait_healthy(service, project, now)
+    except subprocess.TimeoutExpired:
+        rc, ok, proof = -1, False, "command_timeout"
+    except OSError:
+        rc, ok, proof = -1, False, "command_unavailable"
     record = {"service": service, "requested": True, "executed": True, "action": action,
               "reason": reason, "at": now, "rc": rc, "ok": ok, "proof": proof,
               "rollback": "未修改文件或状态；仅由 systemd 重启服务"}
@@ -2176,6 +2200,8 @@ def run(args: argparse.Namespace) -> dict:
                        "max_http_attempts_per_probe": HTTP_ATTEMPTS},
         }
         if not args.dry_run:
+            _atomic_write(state_dir / "guardian_state.json",
+                          json.dumps(state, ensure_ascii=False, indent=2) + "\n")
             latest = state_dir / "latest.json"
             _atomic_write(latest, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
             history = state_dir / "history.jsonl"
@@ -2186,7 +2212,6 @@ def run(args: argparse.Namespace) -> dict:
                     handle.write(json.dumps(report, ensure_ascii=False) + "\n")
             except OSError:
                 pass
-            _atomic_write(state_dir / "guardian_state.json", json.dumps(state, ensure_ascii=False, indent=2) + "\n")
         return report
 
 

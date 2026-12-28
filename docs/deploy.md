@@ -56,6 +56,8 @@ fetch 成功后，`refresh_resolve_config()` 会检查仓库本地与全局 `htt
 
 `self_heal.py` 每次非 dry-run 运行还会清理状态目录内超过 1 小时、文件名严格匹配已知运维状态文件前缀与数字 PID 的原子写入遗留临时文件（`.<latest.json|guardian_state.json|work_orders_index.json|evolution_state.json|dispatch_state.json|deploy_state.json>.<pid>.tmp`）；跳过当前进程、未超龄文件、符号链接、目录及任何其他文件，绝不触碰业务 state/logs。清理结果仅以固定计数字段写入报告 `tmp_cleanup`（`removed`/`kept_recent`/`kept_current`/`failed`/`error`，不含文件名或 PID）。
 
+守护状态写入默认采用“临时文件 + flush + 原子替换”，不执行阻塞式 `fsync`：状态目录位于 btrfs 且与自动部署 fetch/timer 并发时，`fsync` 可能阻塞十余秒，叠加守护查询超时后会使 systemd `TimeoutStartSec=45` 杀掉进程并留下陈旧临时文件；如需显式持久化屏障，可在守护环境设置 `QQ_BRIDGE_OPS_FSYNC=1` 恢复每次写入调用 `fsync`。非 dry-run 的持久化顺序固定为 `guardian_state.json` → `latest.json` → 追加 `history.jsonl`，确保进程被终止时不会出现报告已更新而日志偏移/趋势/告警去重状态回退导致重复计数。守护只读查询使用有界的短超时（`systemctl show`/`journalctl` 各 4 秒、本机 HTTP 探测单次 1.5 秒），查询超时或命令不可用只以固定错误码降级（如 `_unit` 返回 `state=unavailable`、`error=systemctl_timeout` 或 `systemctl_unavailable`，`_scan_journal` 返回全零计数）；修复命令超时同样收敛为有界失败记录（`rc=-1`、`proof=command_timeout` 或 `command_unavailable`），不会让整轮守护异常退出。
+
 如需人工清理陈旧锁，可在确认当前无活跃 `git` 进程后显式执行（默认拒绝，必须再次加 `--confirm-cleanup`）：
 
 ```bash

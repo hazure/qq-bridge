@@ -1491,6 +1491,124 @@ class StateTmpCleanupTests(unittest.TestCase):
         self.assertNotIn("guardian_state.json.501", dumped)
 
 
+class StateWriteLivenessTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.state_dir = self.root / "ops-state"
+        self.state_dir.mkdir(parents=True)
+        self.project = self.root / "project"
+        self.project.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_atomic_write_default_skips_fsync_and_leaves_no_tmp(self):
+        target = self.state_dir / "guardian_state.json"
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch.object(self_heal.os, "fsync") as fsync:
+            self_heal._atomic_write(target, '{"ok": true}\n')
+        fsync.assert_not_called()
+        self.assertEqual(target.read_text(encoding="utf-8"), '{"ok": true}\n')
+        self.assertEqual(
+            [entry.name for entry in self.state_dir.iterdir()],
+            ["guardian_state.json"])
+
+    def test_atomic_write_fsync_is_explicit_opt_in(self):
+        target = self.state_dir / "latest.json"
+        with mock.patch.dict(os.environ,
+                             {self_heal.OPS_FSYNC_ENV: "1"}, clear=True), \
+             mock.patch.object(self_heal.os, "fsync") as fsync:
+            self_heal._atomic_write(target, '{"v": 1}\n')
+        fsync.assert_called_once()
+        self.assertEqual(target.read_text(encoding="utf-8"), '{"v": 1}\n')
+        self.assertFalse(
+            (self.state_dir / f".latest.json.{os.getpid()}.tmp").exists())
+
+    def test_run_persists_state_before_latest_and_history(self):
+        events = []
+        original_atomic = self_heal._atomic_write
+        original_open = Path.open
+
+        def tracking_atomic(path, text):
+            events.append(path.name)
+            original_atomic(path, text)
+
+        def tracking_open(path, *args, **kwargs):
+            if path.name == "history.jsonl":
+                events.append("history.jsonl")
+            return original_open(path, *args, **kwargs)
+
+        args = argparse.Namespace(
+            project_dir=str(self.project), state_dir=str(self.state_dir),
+            dry_run=False)
+        observation = {"bridge": {}, "openchamber": {}, "logs": {}}
+        with mock.patch.object(
+                self_heal, "_observe",
+                return_value=([], observation, [])), \
+             mock.patch.object(self_heal.time, "time", return_value=BASE), \
+             mock.patch.object(self_heal, "_atomic_write",
+                               side_effect=tracking_atomic), \
+             mock.patch.object(Path, "open", new=tracking_open):
+            report = self_heal.run(args)
+        self.assertEqual(report["status"], "healthy")
+        self.assertEqual(
+            events, ["guardian_state.json", "latest.json", "history.jsonl"])
+        for name in ("guardian_state.json", "latest.json", "history.jsonl"):
+            self.assertTrue((self.state_dir / name).exists())
+        dumped = json.dumps(report, ensure_ascii=False)
+        self.assertNotIn(str(self.state_dir), dumped)
+        self.assertNotIn(".tmp", dumped)
+
+    def test_unit_timeout_and_oserror_degrade_safely(self):
+        with mock.patch.object(
+                self_heal, "_run",
+                side_effect=subprocess.TimeoutExpired(["systemctl"], 4)):
+            result = self_heal._unit("qq-bridge.service")
+        self.assertFalse(result["active"])
+        self.assertEqual(result["state"], "unavailable")
+        self.assertEqual(result["error"], "systemctl_timeout")
+        self.assertEqual(result["pid"], 0)
+
+        with mock.patch.object(
+                self_heal, "_run", side_effect=OSError("missing")):
+            result = self_heal._unit("qq-bridge.service")
+        self.assertFalse(result["active"])
+        self.assertEqual(result["error"], "systemctl_unavailable")
+
+    def test_scan_journal_timeout_and_oserror_return_zero_counts(self):
+        zero = {key: 0 for key in self_heal.JOURNAL_PATTERNS}
+        for exc in (
+                subprocess.TimeoutExpired(["journalctl"], 4),
+                OSError("missing")):
+            with mock.patch.object(self_heal, "_run", side_effect=exc):
+                counts = self_heal._scan_journal(BASE, {"last_run": BASE - 60})
+            self.assertEqual(counts, zero)
+
+    def test_repair_command_timeout_records_bounded_failure(self):
+        state = self_heal._load_state(self.state_dir / "guardian_state.json")
+        active_unit = {
+            "service": "qq-bridge.service", "active": True,
+            "state": "active", "substate": "running", "pid": 123,
+            "uptime_s": 100.0, "restarts": 0, "error": "",
+        }
+        reset_ok = subprocess.CompletedProcess(["systemctl"], 0, "", "")
+        timeout = subprocess.TimeoutExpired(["systemctl"], 30)
+        with mock.patch.object(self_heal, "_unit", return_value=active_unit), \
+             mock.patch.object(self_heal, "_root_systemctl",
+                               side_effect=[reset_ok, timeout]), \
+             mock.patch.object(self_heal, "_wait_healthy") as wait, \
+             mock.patch.object(self_heal.time, "time", return_value=BASE):
+            record = self_heal._repair(
+                "qq-bridge", "http_unhealthy", self.project, state)
+        wait.assert_not_called()
+        self.assertTrue(record["executed"])
+        self.assertFalse(record["ok"])
+        self.assertEqual(record["rc"], -1)
+        self.assertEqual(record["proof"], "command_timeout")
+        self.assertEqual(state["repair_failures"]["qq-bridge"], 1)
+
+
 class ProblemConsistencyTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
