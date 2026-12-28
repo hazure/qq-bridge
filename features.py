@@ -923,11 +923,18 @@ def tag_untrusted(source: str, text: str, note: str = "") -> str:
 _AT_USER_TAG_RE = re.compile(r'<qqbot-at-user id="[A-Za-z0-9_.:-]{1,64}" />', re.I)
 _PLATFORM_TAG_RE = re.compile(r"</?qqbot-[^<>]*>", re.I)
 _PARTIAL_PLATFORM_TAG_RE = re.compile(r"</?qqbot\b[^<>]*", re.I)
-_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+# C0/C1 controls (except tab/LF/CR that are normalized above), lone UTF-16
+# surrogates (invalid UTF-8 and crash ensure_ascii=False JSON encoding), and
+# bidi display controls that can spoof visible text. Zero-width joiners,
+# non-joiners and variation selectors stay intact for emoji/Indic text.
+_UNSAFE_OUTBOUND_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f"
+    r"\ud800-\udfff"
+    r"\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\u206a-\u206f]")
 
 
 def _platform_text(text: str) -> str:
-    text = _CTRL_RE.sub("", str(text or ""))
+    text = _UNSAFE_OUTBOUND_RE.sub("", str(text or ""))
     # Only fold candidate markup. Keep accents, emoji joiners and variation
     # selectors in the surrounding conversation intact.
     def fold(match):
@@ -956,7 +963,7 @@ def strip_platform_tags(text: str, *, allow_at_user: bool = False) -> str:
         if cleaned == work:
             break
         work = _platform_text(cleaned)
-    work = _CTRL_RE.sub("", work)
+    work = _UNSAFE_OUTBOUND_RE.sub("", work)
     work = work.replace("\r\n", "\n").replace("\r", "\n")
     if allow_at_user:
         for idx, tag in enumerate(keep):
