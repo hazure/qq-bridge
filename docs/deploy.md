@@ -151,7 +151,7 @@ vision_event stage=<call|parse> category=<http_4xx|http_5xx|timeout|invalid_json
 
 ## 反馈修复通知合并/限速观测
 
-`daemon.py` 的修复提醒循环每轮有活动时只输出脱敏汇总日志 `feedback_notify summary messages=... merged_messages=... merged_entries=... delayed=... delayed_per_message=... delayed_rate_limit=... chats_sent=... chats_failed=... entries_sent=... entries_failed=... skipped_no_recipient=...`（仅固定计数，不含目标、标题或正文），并通过 `FeedbackStore.record_notify_observability()` 将同一组白名单计数及 `runs`/UTC `updated_at` 写入私有 `state/feedback_notify.json` 的 `observability` 字段；任意额外键或字符串（例如目标标识、标题、正文）都会被忽略。
+`daemon.py` 的修复提醒循环每轮都会通过 `FeedbackStore.record_notify_observability()` 将白名单计数及递增 `runs`/UTC `updated_at` 写入私有 `state/feedback_notify.json` 的 `observability` 字段；空闲轮次计数全零且不输出汇总日志，有活动（含仅跳过无接收方条目）时输出脱敏汇总日志 `feedback_notify summary messages=... merged_messages=... merged_entries=... delayed=... delayed_per_message=... delayed_rate_limit=... chats_sent=... chats_failed=... entries_sent=... entries_failed=... skipped_no_recipient=...`（仅固定计数，不含目标、标题或正文）；任意额外键或字符串（例如目标标识、标题、正文）都会被忽略。
 
 `self_heal.py` 仅以白名单数值读取该文件并写入报告 `observed.feedback_notify`（`available`、`updated_at`、`updated_ts`、`runs`、`last`），UTC 时间格式不合法时清空、缺失或损坏文件返回可用性 `false` 与全零计数；自治巡检 JSON 简报在 `反馈通知观测` 字段展示同一白名单摘要，不读取 `notified`/`attempts`/`chat_sends` 或任何文本字段。日常核对口径：`merged_messages`/`merged_entries` 为实际发送的合并消息数与其包含条目数，`delayed_per_message`/`delayed_rate_limit` 为因单消息上限/每会话每小时上限被延迟的去重反馈数（`delayed_entries` 为两者并集），延迟条目保留待发并在恢复窗口后发送，不消耗失败重试次数。
 
