@@ -919,6 +919,65 @@ def _issue(service: str, code: str, severity: str, repairable: bool, detail: str
             "repairable": repairable, "detail": detail}
 
 
+FEEDBACK_NOTIFY_COUNTERS = (
+    "messages_sent", "merged_messages", "merged_entries",
+    "delayed_entries", "delayed_per_message", "delayed_rate_limit",
+    "chats_sent", "chats_failed", "entries_sent", "entries_failed",
+    "skipped_no_recipient",
+)
+_FEEDBACK_NOTIFY_TS_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?\+00:00$")
+
+
+def _feedback_notify_metrics(project: Path) -> dict:
+    """Read redacted notice-pass counters from bridge private state.
+
+    Only whitelisted numeric counters, run count and a validated UTC
+    timestamp are copied; targets/titles/message text are never read
+    into guardian state or reports.
+    """
+    last = {name: 0 for name in FEEDBACK_NOTIFY_COUNTERS}
+    result = {
+        "available": False,
+        "updated_at": "",
+        "updated_ts": 0.0,
+        "runs": 0,
+        "last": last,
+    }
+    raw = _safe_read_json(project / "state" / "feedback_notify.json")
+    obs = raw.get("observability") if isinstance(raw, dict) else None
+    if not isinstance(obs, dict):
+        return result
+    raw_last = obs.get("last")
+    raw_last = raw_last if isinstance(raw_last, dict) else {}
+    for name in FEEDBACK_NOTIFY_COUNTERS:
+        value = raw_last.get(name, 0)
+        try:
+            count = int(value)
+        except (TypeError, ValueError):
+            count = 0
+        last[name] = max(0, min(count, 1_000_000))
+    updated_at = obs.get("updated_at")
+    if not isinstance(updated_at, str) or not _FEEDBACK_NOTIFY_TS_RE.match(
+            updated_at):
+        updated_at = ""
+    try:
+        updated_ts = max(0.0, float(obs.get("updated_ts", 0) or 0))
+    except (TypeError, ValueError):
+        updated_ts = 0.0
+    try:
+        runs = max(0, int(obs.get("runs", 0) or 0))
+    except (TypeError, ValueError):
+        runs = 0
+    return {
+        "available": True,
+        "updated_at": updated_at,
+        "updated_ts": round(updated_ts, 3),
+        "runs": runs,
+        "last": last,
+    }
+
+
 def _observe(project: Path, state: dict, now: float,
              state_dir: Path | None = None) -> tuple[list[dict], dict, list[str]]:
     issues: list[dict] = []
@@ -1104,6 +1163,7 @@ def _observe(project: Path, state: dict, now: float,
         "logs": {"files": log_counts, "journal": journal_counts,
                  "web_search": search_metrics, "plugins": plugin_metrics,
                  "vision": vision_metrics},
+        "feedback_notify": _feedback_notify_metrics(project),
         "deploy": {"git_config": git_config_metrics},
     }
     return issues, observation, warnings

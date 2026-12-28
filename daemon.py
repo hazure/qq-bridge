@@ -5325,6 +5325,14 @@ class Bridge(OutboundSender):
         plans_by_pid: dict = {}
         entries_by_pid: dict = {}
         ordered_pids: list = []
+        stats = {
+            "messages_sent": 0, "merged_messages": 0,
+            "merged_entries": 0, "delayed_entries": 0,
+            "delayed_per_message": 0, "delayed_rate_limit": 0,
+            "chats_sent": 0, "chats_failed": 0,
+            "entries_sent": 0, "entries_failed": 0,
+            "skipped_no_recipient": 0,
+        }
         for entry in self.feedback.pending_feedback_notifications():
             pid = str(entry.get("id") or "")
             if not pid or pid in plans_by_pid:
@@ -5334,6 +5342,7 @@ class Bridge(OutboundSender):
             if not recipients:
                 # No known chat yet: wait for one instead of burning
                 # the attempt budget (claim/release keeps legacy tests).
+                stats["skipped_no_recipient"] += 1
                 attempt = self.feedback.claim_feedback_notification(pid, now)
                 if attempt is not None:
                     self.feedback.release_feedback_notification(pid)
@@ -5345,6 +5354,8 @@ class Bridge(OutboundSender):
             return
         buckets: dict = {}
         allowed: dict = {}
+        delayed_per_message: set = set()
+        delayed_rate_limit: set = set()
         for pid in ordered_pids:
             for recipient in plans_by_pid[pid].get("recipients") or []:
                 scene, target = recipient
@@ -5358,12 +5369,22 @@ class Bridge(OutboundSender):
                     else:
                         allowed[key] = True
                 if not allowed[key]:
+                    delayed_rate_limit.add(pid)
                     continue
                 bucket = buckets.setdefault(key, [])
-                if pid in bucket or len(bucket) >= max_per_message:
+                if pid in bucket:
+                    continue
+                if len(bucket) >= max_per_message:
+                    delayed_per_message.add(pid)
                     continue
                 bucket.append(pid)
         selected = {pid for bucket in buckets.values() for pid in bucket}
+        delayed_per_message -= selected
+        delayed_rate_limit -= selected
+        stats["delayed_per_message"] = len(delayed_per_message)
+        stats["delayed_rate_limit"] = len(delayed_rate_limit)
+        stats["delayed_entries"] = len(
+            delayed_per_message | delayed_rate_limit)
         claimed: dict = {}
         for pid in ordered_pids:
             if pid not in selected:
@@ -5397,26 +5418,58 @@ class Bridge(OutboundSender):
                 )
             except Exception as exc:
                 # Never log target ids or message text here.
+                stats["chats_failed"] += 1
                 logger.warning(
                     "feedback notice %s send failed (%s, %s)",
                     ",".join(pids), scene, type(exc).__name__)
                 continue
             self.feedback.record_chat_notice(scene, target, now=now)
+            stats["chats_sent"] += 1
+            stats["messages_sent"] += 1
+            if len(pids) > 1:
+                stats["merged_messages"] += 1
+                stats["merged_entries"] += len(pids)
             for pid in pids:
                 sent_counts[pid] += 1
         for pid, attempt in claimed.items():
             if sent_counts[pid]:
                 self.feedback.complete_feedback_notification(
                     pid, modes[pid], sent_counts[pid], now)
+                stats["entries_sent"] += 1
                 logger.info(
                     "feedback notice %s sent (%s, %d chat(s))",
                     pid, modes[pid], sent_counts[pid])
             else:
                 self.feedback.fail_feedback_notification(
                     pid, now, max_attempts=max_attempts)
+                stats["entries_failed"] += 1
                 logger.warning(
                     "feedback notice %s failed (%s, attempt %d/%d)",
                     pid, modes[pid], attempt, max_attempts)
+        recorder = getattr(
+            self.feedback, "record_notify_observability", None)
+        if callable(recorder):
+            recorder(stats, now=now)
+        messages_count = int(stats["messages_sent"])
+        merged_messages_count = int(stats["merged_messages"])
+        merged_entries_count = int(stats["merged_entries"])
+        delayed_count = int(stats["delayed_entries"])
+        delayed_message_count = int(stats["delayed_per_message"])
+        delayed_rate_count = int(stats["delayed_rate_limit"])
+        chats_sent_count = int(stats["chats_sent"])
+        chats_failed_count = int(stats["chats_failed"])
+        entries_sent_count = int(stats["entries_sent"])
+        entries_failed_count = int(stats["entries_failed"])
+        no_recipient_count = int(stats["skipped_no_recipient"])
+        logger.info(
+            "feedback_notify summary messages=%d merged_messages=%d "
+            "merged_entries=%d delayed=%d delayed_per_message=%d "
+            "delayed_rate_limit=%d chats_sent=%d chats_failed=%d "
+            "entries_sent=%d entries_failed=%d skipped_no_recipient=%d",
+            messages_count, merged_messages_count, merged_entries_count,
+            delayed_count, delayed_message_count, delayed_rate_count,
+            chats_sent_count, chats_failed_count, entries_sent_count,
+            entries_failed_count, no_recipient_count)
 
     async def feedback_notify_loop(self) -> None:
         while True:

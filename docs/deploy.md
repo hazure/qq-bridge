@@ -132,3 +132,9 @@ vision_event stage=<call|parse> category=<http_4xx|http_5xx|timeout|invalid_json
 事件仅含阶段与白名单分类，不记录视觉端点 URL、`VISION_API_KEY`、用户问题文本、图片 URL、响应体或原始异常消息；未知分类归一为 `other`。`self_heal.py` 从新增 `daemon.log` 行解析该模板，在 900 秒滑动窗口内按固定分类计数。同一分类窗口内失败达到阈值（默认 3 次）只首次告警一次，持续失败不重复告警；窗口过期清零后发出恢复提示，之后再次达到阈值会重新告警。状态只保存时间戳与固定分类。
 
 - 聚合指标写入守护报告 `observed.logs.vision`（`window_seconds`、`events`、`categories`、`alerted_categories`、`alerted`），自治巡检 JSON 简报在 `视觉接口窗口` 字段中展示精简摘要（`events`、`categories`、`alerted`）。
+
+## 反馈修复通知合并/限速观测
+
+`daemon.py` 的修复提醒循环每轮有活动时只输出脱敏汇总日志 `feedback_notify summary messages=... merged_messages=... merged_entries=... delayed=... delayed_per_message=... delayed_rate_limit=... chats_sent=... chats_failed=... entries_sent=... entries_failed=... skipped_no_recipient=...`（仅固定计数，不含目标、标题或正文），并通过 `FeedbackStore.record_notify_observability()` 将同一组白名单计数及 `runs`/UTC `updated_at` 写入私有 `state/feedback_notify.json` 的 `observability` 字段；任意额外键或字符串（例如目标标识、标题、正文）都会被忽略。
+
+`self_heal.py` 仅以白名单数值读取该文件并写入报告 `observed.feedback_notify`（`available`、`updated_at`、`updated_ts`、`runs`、`last`），UTC 时间格式不合法时清空、缺失或损坏文件返回可用性 `false` 与全零计数；自治巡检 JSON 简报在 `反馈通知观测` 字段展示同一白名单摘要，不读取 `notified`/`attempts`/`chat_sends` 或任何文本字段。日常核对口径：`merged_messages`/`merged_entries` 为实际发送的合并消息数与其包含条目数，`delayed_per_message`/`delayed_rate_limit` 为因单消息上限/每会话每小时上限被延迟的去重反馈数（`delayed_entries` 为两者并集），延迟条目保留待发并在恢复窗口后发送，不消耗失败重试次数。

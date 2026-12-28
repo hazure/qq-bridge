@@ -1361,6 +1361,167 @@ class ProblemConsistencyTests(unittest.TestCase):
         self.assertNotIn("landed.patch", brief)
 
 
+class FeedbackNotifyObservabilityTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.project = self.root / "project"
+        (self.project / "state").mkdir(parents=True)
+        self.state_file = self.project / "state" / "feedback_notify.json"
+        self.obs_state = self.root / "ops-state"
+        self.obs_state.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write_state(self, payload):
+        self.state_file.write_text(
+            json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    def test_metrics_whitelists_counts_and_rejects_leak_fields(self):
+        self.write_state({
+            "notified": {"fb-leak": {"mode": "direct"}},
+            "chat_sends": {"digest": [1.0]},
+            "observability": {
+                "updated_at": "2026-12-28T01:00:00+00:00",
+                "updated_ts": 1000.5,
+                "runs": 3,
+                "target": "GROUPOIDLEAK001",
+                "title": "敏感标题",
+                "last": {
+                    "messages_sent": 2,
+                    "merged_messages": 1,
+                    "merged_entries": 3,
+                    "delayed_entries": 4,
+                    "delayed_per_message": 1,
+                    "delayed_rate_limit": 3,
+                    "chats_sent": 2,
+                    "chats_failed": 1,
+                    "entries_sent": 3,
+                    "entries_failed": 1,
+                    "skipped_no_recipient": 2,
+                    "target": "GROUPOIDLEAK001",
+                    "title": "敏感标题",
+                    "text": "消息正文",
+                },
+            },
+        })
+        metrics = self_heal._feedback_notify_metrics(self.project)
+        self.assertTrue(metrics["available"])
+        self.assertEqual(metrics["updated_at"],
+                         "2026-12-28T01:00:00+00:00")
+        self.assertEqual(metrics["updated_ts"], 1000.5)
+        self.assertEqual(metrics["runs"], 3)
+        self.assertEqual(set(metrics["last"]),
+                         set(self_heal.FEEDBACK_NOTIFY_COUNTERS))
+        self.assertEqual(metrics["last"]["merged_entries"], 3)
+        self.assertEqual(metrics["last"]["delayed_rate_limit"], 3)
+        self.assertEqual(metrics["last"]["chats_failed"], 1)
+        dumped = json.dumps(metrics, ensure_ascii=False)
+        self.assertNotIn("GROUPOIDLEAK001", dumped)
+        self.assertNotIn("敏感标题", dumped)
+        self.assertNotIn("消息正文", dumped)
+        self.assertNotIn("fb-leak", dumped)
+
+    def test_metrics_defaults_on_missing_corrupt_or_bad_timestamp(self):
+        missing = self_heal._feedback_notify_metrics(self.project)
+        self.assertFalse(missing["available"])
+        self.assertEqual(missing["runs"], 0)
+        self.assertTrue(all(v == 0 for v in missing["last"].values()))
+        self.state_file.write_text("{bad json", encoding="utf-8")
+        corrupt = self_heal._feedback_notify_metrics(self.project)
+        self.assertFalse(corrupt["available"])
+        self.write_state({"observability": {
+            "updated_at": "GROUPOIDLEAK001",
+            "runs": -2,
+            "last": {
+                "messages_sent": -1,
+                "chats_sent": "bad",
+                "delayed_entries": 10 ** 9,
+            },
+        }})
+        metrics = self_heal._feedback_notify_metrics(self.project)
+        self.assertTrue(metrics["available"])
+        self.assertEqual(metrics["updated_at"], "")
+        self.assertEqual(metrics["runs"], 0)
+        self.assertEqual(metrics["last"]["messages_sent"], 0)
+        self.assertEqual(metrics["last"]["chats_sent"], 0)
+        self.assertEqual(metrics["last"]["delayed_entries"], 1_000_000)
+        self.assertNotIn("GROUPOIDLEAK001",
+                         json.dumps(metrics, ensure_ascii=False))
+
+    def test_observe_and_brief_expose_redacted_feedback_notify(self):
+        self.write_state({"observability": {
+            "updated_at": "2026-12-28T01:00:00+00:00",
+            "updated_ts": BASE,
+            "runs": 2,
+            "last": {
+                "messages_sent": 1,
+                "merged_messages": 1,
+                "merged_entries": 2,
+                "delayed_entries": 1,
+                "delayed_per_message": 1,
+                "chats_sent": 1,
+                "entries_sent": 2,
+                "target": "GROUPOIDLEAK001",
+            },
+        }})
+        state = self_heal._load_state(self.obs_state / "missing.json")
+        inactive = {"active": False, "state": "inactive", "pid": 0}
+        with mock.patch.object(self_heal, "_unit", return_value=inactive), \
+             mock.patch.object(self_heal, "_scan_journal",
+                               return_value={"error": 0, "retry": 0}):
+            _, observation, _ = self_heal._observe(
+                self.project, state, BASE, self.obs_state)
+        feedback = observation["feedback_notify"]
+        self.assertTrue(feedback["available"])
+        self.assertEqual(feedback["runs"], 2)
+        self.assertEqual(feedback["last"]["merged_entries"], 2)
+        self.assertEqual(feedback["last"]["delayed_per_message"], 1)
+        fields = json.loads(autonomy_check.health_summary({
+            "status": "healthy", "observed": observation,
+        }))
+        expected_last = {
+            name: feedback["last"][name]
+            for name in self_heal.FEEDBACK_NOTIFY_COUNTERS
+        }
+        self.assertEqual(fields["反馈通知观测"], {
+            "available": True,
+            "updated_at": "2026-12-28T01:00:00+00:00",
+            "runs": 2,
+            "last": expected_last,
+        })
+        summary = autonomy_check.health_summary({
+            "observed": {"feedback_notify": {
+                "available": True,
+                "updated_at": "GROUPOIDLEAK001",
+                "runs": 1,
+                "last": {
+                    "messages_sent": 4,
+                    "delayed_entries": 2,
+                    "target": "GROUPOIDLEAK001",
+                    "title": "敏感标题",
+                    "text": "消息正文",
+                },
+            }},
+        })
+        parsed = json.loads(summary)
+        self.assertEqual(parsed["反馈通知观测"]["updated_at"], "")
+        self.assertEqual(
+            set(parsed["反馈通知观测"]["last"]),
+            set(self_heal.FEEDBACK_NOTIFY_COUNTERS))
+        self.assertEqual(parsed["反馈通知观测"]["last"]["messages_sent"], 4)
+        self.assertEqual(parsed["反馈通知观测"]["last"]["delayed_entries"], 2)
+        self.assertNotIn("GROUPOIDLEAK001", summary)
+        self.assertNotIn("敏感标题", summary)
+        self.assertNotIn("消息正文", summary)
+        defaults = json.loads(autonomy_check.health_summary({}))
+        self.assertEqual(
+            set(defaults["反馈通知观测"]["last"]),
+            set(self_heal.FEEDBACK_NOTIFY_COUNTERS))
+        self.assertFalse(defaults["反馈通知观测"]["available"])
+
+
 def _vision_event(ts, stage, category):
     return _line(
         ts, "WARNING",

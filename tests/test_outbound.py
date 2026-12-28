@@ -195,6 +195,11 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(
             'secret-group' in line or 'u1' in line
             for line in captured.output))
+        obs = self.b.feedback.record_notify_observability.call_args.args[0]
+        self.assertEqual(obs['chats_failed'], 1)
+        self.assertEqual(obs['entries_failed'], 1)
+        self.assertEqual(obs['messages_sent'], 0)
+        self.assertEqual(obs['chats_sent'], 0)
 
     async def test_feedback_notice_batches_same_chat(self):
         from features import FeedbackStore
@@ -296,6 +301,169 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [x["id"] for x in store.pending_feedback_notifications()],
             [ids[3]])
+
+    async def test_feedback_notify_observability_merged_and_deferred(self):
+        from features import FeedbackStore
+        store = self.b.feedback = FeedbackStore(daemon.STATE)
+        self.b.cfg["feedback_notify_max_per_message"] = 3
+        self.b.cfg["feedback_notify_max_chat_per_hour"] = 0
+        group = "GROUPOIDOBS0001"
+        titles = ("图片上传失败", "语音消息乱码", "卡片按钮失效",
+                  "夜间提醒延迟")
+        ids = []
+        for title in titles:
+            status, entry = store.add(
+                "bug", title, "detail-secret", "reason",
+                scene="group", group_openid=group,
+                speaker_openid="USEROIDOBS0001",
+                speaker_label="反馈人", max_per_hour=0)
+            self.assertEqual(status, "recorded")
+            ids.append(entry["id"])
+        store.ack(ids, "done")
+        with self.assertLogs(daemon.logger, level="INFO") as captured:
+            await self.b._notify_completed_feedback(now=5000.0)
+        state = json.loads((daemon.STATE / "feedback_notify.json").read_text(
+            encoding="utf-8"))
+        obs = state["observability"]
+        self.assertEqual(obs["runs"], 1)
+        self.assertEqual(obs["last"], {
+            "messages_sent": 1, "merged_messages": 1,
+            "merged_entries": 3, "delayed_entries": 1,
+            "delayed_per_message": 1, "delayed_rate_limit": 0,
+            "chats_sent": 1, "chats_failed": 0,
+            "entries_sent": 3, "entries_failed": 0,
+            "skipped_no_recipient": 0,
+        })
+        summary_lines = [
+            line for line in captured.output
+            if "feedback_notify summary" in line]
+        self.assertTrue(summary_lines)
+        self.assertIn("merged_messages=1", summary_lines[0])
+        self.assertIn("delayed_per_message=1", summary_lines[0])
+        self.assertFalse(any(
+            group in line or "USEROIDOBS0001" in line
+            or any(title in line for title in titles)
+            or "detail-secret" in line
+            for line in captured.output))
+        raw = (daemon.STATE / "feedback_notify.json").read_text(
+            encoding="utf-8")
+        self.assertNotIn(group, raw)
+        self.assertNotIn("USEROIDOBS0001", raw)
+        self.assertFalse(any(title in raw for title in titles))
+        self.assertNotIn("detail-secret", raw)
+        with self.assertLogs(daemon.logger, level="INFO") as captured2:
+            await self.b._notify_completed_feedback(now=5001.0)
+        state2 = json.loads((daemon.STATE / "feedback_notify.json").read_text(
+            encoding="utf-8"))
+        obs2 = state2["observability"]
+        self.assertEqual(obs2["runs"], 2)
+        self.assertEqual(obs2["last"]["messages_sent"], 1)
+        self.assertEqual(obs2["last"]["merged_messages"], 0)
+        self.assertEqual(obs2["last"]["merged_entries"], 0)
+        self.assertEqual(obs2["last"]["delayed_entries"], 0)
+        self.assertEqual(obs2["last"]["delayed_per_message"], 0)
+        self.assertEqual(obs2["last"]["chats_sent"], 1)
+        self.assertEqual(obs2["last"]["entries_sent"], 1)
+        self.assertTrue(any(
+            "feedback_notify summary" in line and "delayed=0" in line
+            for line in captured2.output))
+        self.assertEqual(store.pending_feedback_notifications(), [])
+
+    async def test_feedback_notify_observability_rate_limit_recovery(self):
+        from features import FeedbackStore
+        store = self.b.feedback = FeedbackStore(daemon.STATE)
+        self.b.cfg["feedback_notify_max_per_message"] = 1
+        self.b.cfg["feedback_notify_max_chat_per_hour"] = 2
+        group = "GROUPOIDOBS0002"
+        titles = ("图片上传失败", "语音消息乱码", "卡片按钮失效",
+                  "夜间提醒延迟")
+        ids = []
+        for title in titles:
+            status, entry = store.add(
+                "bug", title, "detail", "reason",
+                scene="group", group_openid=group,
+                speaker_openid="USEROIDOBS0002",
+                speaker_label="反馈人", max_per_hour=0)
+            self.assertEqual(status, "recorded")
+            ids.append(entry["id"])
+        store.ack(ids, "done")
+        await self.b._notify_completed_feedback(now=6000.0)
+        obs1 = json.loads((daemon.STATE / "feedback_notify.json").read_text(
+            encoding="utf-8"))["observability"]["last"]
+        self.assertEqual((obs1["messages_sent"], obs1["chats_sent"]), (1, 1))
+        self.assertEqual(
+            (obs1["delayed_entries"], obs1["delayed_per_message"],
+             obs1["delayed_rate_limit"]), (3, 3, 0))
+        await self.b._notify_completed_feedback(now=6010.0)
+        obs2 = json.loads((daemon.STATE / "feedback_notify.json").read_text(
+            encoding="utf-8"))["observability"]["last"]
+        self.assertEqual(
+            (obs2["delayed_entries"], obs2["delayed_per_message"],
+             obs2["delayed_rate_limit"]), (2, 2, 0))
+        self.assertEqual(obs2["chats_sent"], 1)
+        await self.b._notify_completed_feedback(now=6020.0)
+        obs3 = json.loads((daemon.STATE / "feedback_notify.json").read_text(
+            encoding="utf-8"))["observability"]["last"]
+        self.assertEqual(obs3["messages_sent"], 0)
+        self.assertEqual(obs3["chats_sent"], 0)
+        self.assertEqual(
+            (obs3["delayed_entries"], obs3["delayed_per_message"],
+             obs3["delayed_rate_limit"]), (2, 0, 2))
+        self.assertEqual(
+            [x["id"] for x in store.pending_feedback_notifications()],
+            ids[2:])
+        recovered = self.b.api.post_group_message.await_count
+        with self.assertLogs(daemon.logger, level="INFO") as captured:
+            await self.b._notify_completed_feedback(now=6000.0 + 3601.0)
+        self.assertEqual(self.b.api.post_group_message.await_count,
+                         recovered + 1)
+        state = json.loads((daemon.STATE / "feedback_notify.json").read_text(
+            encoding="utf-8"))
+        obs4 = state["observability"]["last"]
+        self.assertEqual(obs4["messages_sent"], 1)
+        self.assertEqual(obs4["merged_messages"], 0)
+        self.assertEqual(obs4["merged_entries"], 0)
+        self.assertEqual(obs4["delayed_entries"], 1)
+        self.assertEqual(obs4["delayed_per_message"], 1)
+        self.assertEqual(obs4["delayed_rate_limit"], 0)
+        self.assertEqual(obs4["chats_sent"], 1)
+        self.assertEqual(obs4["entries_sent"], 1)
+        self.assertEqual(state["observability"]["runs"], 4)
+        sent = self.b.api.post_group_message.call_args.args[1].content
+        self.assertIn(ids[2], sent)
+        self.assertNotIn(ids[3], sent)
+        self.assertEqual(
+            [x["id"] for x in store.pending_feedback_notifications()],
+            [ids[3]])
+        self.assertTrue(any(
+            "feedback_notify summary" in line
+            and "delayed_per_message=1" in line
+            for line in captured.output))
+        with self.assertLogs(daemon.logger, level="INFO") as captured2:
+            await self.b._notify_completed_feedback(now=6000.0 + 3611.0)
+        state2 = json.loads((daemon.STATE / "feedback_notify.json").read_text(
+            encoding="utf-8"))
+        obs5 = state2["observability"]["last"]
+        self.assertEqual(obs5["messages_sent"], 1)
+        self.assertEqual(obs5["delayed_entries"], 0)
+        self.assertEqual(obs5["chats_sent"], 1)
+        self.assertEqual(obs5["entries_sent"], 1)
+        self.assertEqual(state2["observability"]["runs"], 5)
+        self.assertEqual(store.pending_feedback_notifications(), [])
+        sent5 = self.b.api.post_group_message.call_args.args[1].content
+        self.assertIn(ids[3], sent5)
+        self.assertTrue(any(
+            "feedback_notify summary" in line and "delayed=0" in line
+            for line in captured2.output))
+        raw = (daemon.STATE / "feedback_notify.json").read_text(
+            encoding="utf-8")
+        self.assertNotIn(group, raw)
+        self.assertNotIn("USEROIDOBS0002", raw)
+        self.assertFalse(any(title in raw for title in titles))
+        self.assertFalse(any(
+            group in line or "USEROIDOBS0002" in line
+            or any(title in line for title in titles)
+            for line in captured.output + captured2.output))
 
     async def test_feedback_notice_broadcast_fallback_real(self):
         from features import FeedbackStore
