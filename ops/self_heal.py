@@ -91,7 +91,10 @@ _SEARCH_ERROR_RE = re.compile(
 _SEARCH_PAIR_RE = re.compile(
     r"(['\"])([a-z0-9_]+)\1\s*:\s*(?:(\d+)|(['\"])([a-z0-9_]+)\4)"
 )
-_SEARCH_INFO_RE = re.compile(r"\bweb_search sources=(\{[^{}]*\}) returned=(\d+)")
+_SEARCH_INFO_RE = re.compile(
+    r"\bweb_search sources=(\{[^{}]*\}) returned=(\d+)"
+    r"(?: reasons=(\{[^{}]*\}))?"
+)
 _SEARCH_FAILED_RE = re.compile(
     r"\bweb_search failed sources=(\{[^{}]*\}) reasons=(\{[^{}]*\})"
 )
@@ -506,6 +509,10 @@ def _record_search_line(state: dict, line: str, fallback_ts: float) -> None:
     if info:
         counts = _parse_search_counts(info.group(1))
         sources = _search_sources_from_counts(counts)
+        if info.group(3):
+            reasons = _parse_search_reasons(info.group(3))
+            if reasons:
+                sources.update(_search_failure_sources(counts, reasons))
         if sources:
             window["events"].append({"at": float(ts), "sources": sources})
         return

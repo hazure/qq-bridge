@@ -226,14 +226,22 @@ class WebSearchResilience(unittest.TestCase):
                 if attempt == 1:
                     raise features.FetchError('connection_failed')
                 return baidu_html
-            raise TimeoutError('timed out')
+            raise TimeoutError('RAW_SECRET_EXC https://bad.example/')
 
-        out = features.web_search('测试', fetcher=fetch, retries=1)
+        with self.assertLogs(features.logger, 'INFO') as logs:
+            out = features.web_search('测试', fetcher=fetch, retries=1)
         self.assertIn('测试条目', out)
         self.assertEqual(set(counts), {
             'moegirl', 'wikipedia', 'cnbing', 'baidu', 'sogou',
             'duckduckgo'})
         self.assertEqual(set(counts.values()), {2})
+        combined = '\n'.join(logs.output)
+        self.assertIn('web_search sources=', combined)
+        self.assertIn('reasons=', combined)
+        self.assertIn("'moegirl': 'timeout'", combined)
+        self.assertNotIn('RAW_SECRET_EXC', combined)
+        self.assertNotIn('bad.example', combined)
+        self.assertNotIn('web_search failed', combined)
 
     def test_all_sources_failed_is_redacted(self):
         cfg = self.search_cfg(web_search_retries=1)

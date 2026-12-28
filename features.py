@@ -4064,7 +4064,8 @@ def web_search(query: str, *, timeout: float = 15, limit: int = 5,
     # Drop zero-relevance junk when anything relevant exists.
     relevant = [r for r in merged if r["score"] > 0]
     results = (relevant or merged)[:max(1, int(limit))]
-    logger.info('web_search sources=%s returned=%d', counts, len(results))
+    logger.info('web_search sources=%s returned=%d reasons=%s',
+                counts, len(results), reasons)
     if not results:
         logger.warning('web_search failed sources=%s reasons=%s',
                        counts, reasons)
