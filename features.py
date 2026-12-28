@@ -3988,10 +3988,45 @@ def _search_error_label(code: str) -> str:
     return labels["other"]
 
 
+def _run_parallel_with_deadline(worker, items, deadline):
+    """Run worker(item) in parallel with a shared wall-clock deadline.
+
+    Returns (results, states): results is aligned with items (None when
+    unfinished) and states is "ok", "timeout" or "error".  Workers are
+    bounded by the caller's per-attempt timeout; unfinished futures are
+    not waited for past the deadline.
+    """
+    from concurrent.futures import ThreadPoolExecutor, wait
+    items = list(items)
+    results = [None] * len(items)
+    states = ["timeout"] * len(items)
+    if not items:
+        return results, states
+    pool = ThreadPoolExecutor(max_workers=len(items))
+    try:
+        futures = {pool.submit(worker, item): index
+                   for index, item in enumerate(items)}
+        done, pending = wait(
+            list(futures), timeout=max(0.0, deadline - time.monotonic()))
+        for future in done:
+            index = futures[future]
+            try:
+                results[index] = future.result()
+                states[index] = "ok"
+            except Exception:
+                states[index] = "error"
+        for future in pending:
+            future.cancel()
+        return results, states
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
 def web_search(query: str, *, timeout: float = 15, limit: int = 5,
                max_chars: int = 3000, fetcher=None,
                allowed_hosts=None, allow_proxy_fake_ip: bool = False,
-               retries: int = 1) -> str:
+               retries: int = 1,
+               budget: float | None = None) -> str:
     """Keyless multi-source search, Chinese sources first.
 
     Moegirl + Chinese Wikipedia APIs, cn.bing, Baidu, Sogou and
@@ -3999,26 +4034,46 @@ def web_search(query: str, *, timeout: float = 15, limit: int = 5,
     by query-term relevance — a single engine's junk for obscure
     Chinese names (the 三咲泉 incident) no longer poisons the reply.
     Failed sources are retried (default once), and final errors only
-    expose fixed per-source codes/labels.  Log counts/reasons only;
-    never record query text, URLs, raw exceptions or result titles."""
+    expose fixed per-source codes/labels.  A single overall wall-clock
+    budget (defaults to ``timeout``) bounds retries and slow sources;
+    unfinished sources degrade to ``timeout`` without blocking healthy
+    results.  Log counts/reasons only; never record query text, URLs,
+    raw exceptions or result titles."""
     query = str(query or "").strip()[:200]
     if not query:
         raise FetchError("empty query")
     attempts = _search_retry_limit(retries) + 1
     grants = _search_fake_host_grants(allowed_hosts)
-    raw_fetch = fetcher or (lambda u: _raw_fetch(
-        u, timeout=timeout, allowed_hosts=allowed_hosts,
-        allow_proxy_fake_ip=allow_proxy_fake_ip is True,
-        fake_host_grants=grants))
+    try:
+        request_timeout = max(0.05, float(timeout))
+    except (TypeError, ValueError):
+        request_timeout = 15.0
+    try:
+        total_budget = request_timeout if budget is None else max(
+            0.05, float(budget))
+    except (TypeError, ValueError):
+        total_budget = request_timeout
+    deadline = time.monotonic() + total_budget
     per_source = max(3, int(limit))
 
     def fetch_one(spec):
         name, url, kind, base = spec
-        last_code = "other"
+        last_code = "timeout"
         raw = None
         for attempt in range(attempts):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return name, [], last_code
+            attempt_timeout = max(0.05, min(request_timeout, remaining))
             try:
-                raw = raw_fetch(url)
+                if fetcher is not None:
+                    raw = fetcher(url)
+                else:
+                    raw = _raw_fetch(
+                        url, timeout=attempt_timeout,
+                        allowed_hosts=allowed_hosts,
+                        allow_proxy_fake_ip=allow_proxy_fake_ip is True,
+                        fake_host_grants=grants)
                 break
             except Exception as exc:
                 last_code = _search_error_code(exc)
@@ -4034,10 +4089,16 @@ def web_search(query: str, *, timeout: float = 15, limit: int = 5,
             return name, [], "empty"
         return name, results, ""
 
-    from concurrent.futures import ThreadPoolExecutor
     sources = _search_sources(query)
-    with ThreadPoolExecutor(max_workers=len(sources)) as pool:
-        fetched = list(pool.map(fetch_one, sources))
+    raw_results, states = _run_parallel_with_deadline(
+        fetch_one, sources, deadline)
+    fetched = []
+    for index, spec in enumerate(sources):
+        item = raw_results[index]
+        if states[index] != "ok":
+            code = "timeout" if states[index] == "timeout" else "other"
+            item = (spec[0], [], code)
+        fetched.append(item)
 
     terms = _query_terms(query)
     merged, seen = [], set()
@@ -4337,12 +4398,14 @@ def _valid_android_package(package) -> str:
 def android_package_lookup(package: str, *, timeout: float = 15,
                            max_chars: int = 2500, allowed_hosts=None,
                            allow_proxy_fake_ip: bool = False,
-                           retries: int = 1, fetcher=None) -> str:
+                           retries: int = 1, fetcher=None,
+                           budget: float | None = None) -> str:
     """Look up an Android package name on fixed public app stores.
 
     The package name is strictly validated before any URL is built;
     only four built-in stores are queried in parallel with bounded
-    retries.  A 404/410 or a page that does not prove the exact
+    retries and one overall wall-clock budget (defaults to
+    ``timeout``).  A 404/410 or a page that does not prove the exact
     package name means not_found and is not retried.  All-source
     failures raise a fixed-code summary (never the package name, URL
     or raw exception).  Logs carry fixed source status codes only;
@@ -4352,19 +4415,36 @@ def android_package_lookup(package: str, *, timeout: float = 15,
         allowed_hosts = list(DEFAULT_ANDROID_PACKAGE_ALLOWED_HOSTS)
     attempts = _search_retry_limit(retries) + 1
     grants = _package_fake_host_grants(allowed_hosts)
-    raw_fetch = fetcher or (lambda u: _raw_fetch(
-        u, timeout=timeout, allowed_hosts=allowed_hosts,
-        allow_proxy_fake_ip=allow_proxy_fake_ip is True,
-        fake_host_grants=grants,
-        fake_host_scope=ANDROID_PACKAGE_SOURCE_HOSTS))
+    try:
+        request_timeout = max(0.05, float(timeout))
+    except (TypeError, ValueError):
+        request_timeout = 15.0
+    try:
+        total_budget = request_timeout if budget is None else max(
+            0.05, float(budget))
+    except (TypeError, ValueError):
+        total_budget = request_timeout
+    deadline = time.monotonic() + total_budget
     sources = _android_package_sources(pkg)
 
     def fetch_one(spec):
         name, _label, url, parser = spec
-        last_code = "other"
+        last_code = "timeout"
         for attempt in range(attempts):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return name, None, last_code
+            attempt_timeout = max(0.05, min(request_timeout, remaining))
             try:
-                raw = raw_fetch(url)
+                if fetcher is not None:
+                    raw = fetcher(url)
+                else:
+                    raw = _raw_fetch(
+                        url, timeout=attempt_timeout,
+                        allowed_hosts=allowed_hosts,
+                        allow_proxy_fake_ip=allow_proxy_fake_ip is True,
+                        fake_host_grants=grants,
+                        fake_host_scope=ANDROID_PACKAGE_SOURCE_HOSTS)
             except Exception as exc:
                 last_code = _search_error_code(exc)
                 if last_code in ("http_404", "http_410"):
@@ -4383,9 +4463,15 @@ def android_package_lookup(package: str, *, timeout: float = 15,
             return name, hit, ""
         return name, None, last_code
 
-    from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=len(sources)) as pool:
-        fetched = list(pool.map(fetch_one, sources))
+    raw_results, states = _run_parallel_with_deadline(
+        fetch_one, sources, deadline)
+    fetched = []
+    for index, spec in enumerate(sources):
+        item = raw_results[index]
+        if states[index] != "ok":
+            code = "timeout" if states[index] == "timeout" else "other"
+            item = (spec[0], None, code)
+        fetched.append(item)
     hits, statuses = [], {}
     for name, hit, err in fetched:
         if hit is not None:
@@ -4548,6 +4634,17 @@ def run_web_tool(name: str, arguments: dict, cfg: dict, *, trace=None) -> str:
     """Execute one tool call; errors come back as text for the model
     instead of raising, so generation can degrade gracefully."""
     timeout = float(cfg.get("web_tool_timeout_seconds", 15))
+    try:
+        search_budget = min(
+            timeout, max(1.0, float(cfg.get("web_search_timeout_seconds", 8))))
+    except (TypeError, ValueError):
+        search_budget = min(timeout, 8.0)
+    try:
+        package_budget = min(
+            timeout,
+            max(1.0, float(cfg.get("android_package_lookup_timeout_seconds", 8))))
+    except (TypeError, ValueError):
+        package_budget = min(timeout, 8.0)
     allowed = cfg.get("web_allowed_hosts")
     if allowed is None:
         allowed = list(DEFAULT_WEB_ALLOWED_HOSTS)
@@ -4574,7 +4671,8 @@ def run_web_tool(name: str, arguments: dict, cfg: dict, *, trace=None) -> str:
                 allowed_hosts=search_allowed,
                 allow_proxy_fake_ip=(
                     cfg.get("web_allow_proxy_fake_ip", False) is True),
-                retries=cfg.get("web_search_retries", 1))
+                retries=cfg.get("web_search_retries", 1),
+                budget=search_budget)
         if name == "android_package_lookup":
             return android_package_lookup(
                 str(arguments.get("package") or ""), timeout=timeout,
@@ -4582,7 +4680,8 @@ def run_web_tool(name: str, arguments: dict, cfg: dict, *, trace=None) -> str:
                 allowed_hosts=package_allowed,
                 allow_proxy_fake_ip=(
                     cfg.get("web_allow_proxy_fake_ip", False) is True),
-                retries=cfg.get("android_package_lookup_retries", 1))
+                retries=cfg.get("android_package_lookup_retries", 1),
+                budget=package_budget)
         return f"未知工具：{name}"
     except FetchError as exc:
         if name in ('web_fetch', 'web_search', 'android_package_lookup'):

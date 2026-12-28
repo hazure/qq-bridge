@@ -2,6 +2,7 @@
 import http.client
 import ipaddress
 import socket
+import time
 import urllib.request
 from functools import partial
 
@@ -39,10 +40,24 @@ def connect(address, timeout, source_address, *, fake_host=None):
     # Revalidate the exact sockaddr used by connect, without a third lookup.
     rows = resolve(*address, fake_host=fake_host)
     error = None
+    try:
+        budget = None if timeout is None else max(0.0, float(timeout))
+    except (TypeError, ValueError):
+        budget = None
+    deadline = None if budget is None else time.monotonic() + budget
     for family, kind, proto, _, target in rows:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if error is None:
+                    error = TimeoutError('timed out')
+                break
+            sock_timeout = max(0.05, remaining)
+        else:
+            sock_timeout = timeout
         sock = socket.socket(family, kind, proto)
         try:
-            sock.settimeout(timeout)
+            sock.settimeout(sock_timeout)
             if source_address:
                 sock.bind(source_address)
             sock.connect(target)
@@ -50,6 +65,8 @@ def connect(address, timeout, source_address, *, fake_host=None):
         except OSError as exc:
             error = exc
             sock.close()
+    if error is None:
+        error = TimeoutError('timed out')
     raise error
 
 

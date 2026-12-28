@@ -699,7 +699,9 @@ DEFAULT_CONFIG: dict = {
     "web_fetch_max_redirects": 3,
     "web_search_max_results": 5,
     "web_search_retries": 1,
+    "web_search_timeout_seconds": 8,
     "android_package_lookup_retries": 1,
+    "android_package_lookup_timeout_seconds": 8,
     "android_package_lookup_max_chars": 2500,
     # Group moderation: sensitive-word list + optional TinyBERT-style
     # classifier (HF model id, empty = off) + local Laya layer.  A hit
@@ -1037,7 +1039,9 @@ _INT_KEYS = (
     "web_fetch_max_bytes", "web_fetch_max_chars",
     "web_fetch_max_redirects",
     "web_search_max_results", "web_search_retries",
-    "android_package_lookup_retries", "android_package_lookup_max_chars",
+    "web_search_timeout_seconds",
+    "android_package_lookup_retries", "android_package_lookup_timeout_seconds",
+    "android_package_lookup_max_chars",
     "moderation_threshold",
     "moderation_cooldown_minutes", "moderation_max_per_hour",
     "feedback_max_per_hour",
