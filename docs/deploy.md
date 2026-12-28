@@ -127,7 +127,7 @@ python3 /home/hazure/qq-bridge/ops/deploy.py --bootstrap-ops
 
 ## 搜索源健康窗口聚合
 
-`self_heal.py` 从新增的 `daemon.log` 行中解析固定的 `web_search sources=... returned=... reasons=...` 与 `web_search failed sources=... reasons=...` 模板，在 900 秒滑动窗口内按固定源名（`moegirl`、`wikipedia`、`cnbing`、`bing_rss`、`baidu`、`sogou`、`duckduckgo`）统计成功/失败次数、连续失败次数和最近错误码。部分源失败但整体有结果时，`INFO` 行同样附带脱敏后的固定错误码 `reasons={...}`；旧格式缺少 `reasons` 时仍兼容回退为 `error -> other`、`0 -> empty`。错误码只接受白名单固定分类（如 `timeout`、`fake_ip_denied`、`http_503`、`anti_bot`、`empty`、`other`），未知值归一为 `other`；状态、守护报告和告警只保存源名、错误码、计数与判定，不保存查询词、URL、结果正文或原始异常文本。
+`self_heal.py` 从新增的 `daemon.log` 行中解析固定的 `web_search sources=... returned=... reasons=...` 与 `web_search failed sources=... reasons=...` 模板，在 900 秒滑动窗口内按固定源名（`moegirl`、`wikipedia`、`cnbing`、`bing_rss`、`baidu`、`sogou`、`duckduckgo`、`mwmbl`）统计成功/失败次数、连续失败次数和最近错误码。部分源失败但整体有结果时，`INFO` 行同样附带脱敏后的固定错误码 `reasons={...}`；旧格式缺少 `reasons` 时仍兼容回退为 `error -> other`、`0 -> empty`。错误码只接受白名单固定分类（如 `timeout`、`fake_ip_denied`、`http_503`、`anti_bot`、`empty`、`other`），未知值归一为 `other`；状态、守护报告和告警只保存源名、错误码、计数与判定，不保存查询词、URL、结果正文或原始异常文本。
 - 反爬波动、解析失败与本地策略故障分开观测：搜索页返回 HTTP 200 但无结果且命中常见验证码/安全验证页标记时记为固定错误 `anti_bot`（而不是 `empty`）；HTTP 302/403/429 与 `anti_bot` 归入反爬类，`parse_error` 单独归入解析失败类，本地授权/DNS 拒绝类固定错误码（`fake_ip_denied`、`allowlist`、`non_public`、`dns_resolve_failed`）归入本地策略故障类，用于把本地白名单/Fake-IP/SSRF/DNS 配置问题与上游反爬波动或解析故障区分开。窗口和 24 小时趋势分别为每个来源累计 `anti_bot`/`parse_error`/`local_fault` 计数，并输出 `anti_bot_sources`、`parse_error_sources`、`local_fault_sources`、`trend_anti_bot_sources`、`trend_parse_error_sources`、`trend_local_fault_sources`；某源间歇成功（`last_error` 被清空）后，24 小时趋势中的反爬/解析/本地故障次数仍保留，便于区分偶发反爬、持续解析故障与本地可达性配置问题。
 
 - 同一源在窗口内连续失败达到阈值（默认 3 次）时只首次告警一次，持续失败不重复告警；该源恢复成功或窗口过期后清除连续失败并发出恢复提示，之后再次达到阈值会重新告警。

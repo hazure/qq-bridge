@@ -79,10 +79,11 @@ _PROBE_CATEGORIES = (
 )
 _SEARCH_SOURCES = (
     "moegirl", "wikipedia", "cnbing", "bing_rss", "baidu", "sogou",
-    "duckduckgo",
+    "duckduckgo", "mwmbl",
 )
 _SEARCH_PROVIDERS = (
     "moegirl", "wikipedia", "bing", "baidu", "sogou", "duckduckgo",
+    "mwmbl",
 )
 _LOG_COUNT_KEYS = (
     "api_error", "critical", "gateway", "queue_corrupt",

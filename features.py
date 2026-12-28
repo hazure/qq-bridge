@@ -886,7 +886,7 @@ DEFAULT_WEB_ALLOWED_HOSTS = (
 )
 DEFAULT_WEB_SEARCH_ALLOWED_HOSTS = (
     "moegirl.org.cn", "wikipedia.org", "bing.com", "baidu.com",
-    "sogou.com", "duckduckgo.com",
+    "sogou.com", "duckduckgo.com", "mwmbl.org",
 )
 # Exact hosts of the built-in search sources.  Fake-IP delegation for
 # web_search is limited to these names; parent-domain allowlist entries
@@ -894,6 +894,7 @@ DEFAULT_WEB_SEARCH_ALLOWED_HOSTS = (
 SEARCH_SOURCE_HOSTS = (
     "zh.moegirl.org.cn", "zh.wikipedia.org", "cn.bing.com",
     "www.baidu.com", "www.sogou.com", "html.duckduckgo.com",
+    "mwmbl.org",
 )
 # Fixed public stores for Android package-name lookup.  Each URL is
 # built from a validated package name, and Fake-IP delegation below
@@ -3920,12 +3921,50 @@ def parse_rss_results(raw_xml: str, source: str,
     return out
 
 
+def _mwmbl_text(value) -> str:
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, list):
+        return ""
+    parts = []
+    for part in value:
+        if isinstance(part, dict) and isinstance(part.get("value"), str):
+            parts.append(part["value"])
+    return "".join(parts)
+
+
+def parse_mwmbl_results(raw_json: str, source: str = "mwmbl",
+                        limit: int = 5) -> list:
+    """Parse Mwmbl public JSON API results into the common result shape."""
+    try:
+        data = json.loads(raw_json or "[]")
+    except Exception:
+        return []
+    if not isinstance(data, list):
+        return []
+    out = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or "").strip()
+        title = _clean_snippet(_mwmbl_text(item.get("title")))[:200]
+        snippet = _clean_snippet(_mwmbl_text(item.get("extract")))[:300]
+        if url.startswith(("http://", "https://")) and title:
+            out.append({"title": title, "url": url,
+                        "snippet": snippet, "source": source})
+        if len(out) >= limit:
+            break
+    return out
+
+
 def parse_search_results(raw_html: str, engine: str,
                          limit: int = 5) -> list:
     if engine == "baidu":
         return parse_baidu_results(raw_html, limit)
     if engine == "bing_rss":
         return parse_rss_results(raw_html, engine, limit)
+    if engine == "mwmbl":
+        return parse_mwmbl_results(raw_html, engine, limit)
     pattern = _SEARCH_PATTERNS.get(engine, _BING_RESULT_RE)
     out = []
     for m in pattern.finditer(raw_html or ""):
@@ -4022,6 +4061,8 @@ def _search_sources(query: str) -> list:
         ("sogou", f"https://www.sogou.com/web?query={q}", "html", ""),
         ("duckduckgo", f"https://html.duckduckgo.com/html/?q={q}",
          "html", ""),
+        ("mwmbl", f"https://mwmbl.org/api/v1/search/?s={q}",
+         "mwmbl", "https://mwmbl.org"),
     ]
 
 
@@ -4172,8 +4213,8 @@ def web_search(query: str, *, timeout: float = 15, limit: int = 5,
                budget: float | None = None) -> str:
     """Keyless multi-source search, Chinese sources first.
 
-    Moegirl + Chinese Wikipedia APIs, cn.bing, Bing RSS, Baidu, Sogou and
-    DuckDuckGo are queried in parallel, merged, deduped and ranked
+    Moegirl + Chinese Wikipedia APIs, cn.bing, Bing RSS, Baidu, Sogou,
+    DuckDuckGo and Mwmbl are queried in parallel, merged, deduped and ranked
     by query-term relevance — a single engine's junk for obscure
     Chinese names (the 三咲泉 incident) no longer poisons the reply.
     Failed sources are retried (default once), and final errors only
@@ -4230,6 +4271,8 @@ def web_search(query: str, *, timeout: float = 15, limit: int = 5,
                 results = parse_mediawiki_results(raw, name, base, per_source)
             elif kind == "rss":
                 results = parse_rss_results(raw, name, per_source)
+            elif kind == "mwmbl":
+                results = parse_mwmbl_results(raw, name, per_source)
             else:
                 results = parse_search_results(raw, name, per_source)
         except Exception:

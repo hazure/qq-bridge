@@ -88,7 +88,7 @@ SEARCH_TREND_MAX_EVENTS = 2000
 SEARCH_SOURCE_STREAK_THRESHOLD = 3
 SEARCH_SOURCES = (
     "moegirl", "wikipedia", "cnbing", "bing_rss", "baidu", "sogou",
-    "duckduckgo",
+    "duckduckgo", "mwmbl",
 )
 SEARCH_SOURCE_PROVIDERS = {
     "moegirl": "moegirl",
@@ -98,9 +98,11 @@ SEARCH_SOURCE_PROVIDERS = {
     "baidu": "baidu",
     "sogou": "sogou",
     "duckduckgo": "duckduckgo",
+    "mwmbl": "mwmbl",
 }
 SEARCH_PROVIDERS = (
     "moegirl", "wikipedia", "bing", "baidu", "sogou", "duckduckgo",
+    "mwmbl",
 )
 _SEARCH_SOURCES = frozenset(SEARCH_SOURCES)
 _SEARCH_ERROR_RE = re.compile(

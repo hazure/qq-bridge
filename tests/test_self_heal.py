@@ -19,7 +19,7 @@ from ops import autonomy_check, self_heal  # noqa: E402
 BASE = time.mktime(time.strptime("2026-12-27 21:00:00", "%Y-%m-%d %H:%M:%S"))
 SOURCES = (
     "moegirl", "wikipedia", "cnbing", "bing_rss", "baidu", "sogou",
-    "duckduckgo",
+    "duckduckgo", "mwmbl",
 )
 
 
@@ -277,7 +277,7 @@ class SearchWindowTests(unittest.TestCase):
         self.assertEqual(self.state["search_window"]["events"][-1]["sources"], {
             "moegirl": "timeout", "wikipedia": "http_503", "sogou": "other",
             "cnbing": "ok", "bing_rss": "ok", "baidu": "ok",
-            "duckduckgo": "ok"})
+            "duckduckgo": "ok", "mwmbl": "ok"})
 
     def test_legacy_info_without_reasons_still_maps_counts(self):
         counts = _counts(moegirl="error", wikipedia=0)
@@ -526,8 +526,9 @@ class SearchTrendTests(unittest.TestCase):
 
     def test_trend_persists_beyond_window_and_flags_single_source(self):
         counts = _counts(moegirl=0, wikipedia="error", bing_rss=0, baidu=0,
-                         sogou=0, duckduckgo="error")
-        reasons = {"wikipedia": "timeout", "duckduckgo": "timeout"}
+                         sogou=0, duckduckgo="error", mwmbl="error")
+        reasons = {"wikipedia": "timeout", "duckduckgo": "timeout",
+                   "mwmbl": "http_503"}
         metrics, _ = self.scan(
             _search_info(BASE + 10, counts, 3, " query=SECRET_QUERY_XYZ",
                          reasons=reasons), BASE + 11)
@@ -539,7 +540,7 @@ class SearchTrendTests(unittest.TestCase):
         self.assertEqual(
             metrics["trend_degraded_sources"],
             ["moegirl", "wikipedia", "bing_rss", "baidu", "sogou",
-             "duckduckgo"])
+             "duckduckgo", "mwmbl"])
         self.assertEqual(metrics["trend_sources"]["wikipedia"],
                          {"ok": 0, "failed": 1, "last_error": "timeout",
                           "anti_bot": 0, "parse_error": 0,
@@ -580,11 +581,12 @@ class SearchTrendTests(unittest.TestCase):
         # a stable provider and the flapping providers are surfaced.
         counts_bad = _counts(
             moegirl="error", wikipedia="error", cnbing=3, bing_rss=3,
-            baidu="error", sogou="error", duckduckgo="error")
+            baidu="error", sogou="error", duckduckgo="error",
+            mwmbl="error")
         reasons_bad = {
             "moegirl": "empty", "wikipedia": "non_public",
             "baidu": "http_302", "sogou": "parse_error",
-            "duckduckgo": "timeout",
+            "duckduckgo": "timeout", "mwmbl": "http_503",
         }
         ts = BASE + 10
         metrics, _ = self.scan(
@@ -594,15 +596,16 @@ class SearchTrendTests(unittest.TestCase):
         self.assertEqual(metrics["trend_unstable_providers"], [])
         self.assertEqual(
             metrics["trend_degraded_providers"],
-            ["moegirl", "wikipedia", "baidu", "sogou", "duckduckgo"])
+            ["moegirl", "wikipedia", "baidu", "sogou", "duckduckgo",
+             "mwmbl"])
         self.assertTrue(metrics["trend_single_stable_provider_dependency"])
 
         counts_mixed = _counts(
             moegirl="error", wikipedia="error", cnbing=3, bing_rss=3,
-            baidu=4, sogou=2, duckduckgo="error")
+            baidu=4, sogou=2, duckduckgo="error", mwmbl="error")
         reasons_mixed = {
             "moegirl": "empty", "wikipedia": "non_public",
-            "duckduckgo": "timeout",
+            "duckduckgo": "timeout", "mwmbl": "http_503",
         }
         metrics, _ = self.scan(
             _search_info(ts + 10, counts_mixed, 8, reasons=reasons_mixed),
@@ -622,10 +625,11 @@ class SearchTrendTests(unittest.TestCase):
     def test_two_clean_providers_clear_stable_dependency(self):
         counts = _counts(
             moegirl="error", wikipedia="error", cnbing=3, bing_rss=3,
-            baidu=4, sogou="error", duckduckgo="error")
+            baidu=4, sogou="error", duckduckgo="error", mwmbl="error")
         reasons = {
             "moegirl": "empty", "wikipedia": "non_public",
             "sogou": "anti_bot", "duckduckgo": "timeout",
+            "mwmbl": "http_503",
         }
         ts = BASE + 10
         metrics, _ = self.scan(
@@ -645,11 +649,11 @@ class SearchTrendTests(unittest.TestCase):
         # must still warn about single upstream provider dependency.
         counts = _counts(
             moegirl="error", wikipedia="error", cnbing=3, bing_rss=3,
-            baidu="error", sogou="error", duckduckgo="error")
+            baidu="error", sogou="error", duckduckgo="error", mwmbl="error")
         reasons = {
             "moegirl": "empty", "wikipedia": "non_public",
             "baidu": "http_302", "sogou": "anti_bot",
-            "duckduckgo": "timeout",
+            "duckduckgo": "timeout", "mwmbl": "http_503",
         }
         ts = BASE + 10
         metrics, _ = self.scan(
@@ -662,10 +666,11 @@ class SearchTrendTests(unittest.TestCase):
         # A second independent healthy provider clears the warning.
         counts = _counts(
             moegirl="error", wikipedia="error", cnbing=3, bing_rss=3,
-            baidu=2, sogou="error", duckduckgo="error")
+            baidu=2, sogou="error", duckduckgo="error", mwmbl="error")
         reasons = {
             "moegirl": "empty", "wikipedia": "non_public",
             "sogou": "anti_bot", "duckduckgo": "timeout",
+            "mwmbl": "http_503",
         }
         metrics, _ = self.scan(
             _search_info(ts + 10, counts, 4, reasons=reasons), ts + 11)
@@ -677,11 +682,11 @@ class SearchTrendTests(unittest.TestCase):
     def test_local_policy_faults_classified_separately_from_anti_bot(self):
         counts = _counts(
             moegirl="error", wikipedia="error", cnbing=3, bing_rss=3,
-            baidu="error", sogou="error", duckduckgo="error")
+            baidu="error", sogou="error", duckduckgo="error", mwmbl="error")
         reasons = {
             "moegirl": "allowlist", "wikipedia": "non_public",
             "baidu": "http_302", "sogou": "parse_error",
-            "duckduckgo": "timeout",
+            "duckduckgo": "timeout", "mwmbl": "http_503",
         }
         ts = BASE + 10
         metrics, notices = self.scan(
@@ -707,7 +712,7 @@ class SearchTrendTests(unittest.TestCase):
         # in the 24h trend, distinguishing it from upstream anti-bot noise.
         counts_ok = _counts(
             moegirl="error", wikipedia=4, cnbing=3, bing_rss=3,
-            baidu="error", sogou=2, duckduckgo="error")
+            baidu="error", sogou=2, duckduckgo="error", mwmbl=5)
         reasons_ok = {
             "moegirl": "fake_ip_denied", "baidu": "http_302",
             "duckduckgo": "connection_failed",
@@ -827,7 +832,8 @@ class SearchTrendTests(unittest.TestCase):
                     "files": {}, "journal": {},
                     "web_search": {
                         "calls": 2,
-                        "healthy_sources": ["cnbing", "evil", {"x": 1}, "cnbing"],
+                        "healthy_sources": [
+                            "cnbing", "mwmbl", "evil", {"x": 1}, "cnbing"],
                         "failed_sources": [
                             "wikipedia", "evil", {"x": 1},
                             "SECRET_SOURCE", "wikipedia",
@@ -840,14 +846,15 @@ class SearchTrendTests(unittest.TestCase):
                         "alerted": True,
                         "trend_window_seconds": "999999999",
                         "trend_calls": True,
-                        "trend_healthy_sources": ["cnbing", "secret_source"],
+                        "trend_healthy_sources": [
+                            "cnbing", "mwmbl", "secret_source"],
                         "trend_healthy_providers": [
-                            "bing", "evil", {"x": 1}, "bing",
+                            "bing", "mwmbl", "evil", {"x": 1}, "bing",
                             "SECRET_PROVIDER"],
                         "trend_degraded_sources": ["wikipedia", "secret_source"],
                         "trend_unstable_sources": ["baidu", "evil"],
                         "trend_stable_providers": [
-                            "bing", "evil", {"x": 1}, "bing",
+                            "bing", "mwmbl", "evil", {"x": 1}, "bing",
                             "SECRET_PROVIDER"],
                         "trend_unstable_providers": [
                             "baidu", "secret_provider"],
@@ -866,18 +873,21 @@ class SearchTrendTests(unittest.TestCase):
         }
         fields = json.loads(autonomy_check.health_summary(payload))
         search = fields["搜索源窗口"]
-        self.assertEqual(search["healthy_sources"], ["cnbing"])
+        self.assertEqual(search["healthy_sources"], ["cnbing", "mwmbl"])
         self.assertEqual(search["failed_sources"], ["wikipedia"])
         self.assertEqual(search["anti_bot_sources"], ["baidu"])
         self.assertEqual(search["parse_error_sources"], ["sogou"])
         self.assertEqual(search["local_fault_sources"], ["wikipedia"])
         self.assertEqual(search["trend_window_seconds"], 86400)
         self.assertEqual(search["trend_calls"], 0)
-        self.assertEqual(search["trend_healthy_sources"], ["cnbing"])
-        self.assertEqual(search["trend_healthy_providers"], ["bing"])
+        self.assertEqual(search["trend_healthy_sources"],
+                         ["cnbing", "mwmbl"])
+        self.assertEqual(search["trend_healthy_providers"],
+                         ["bing", "mwmbl"])
         self.assertEqual(search["trend_degraded_sources"], ["wikipedia"])
         self.assertEqual(search["trend_unstable_sources"], ["baidu"])
-        self.assertEqual(search["trend_stable_providers"], ["bing"])
+        self.assertEqual(search["trend_stable_providers"],
+                         ["bing", "mwmbl"])
         self.assertEqual(search["trend_unstable_providers"], ["baidu"])
         self.assertEqual(search["trend_degraded_providers"], ["wikipedia"])
         self.assertEqual(search["trend_anti_bot_sources"], ["baidu"])
