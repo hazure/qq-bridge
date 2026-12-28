@@ -4405,6 +4405,151 @@ def test_problem_md_feedback(tmp):
     # config is verified separately during rollout.
 
 
+def test_feedback_notify(tmp):
+    from features import FeedbackStore
+    base = Path(tmp) / "feedback_notify"
+    state = base / "state"
+    state.mkdir(parents=True)
+    problem = base / "Problem.md"
+    (state / "identities.json").write_text(json.dumps({
+        "g:IDENTGROUP12345:MEMBER1": "group member",
+        "g:COMPOSITEGROUP12:MEMBER2": "other group member",
+        "c:IDENTUSER12345": "private user",
+        "u:UNIONIDIGNORED": "union id not sendable",
+        "_profiles": {"profiles": []},
+    }), encoding="utf-8")
+    (state / "last_group.json").write_text(json.dumps({
+        "group_openid": "LASTGROUP12345",
+    }), encoding="utf-8")
+    store = FeedbackStore(state)
+    full_group = "GROUPOID123456"
+    full_user = "USEROID1234567"
+    status, entry = store.add(
+        "feature", "想 @人 时带 <qqbot-at-user id=\"EVIL\" /> 标签",
+        "detail", "reason", scene="group",
+        group_openid=full_group, speaker_openid=full_user,
+        speaker_label="反馈人", max_per_hour=0)
+    pid = entry["id"]
+    row = store.entries()[0]
+    check("feedback notify target saved privately",
+          status == "recorded"
+          and full_group not in json.dumps(row, ensure_ascii=False)
+          and full_group not in problem.read_text(encoding="utf-8")
+          and full_group not in (state / "feedback.jsonl").read_text(
+              encoding="utf-8")
+          and full_user not in json.dumps(row, ensure_ascii=False)
+          and full_user not in problem.read_text(encoding="utf-8")
+          and full_user not in (state / "feedback.jsonl").read_text(
+              encoding="utf-8"))
+    targets = json.loads(
+        (state / "feedback_targets.json").read_text(encoding="utf-8"))
+    check("feedback target file has full ids for direct notice",
+          targets[pid]["group_openid"] == full_group
+          and targets[pid]["speaker_openid"] == full_user
+          and (
+              (state / "feedback_targets.json").stat().st_mode & 0o777
+              == 0o600))
+    check("not-yet-done feedback has no notice",
+          store.pending_feedback_notifications() == [])
+    # Only Problem.md is touched by the autopilot; mark it done there.
+    text = problem.read_text(encoding="utf-8")
+    text = text.replace(f"### [ ] {pid} —", f"### [x] {pid} —")
+    text = text.replace("- 状态: new", "- 状态: done", 1)
+    problem.write_text(text, encoding="utf-8")
+    pending = store.pending_feedback_notifications()
+    check("problem md done queues feedback notice",
+          [x["id"] for x in pending] == [pid]
+          and pending[0]["title"].startswith("想 @人"))
+    plan = store.notification_plan(pending[0])
+    check("direct group notice @s requester briefly",
+          plan["mode"] == "direct"
+          and plan["recipients"] == [("group", full_group)]
+          and plan["allow_at_user"] is True
+          and f'<qqbot-at-user id="{full_user}" />' in plan["text"]
+          and pid in plan["text"]
+          and "<qqbot-at-user id=\"EVIL\" />" not in plan["text"]
+          and len(plan["text"]) < 80)
+    check("claim suppresses duplicate until cooldown",
+          store.claim_feedback_notification(pid, now=1000.0) == 1
+          and store.claim_feedback_notification(pid, now=1100.0) is None
+          and store.claim_feedback_notification(pid, now=1301.0) == 2)
+    store.release_feedback_notification(pid)
+    check("release resets attempt when no recipient",
+          store.pending_feedback_notifications()[0]["id"] == pid
+          and store.claim_feedback_notification(pid, now=2000.0) == 1)
+    store.complete_feedback_notification(pid, "direct", 1, now=2000.0)
+    check("completed notice is not repeated",
+          store.pending_feedback_notifications() == []
+          and store.claim_feedback_notification(pid, now=9999.0) is None)
+    # Private feedback is answered in its own DM without an @ tag.
+    pstatus, pentry = store.add(
+        "bug", "私聊问题", "detail", "reason", scene="private",
+        group_openid="", speaker_openid="PRIVATEUSER123",
+        speaker_label="私聊用户", max_per_hour=0)
+    store.ack([pentry["id"]], "done")
+    pplan = store.notification_plan({"id": pentry["id"],
+                                     "title": "私聊问题"})
+    check("direct private notice omits at tag",
+          pstatus == "recorded"
+          and pplan["mode"] == "direct"
+          and pplan["recipients"] == [("c2c", "PRIVATEUSER123")]
+          and pplan["allow_at_user"] is False
+          and "qqbot-at-user" not in pplan["text"])
+    # Legacy entry without saved full target falls back to all chats.
+    with problem.open("a", encoding="utf-8") as fh:
+        fh.write("\n### [x] fb-legacy01 — [P2][bug] 找不到人的旧问题\n"
+                 "- 状态: done\n- 详情: 旧条目\n")
+    legacy = [x for x in store.pending_feedback_notifications()
+              if x["id"] == "fb-legacy01"]
+    plan2 = store.notification_plan(legacy[0])
+    expected = {
+        ("group", "IDENTGROUP12345"), ("group", "COMPOSITEGROUP12"),
+        ("c2c", "IDENTUSER12345"), ("group", "LASTGROUP12345"),
+        ("group", full_group), ("c2c", "PRIVATEUSER123"),
+    }
+    check("missing requester broadcasts all known conversations",
+          plan2["mode"] == "broadcast"
+          and set(plan2["recipients"]) == expected
+          and len(plan2["recipients"]) == len(expected)
+          and plan2["allow_at_user"] is False
+          and "qqbot-at-user" not in plan2["text"]
+          and "之前反馈" in plan2["text"])
+    # Failure retries are bounded, and no-recipient waits without cost.
+    store.claim_feedback_notification("fb-legacy01", now=3000.0)
+    store.fail_feedback_notification(
+        "fb-legacy01", now=3000.0, max_attempts=2)
+    store.claim_feedback_notification("fb-legacy01", now=4000.0)
+    store.fail_feedback_notification(
+        "fb-legacy01", now=4000.0, max_attempts=2)
+    check("failed notices stop after max attempts",
+          all(x["id"] != "fb-legacy01"
+              for x in store.pending_feedback_notifications()))
+    # New installs baseline old done entries instead of spamming.
+    base2 = Path(tmp) / "feedback_notify_baseline"
+    (base2 / "state").mkdir(parents=True)
+    (base2 / "Problem.md").write_text(
+        "## 问题列表\n\n### [x] fb-olddone — [P2][bug] 旧完成\n"
+        "- 状态: done\n", encoding="utf-8")
+    (base2 / "state" / "identities.json").write_text(
+        json.dumps({"g:OLDGROUP12345": "old group"}), encoding="utf-8")
+    fresh = FeedbackStore(base2 / "state")
+    check("upgrade baselines historical done entries",
+          fresh.pending_feedback_notifications() == []
+          and (base2 / "state" / "feedback_notify.json").exists()
+          and (
+              (base2 / "state" / "feedback_notify.json").stat().st_mode
+              & 0o777 == 0o600))
+    s2, e2 = fresh.add("bug", "新完成", "d", "r", scene="group",
+                       group_openid="NEWGROUP12345",
+                       speaker_openid="NEWUSER12345",
+                       speaker_label="新用户", max_per_hour=0)
+    fresh.ack([e2["id"]], "done")
+    check("fresh done entry still queues after baseline",
+          s2 == "recorded"
+          and [x["id"] for x in fresh.pending_feedback_notifications()]
+          == [e2["id"]])
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         test_memory(tmp)
@@ -4415,6 +4560,7 @@ def main():
         test_aliases(tmp)
         test_feedback(tmp)
         test_problem_md_feedback(tmp)
+        test_feedback_notify(tmp)
         test_feedback_concurrency(tmp)
         test_log_redaction(tmp)
         test_stickers(tmp)

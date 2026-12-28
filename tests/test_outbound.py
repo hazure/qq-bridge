@@ -117,6 +117,85 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
             pic_url='https://example.com/image',url='https://example.com'),reply_to='m')
         self.assertEqual(self.b.api.post_group_message.call_args.args[1].markdown.content,'link')
 
+    async def test_feedback_notice_direct_keeps_at(self):
+        self.b.feedback = Mock()
+        self.b.feedback.pending_feedback_notifications.return_value = [
+            {'id': 'fb-abc123', 'title': 't'}]
+        self.b.feedback.claim_feedback_notification.return_value = 1
+        self.b.feedback.notification_plan.return_value = {
+            'mode': 'direct',
+            'recipients': [('group', 'g')],
+            'text': '<qqbot-at-user id="u1" /> 你反馈的「t」已处理好了（fb-abc123）',
+            'allow_at_user': True,
+        }
+        await self.b._notify_completed_feedback()
+        sent = self.b.api.post_group_message.call_args.args[1].content
+        self.assertIn('<qqbot-at-user id="u1" />', sent)
+        self.assertNotIn(TAG, sent)
+        self.b.feedback.complete_feedback_notification.assert_called_once_with(
+            'fb-abc123', 'direct', 1, self.b.feedback.claim_feedback_notification.call_args.args[1])
+
+    async def test_feedback_notice_broadcast_strips_at(self):
+        self.b.feedback = Mock()
+        self.b.feedback.pending_feedback_notifications.return_value = [
+            {'id': 'fb-abc123', 'title': 't'}]
+        self.b.feedback.claim_feedback_notification.return_value = 1
+        self.b.feedback.notification_plan.return_value = {
+            'mode': 'broadcast',
+            'recipients': [('c2c', 'u1')],
+            'text': '之前反馈的「t」已处理好了（fb-abc123）<qqbot-at-user id="u1" />',
+            'allow_at_user': False,
+        }
+        await self.b._notify_completed_feedback()
+        sent = self.b.api.post_c2c_message.call_args.args[1].content
+        self.assertNotIn('qqbot-at-user', sent)
+        self.assertIn('fb-abc123', sent)
+
+    async def test_ordinary_text_strips_at(self):
+        await self.b._send_text_part(
+            'group', 'g', 'ok<qqbot-at-user id="u1" />',
+            reply_to=None, markdown=False)
+        sent = self.b.api.post_group_message.call_args.args[1].content
+        self.assertEqual(sent, 'ok')
+
+    async def test_feedback_notify_no_recipient_waits(self):
+        self.b.feedback = Mock()
+        self.b.feedback.pending_feedback_notifications.return_value = [
+            {'id': 'fb-abc123', 'title': 't'}]
+        self.b.feedback.claim_feedback_notification.return_value = 1
+        self.b.feedback.notification_plan.return_value = {
+            'mode': 'broadcast', 'recipients': [], 'text': 'x',
+            'allow_at_user': False,
+        }
+        await self.b._notify_completed_feedback()
+        self.b.feedback.release_feedback_notification.assert_called_once_with(
+            'fb-abc123')
+        self.b.feedback.fail_feedback_notification.assert_not_called()
+        self.b.api.post_c2c_message.assert_not_awaited()
+
+    async def test_feedback_notify_failure_bounded(self):
+        self.b.feedback = Mock()
+        self.b.feedback.pending_feedback_notifications.return_value = [
+            {'id': 'fb-abc123', 'title': 't'}]
+        self.b.feedback.claim_feedback_notification.return_value = 2
+        self.b.feedback.notification_plan.return_value = {
+            'mode': 'broadcast',
+            'recipients': [('group', 'secret-group')],
+            'text': 'x<qqbot-at-user id="u1" />',
+            'allow_at_user': False,
+        }
+        self.b.api.post_group_message.side_effect = OSError('down')
+        self.b.cfg['feedback_notify_max_attempts'] = 3
+        with self.assertLogs(daemon.logger, level='WARNING') as captured:
+            await self.b._notify_completed_feedback()
+        self.b.feedback.fail_feedback_notification.assert_called_once()
+        self.assertTrue(any(
+            'feedback notice fb-abc123 failed' in line
+            for line in captured.output))
+        self.assertFalse(any(
+            'secret-group' in line or 'u1' in line
+            for line in captured.output))
+
     async def test_reminder(self):
         self.b.reminders = Mock()
         self.b.reminders.claim_due.return_value = ([dict(id='r',chat_id='g',content='due'+TAG)],[])

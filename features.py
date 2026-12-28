@@ -4955,13 +4955,20 @@ class FeedbackStore:
     dispatch, never typed by the model.  Deduped on similar title,
     rate-limited per hour so members cannot spam the queue."""
 
+    _PROBLEM_ENTRY_RE = re.compile(
+        r"^### \[[ xX]\] (fb-[0-9A-Za-z]+)\b([^\n]*)\n(.*?)(?=^### |\Z)",
+        re.M | re.S)
+
     def __init__(self, state_dir: Path, problem_path: Optional[Path] = None) -> None:
         self.state_dir = Path(state_dir)
         self.path = self.state_dir / "feedback.jsonl"
+        self.targets_path = self.state_dir / "feedback_targets.json"
+        self.notify_path = self.state_dir / "feedback_notify.json"
         self.problem_path = (Path(problem_path)
                              if problem_path is not None else
                              self.state_dir.parent / PROBLEM_MD_NAME)
         self._ensure_problem_file()
+        self._ensure_notify_state()
 
     @staticmethod
     def _problem_one_line(value, limit: int = 1000) -> str:
@@ -5105,6 +5112,286 @@ class FeedbackStore:
                 text += self._render_problem_entry(by_id[str(pid)]) + "\n"
             self._write_problem_text(text)
 
+    @staticmethod
+    def _valid_openid(value) -> str:
+        value = str(value or "").strip()
+        return value if re.fullmatch(
+            r"[A-Za-z0-9_.:-]{1,64}", value) else ""
+
+    @staticmethod
+    def _load_dict_json(path: Path) -> dict:
+        data = _read_json(path, {})
+        return data if isinstance(data, dict) else {}
+
+    def _load_targets(self) -> dict:
+        return self._load_dict_json(self.targets_path)
+
+    def _remember_target(self, pid: str, scene: str,
+                         group_openid: str, speaker_openid: str) -> None:
+        """Keep full target openids out of Problem.md/jsonl/logs.
+
+        Stored only in private state (0600) so a later fix notice can
+        @ the original requester; entries without one fall back to
+        all known conversations.
+        """
+        group = self._valid_openid(group_openid)
+        speaker = self._valid_openid(speaker_openid)
+        if not pid or not (group or speaker):
+            return
+        with _state_lock(self.targets_path):
+            targets = self._load_targets()
+            targets[pid] = {
+                "scene": str(scene or "").strip(),
+                "group_openid": group,
+                "speaker_openid": speaker,
+            }
+            _write_json_atomic(self.targets_path, targets)
+
+    def _problem_entries_status(self) -> dict:
+        try:
+            text = self.problem_path.read_text(encoding="utf-8")
+        except OSError:
+            return {}
+        out = {}
+        for match in self._PROBLEM_ENTRY_RE.finditer(text):
+            pid = match.group(1)
+            rest = match.group(2)
+            body = match.group(3)
+            status_match = re.search(
+                r"^- 状态:\s*(\S+)", body, re.M)
+            status = (status_match.group(1).strip().lower()
+                      if status_match else "")
+            title = re.sub(
+                r"^\s*—\s*\[[^\]]+\]\[[^\]]+\]\s*", "", rest)
+            out[pid] = {"status": status, "title": title.strip()}
+        return out
+
+    def completed_feedback(self) -> list:
+        """Entries marked done in Problem.md or feedback.jsonl.
+
+        The autopilot marks Problem.md directly without acking the
+        jsonl, so Problem.md is authoritative for done status.
+        """
+        out = {}
+        for pid, info in self._problem_entries_status().items():
+            if info.get("status") == "done":
+                out[pid] = {"id": pid, "title": info.get("title", "")}
+        for entry in self.entries():
+            pid = str(entry.get("id") or "")
+            if pid and str(entry.get("status") or "") == "done":
+                if pid not in out:
+                    out[pid] = {"id": pid,
+                                "title": str(entry.get("title") or "")}
+                elif not out[pid].get("title"):
+                    out[pid]["title"] = str(entry.get("title") or "")
+        return list(out.values())
+
+    def _load_notify_state(self) -> dict:
+        state = self._load_dict_json(self.notify_path)
+        if not isinstance(state.get("notified"), dict):
+            state["notified"] = {}
+        if not isinstance(state.get("attempts"), dict):
+            state["attempts"] = {}
+        return state
+
+    def _ensure_notify_state(self) -> None:
+        """Baseline already-done entries once, so upgrading never
+        replays historical fix notices into every conversation."""
+        with _state_lock(self.notify_path):
+            if self.notify_path.exists():
+                return
+            now = time.time()
+            state = {"notified": {}, "attempts": {}}
+            for entry in self.completed_feedback():
+                state["notified"][entry["id"]] = {
+                    "at": datetime.fromtimestamp(
+                        now, timezone.utc).isoformat(),
+                    "mode": "baseline",
+                }
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            _write_json_atomic(self.notify_path, state)
+
+    def direct_notification_target(self, pid: str) -> Optional[dict]:
+        rec = self._load_targets().get(str(pid))
+        if not isinstance(rec, dict):
+            return None
+        scene = str(rec.get("scene") or "").strip()
+        group = self._valid_openid(rec.get("group_openid"))
+        speaker = self._valid_openid(rec.get("speaker_openid"))
+        if scene == "group" or (not scene and group):
+            if not group or not speaker:
+                return None
+            return {"scene": "group", "target": group,
+                    "at": speaker}
+        if scene in ("private", "c2c"):
+            if not speaker:
+                return None
+            return {"scene": "c2c", "target": speaker, "at": ""}
+        if speaker and not group:
+            return {"scene": "c2c", "target": speaker, "at": ""}
+        return None
+
+    def known_conversations(self) -> list:
+        """Known group + private conversations for broadcast fallback.
+
+        identities.json keys are g:<group>:<member> (group chats),
+        c:<user> (private chats) and u:<union_id> (not a sendable
+        target, ignored).  last_group.json and saved feedback targets
+        cover recent chats not in the registry yet.  Never log or
+        persist this list.
+        """
+        found: list = []
+        seen = set()
+
+        def add(scene: str, value) -> None:
+            target = self._valid_openid(value)
+            if not target or (scene, target) in seen:
+                return
+            seen.add((scene, target))
+            found.append((scene, target))
+
+        idents = self._load_dict_json(
+            self.state_dir / "identities.json")
+        for key in sorted(str(k) for k in idents.keys()):
+            parts = key.split(":", 2)
+            if len(parts) < 2:
+                continue
+            prefix, value = parts[0], parts[1]
+            if prefix == "g":
+                add("group", value)
+            elif prefix == "c":
+                add("c2c", value)
+        last = self._load_dict_json(
+            self.state_dir / "last_group.json")
+        add("group", last.get("group_openid"))
+        for rec in self._load_targets().values():
+            if not isinstance(rec, dict):
+                continue
+            scene = str(rec.get("scene") or "").strip()
+            group = rec.get("group_openid")
+            if scene == "group" or (scene not in ("private", "c2c")
+                                    and group):
+                add("group", group)
+            else:
+                add("c2c", rec.get("speaker_openid"))
+        return found
+
+    @staticmethod
+    def _notice_title(value) -> str:
+        clean = FeedbackStore._problem_one_line(value, 120)
+        clean = strip_platform_tags(clean, allow_at_user=False)
+        clean = re.sub(r"[<>]", "", clean).strip()
+        return clean[:18]
+
+    def notification_plan(self, entry: dict) -> dict:
+        pid = str(entry.get("id") or "")
+        title = self._notice_title(entry.get("title"))
+        label = f"「{title}」" if title else "的问题"
+        direct = self.direct_notification_target(pid)
+        if direct:
+            if direct["scene"] == "group":
+                at = f'<qqbot-at-user id="{direct["at"]}" /> '
+                text = f"{at}你反馈的{label}已修好（{pid}）"
+                return {
+                    "mode": "direct",
+                    "recipients": [("group", direct["target"])],
+                    "text": text,
+                    "allow_at_user": True,
+                }
+            text = f"你反馈的{label}已修好（{pid}）"
+            return {
+                "mode": "direct",
+                "recipients": [("c2c", direct["target"])],
+                "text": text,
+                "allow_at_user": False,
+            }
+        recipients = self.known_conversations()
+        text = f"之前反馈的{label}已修好（{pid}）"
+        return {
+            "mode": "broadcast",
+            "recipients": recipients,
+            "text": text,
+            "allow_at_user": False,
+        }
+
+    def pending_feedback_notifications(self) -> list:
+        notified = self._load_notify_state()["notified"]
+        return [entry for entry in self.completed_feedback()
+                if str(entry.get("id") or "") not in notified]
+
+    def claim_feedback_notification(
+            self, pid: str, now: Optional[float] = None,
+            cooldown: float = 300.0) -> Optional[int]:
+        now = time.time() if now is None else float(now)
+        pid = str(pid or "")
+        if not pid:
+            return None
+        with _state_lock(self.notify_path):
+            state = self._load_notify_state()
+            if pid in state["notified"]:
+                return None
+            attempt = state["attempts"].get(pid)
+            if isinstance(attempt, dict) and float(
+                    attempt.get("next_ts") or 0) > now:
+                return None
+            count = (int(attempt.get("count", 0)) + 1
+                     if isinstance(attempt, dict) else 1)
+            state["attempts"][pid] = {
+                "count": count,
+                "last_ts": now,
+                "next_ts": now + max(1.0, float(cooldown)),
+            }
+            _write_json_atomic(self.notify_path, state)
+            return count
+
+    def release_feedback_notification(self, pid: str) -> None:
+        pid = str(pid or "")
+        if not pid:
+            return
+        with _state_lock(self.notify_path):
+            state = self._load_notify_state()
+            if state["attempts"].pop(pid, None) is not None:
+                _write_json_atomic(self.notify_path, state)
+
+    def complete_feedback_notification(
+            self, pid: str, mode: str, recipients: int = 0,
+            now: Optional[float] = None) -> None:
+        now = time.time() if now is None else float(now)
+        pid = str(pid or "")
+        if not pid:
+            return
+        with _state_lock(self.notify_path):
+            state = self._load_notify_state()
+            state["notified"][pid] = {
+                "at": datetime.fromtimestamp(
+                    now, timezone.utc).isoformat(),
+                "mode": str(mode or ""),
+                "recipients": int(recipients),
+            }
+            state["attempts"].pop(pid, None)
+            _write_json_atomic(self.notify_path, state)
+
+    def fail_feedback_notification(
+            self, pid: str, now: Optional[float] = None,
+            max_attempts: int = 3) -> None:
+        now = time.time() if now is None else float(now)
+        pid = str(pid or "")
+        if not pid:
+            return
+        with _state_lock(self.notify_path):
+            state = self._load_notify_state()
+            attempt = state["attempts"].get(pid)
+            count = (int(attempt.get("count", 1))
+                     if isinstance(attempt, dict) else 1)
+            if count >= max(1, int(max_attempts)):
+                state["notified"][pid] = {
+                    "at": datetime.fromtimestamp(
+                        now, timezone.utc).isoformat(),
+                    "mode": "failed",
+                }
+                state["attempts"].pop(pid, None)
+            _write_json_atomic(self.notify_path, state)
+
     def entries(self) -> list:
         out = []
         try:
@@ -5168,6 +5455,8 @@ class FeedbackStore:
             self.state_dir.mkdir(parents=True, exist_ok=True)
             with self.path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            self._remember_target(
+                entry["id"], scene, group_openid, speaker_openid)
             self._append_problem_entry(entry)
         logger.info("feedback recorded %s [%s] title_len=%d",
                     entry["id"], kind, len(title))
