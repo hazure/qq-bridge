@@ -615,6 +615,130 @@ class TestInboundLogRedaction(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(fresh_group, output)
             self.assertIn("msg_fp=" + daemon._id_digest(old_group), output)
 
+    async def test_inbox_sweep_skips_non_object_json_and_uses_mtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inbox = root / "inbox"
+            outbox = root / "outbox"
+            done = root / "done"
+            inbox.mkdir()
+            outbox.mkdir()
+            done.mkdir()
+            now = time.time()
+            malformed_old = inbox / "a-malformed-old.json"
+            malformed_old.write_text("null", encoding="utf-8")
+            os.utime(malformed_old, (now - 600, now - 600))
+            bad_content = '["not-an-object"]'
+            malformed_new = inbox / "c-malformed-new.json"
+            malformed_new.write_text(bad_content, encoding="utf-8")
+            valid_old = inbox / "b-valid-old.json"
+            valid_old.write_text(json.dumps({
+                "msg_id": "b-valid-old",
+                "received_at": time.strftime(
+                    "%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now - 600)),
+            }), encoding="utf-8")
+            valid_new = inbox / "d-valid-new.json"
+            valid_new.write_text(json.dumps({
+                "msg_id": "d-valid-new",
+                "received_at": time.strftime(
+                    "%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now)),
+            }), encoding="utf-8")
+            with patch.multiple(daemon, INBOX=inbox, OUTBOX=outbox,
+                                DONE=done):
+                bridge = self._bridge(reply_window_seconds=60)
+                bridge._progress_file = root / "progress.json"
+                with self.assertLogs(daemon.logger, "INFO") as logs:
+                    task = asyncio.create_task(bridge.inbox_sweep_loop())
+                    await asyncio.sleep(0)
+                    await asyncio.sleep(0)
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+            output = "\n".join(logs.output)
+            self.assertNotIn("inbox sweep failed", output)
+            self.assertIn("inbox sweep: archiving unanswered", output)
+            self.assertTrue((done / "a-malformed-old.SKIPPED").exists())
+            self.assertFalse(malformed_old.exists())
+            self.assertTrue((done / "b-valid-old.SKIPPED").exists())
+            self.assertFalse(valid_old.exists())
+            self.assertTrue(malformed_new.exists())
+            self.assertTrue(valid_new.exists())
+            self.assertNotIn(malformed_old.stem, output)
+            self.assertNotIn(malformed_new.stem, output)
+
+    async def test_recover_inbox_skips_non_object_json_and_continues(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inbox = root / "inbox"
+            outbox = root / "outbox"
+            done = root / "done"
+            inbox.mkdir()
+            outbox.mkdir()
+            done.mkdir()
+            (inbox / "a-malformed.json").write_text(
+                "null", encoding="utf-8")
+            valid = {
+                "msg_id": "b-valid",
+                "scene": "c2c",
+                "received_at": time.strftime(
+                    "%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()),
+            }
+            (inbox / "b-valid.json").write_text(
+                json.dumps(valid), encoding="utf-8")
+            with patch.multiple(daemon, INBOX=inbox, OUTBOX=outbox,
+                                DONE=done):
+                bridge = self._bridge(
+                    reply_window_seconds=3300,
+                    group_reply_window_seconds=270)
+                bridge._deepseek_reply = AsyncMock()
+                with self.assertLogs(daemon.logger, "WARNING") as logs, \
+                        patch("daemon.asyncio.sleep", new_callable=AsyncMock):
+                    await bridge._recover_inbox()
+                await asyncio.sleep(0)
+            output = "\n".join(logs.output)
+            self.assertIn("skipping non-object record", output)
+            self.assertNotIn("a-malformed", output)
+            bridge._deepseek_reply.assert_awaited_once_with(valid)
+
+    async def test_recover_inbox_uses_configured_group_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inbox = root / "inbox"
+            outbox = root / "outbox"
+            done = root / "done"
+            inbox.mkdir()
+            outbox.mkdir()
+            done.mkdir()
+            now = time.time()
+            expired = {
+                "msg_id": "a-expired",
+                "scene": "group",
+                "received_at": time.strftime(
+                    "%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now - 60)),
+            }
+            fresh = {
+                "msg_id": "b-fresh",
+                "scene": "group",
+                "received_at": time.strftime(
+                    "%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now - 5)),
+            }
+            (inbox / "a-expired.json").write_text(
+                json.dumps(expired), encoding="utf-8")
+            (inbox / "b-fresh.json").write_text(
+                json.dumps(fresh), encoding="utf-8")
+            with patch.multiple(daemon, INBOX=inbox, OUTBOX=outbox,
+                                DONE=done):
+                bridge = self._bridge(
+                    reply_window_seconds=3300,
+                    group_reply_window_seconds=30)
+                bridge._judge_guarded = AsyncMock()
+                with patch("daemon.asyncio.sleep", new_callable=AsyncMock):
+                    await bridge._recover_inbox()
+                await asyncio.sleep(0)
+            bridge._judge_guarded.assert_awaited_once_with(fresh)
+
     def test_moderation_skip_logs_redact_group_id(self):
         group = 'SECRET-GROUP-ID-9876543210'
         bridge = self._bridge(moderation_enabled=True)
