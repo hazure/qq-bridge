@@ -5935,8 +5935,8 @@ class Bridge(OutboundSender):
             age = time.time() - created
             if max_age > 0 and age > max_age:
                 logger.info(
-                    "reconnect notice %s is %.0fs old (> %.0fs); archiving EXPIRED",
-                    path.name, age, max_age)
+                    "reconnect notice file_fp=%s is %.0fs old (> %.0fs); archiving EXPIRED",
+                    _id_digest(path.name), age, max_age)
                 self._archive_proactive(path, "EXPIRED", note=f"stale reconnect notice, age {age:.0f}s")
                 return
         key = f"proactive:{path.name}"
@@ -5954,7 +5954,9 @@ class Bridge(OutboundSender):
         parts = self._build_parts(payload, media or [])
         wakeup = bool(payload.get("wakeup", False))
         if scene not in ("c2c", "group") or not target or media is None or not parts:
-            logger.warning("proactive file %s is invalid; archiving as FAILED", path.name)
+            logger.warning(
+                "proactive file file_fp=%s is invalid; archiving as FAILED",
+                _id_digest(path.name))
             self._archive_proactive(path, "FAILED", note="invalid payload")
             return
 
@@ -5966,8 +5968,8 @@ class Bridge(OutboundSender):
             period = self.wakeup.claim(target)
             if period is None:
                 logger.warning(
-                    "proactive file %s: wakeup period unavailable for target; archiving FAILED",
-                    path.name,
+                    "proactive file file_fp=%s: wakeup period unavailable for target; archiving FAILED",
+                    _id_digest(path.name),
                 )
                 self._archive_proactive(path, "FAILED", note="wakeup period unavailable")
                 return
@@ -5994,8 +5996,8 @@ class Bridge(OutboundSender):
                 # Keep fixed type + scrubbed summary so quota/platform
                 # diagnostics stay visible without leaking payloads.
                 logger.error(
-                    "proactive send failed for %s after %d attempt(s): error_type=%s summary=%s",
-                    path.name, attempts, error_type, error_summary,
+                    "proactive send failed for file_fp=%s after %d attempt(s): error_type=%s summary=%s",
+                    _id_digest(path.name), attempts, error_type, error_summary,
                 )
                 if period is not None:
                     self.wakeup.release(target, int(period))
@@ -6004,13 +6006,13 @@ class Bridge(OutboundSender):
                     note=f"{error_type}: {error_summary}"[:300])
             else:
                 logger.warning(
-                    "proactive send attempt %d failed for %s: error_type=%s summary=%s",
-                    attempts, path.name, error_type, error_summary,
+                    "proactive send attempt %d failed for file_fp=%s: error_type=%s summary=%s",
+                    attempts, _id_digest(path.name), error_type, error_summary,
                 )
             return
         logger.info(
-            "proactive message sent from %s scene=%s target_len=%d",
-            path.name, scene, len(target))
+            "proactive message sent from file_fp=%s scene=%s target_len=%d",
+            _id_digest(path.name), scene, len(target))
         self._archive_proactive(path, "SENT")
 
     def _archive_proactive(self, path: Path, marker: str, note: str = "") -> None:
@@ -6107,8 +6109,8 @@ class Bridge(OutboundSender):
                             continue
                     if now - received_ts > window:
                         logger.info(
-                            "inbox sweep: archiving unanswered %s (age %.0fs)",
-                            path.stem, now - received_ts,
+                            "inbox sweep: archiving unanswered msg_fp=%s msg_len=%d (age %.0fs)",
+                            _id_digest(path.stem), len(path.stem), now - received_ts,
                         )
                         self._archive(path.stem, "SKIPPED",
                                       note="no reply within reply window")

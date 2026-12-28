@@ -1143,7 +1143,8 @@ def read_queue_json(path: Path, quarantine_dir: Path,
     except FileNotFoundError:
         return None
     except OSError:
-        logger.warning("queue file %s unreadable; retrying", path.name)
+        logger.warning("queue file file_fp=%s unreadable; retrying",
+                       _id_digest(path.name))
         return None
     try:
         payload = json.loads(raw)
@@ -1163,12 +1164,12 @@ def read_queue_json(path: Path, quarantine_dir: Path,
             os.replace(path, dest)
         except OSError as replace_exc:
             log_exception_summary(
-                logger, "queue file %s corrupt; quarantine failed",
-                replace_exc, path.name)
+                logger, "queue file file_fp=%s corrupt; quarantine failed",
+                replace_exc, _id_digest(path.name))
             return None
         error_type, error_summary = safe_exception_summary(exc)
-        logger.error("queue file %s corrupt (age %.1fs, error_type=%s summary=%s); moved to %s",
-                     path.name, age, error_type, error_summary, dest)
+        logger.error("queue file file_fp=%s corrupt (age %.1fs, error_type=%s summary=%s); moved to quarantine",
+                     _id_digest(path.name), age, error_type, error_summary)
         return None
     return payload
 
@@ -1264,12 +1265,14 @@ class AsyncJsonlWriter:
                 self._buf.clear()
         except Exception as exc:
             log_exception_summary(
-                logger, "jsonl flush failed %s", exc, self.path)
+                logger, "jsonl flush failed file_fp=%s", exc,
+                _id_digest(self.path.name))
         finally:
             elapsed = (time.monotonic() - started) * 1000
             self._latencies.append(elapsed)
             if elapsed >= 50:
-                logger.warning('slow jsonl flush %s %.1f ms', self.path.name, elapsed)
+                logger.warning('slow jsonl flush file_fp=%s %.1f ms',
+                               _id_digest(self.path.name), elapsed)
 
     def _rotate_if_needed(self, incoming: int) -> None:
         if not self.max_bytes or not self.path.exists():
@@ -1286,8 +1289,10 @@ class AsyncJsonlWriter:
                     os.chmod(src, 0o600)
                     os.replace(src, dst)
             os.replace(self.path, self.path.with_name(f"{self.path.name}.1"))
-        except OSError:
-            logger.warning("jsonl rotation failed %s", self.path, exc_info=True)
+        except OSError as exc:
+            log_exception_summary(
+                logger, "jsonl rotation failed file_fp=%s", exc,
+                _id_digest(self.path.name))
 
     def flush(self) -> None:
         with self._lock:
@@ -6439,8 +6444,7 @@ def run_voice_tool(name: str, arguments: dict, cfg: dict,
         limiter.record(str(context.get("chat_id") or ""))
         pending.append({"kind": "voice", "path": str(out_path),
                         "text": text})
-        logger.info("voice queued %s chars=%d", out_path.name,
-                    len(text))
+        logger.info("voice queued chars=%d", len(text))
         return ("已排队发送语音，会跟这条回复一起发出去。"
                 "接下来什么都不写，或者只配几个字；"
                 "不要把语音内容再打一遍，不要再调一次。")

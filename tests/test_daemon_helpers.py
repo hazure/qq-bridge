@@ -522,6 +522,43 @@ class TestInboundLogRedaction(unittest.IsolatedAsyncioTestCase):
         self.assertIn('inbox:', output)
         self.assertIn('sender_fp=', output)
 
+    async def test_inbox_sweep_logs_message_fingerprint_not_raw_id(self):
+        raw_id = "ROBOT1.0_" + "S" * 48
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inbox = root / "inbox"
+            outbox = root / "outbox"
+            done = root / "done"
+            inbox.mkdir()
+            outbox.mkdir()
+            done.mkdir()
+            record = {
+                "msg_id": raw_id,
+                "received_at": "2000-01-01T00:00:00+00:00",
+            }
+            (inbox / f"{raw_id}.json").write_text(
+                json.dumps(record), encoding="utf-8")
+            with patch.multiple(daemon, INBOX=inbox, OUTBOX=outbox,
+                                DONE=done):
+                bridge = self._bridge(reply_window_seconds=60)
+                bridge._progress_file = root / "progress.json"
+                with self.assertLogs(daemon.logger, "INFO") as logs:
+                    task = asyncio.create_task(bridge.inbox_sweep_loop())
+                    await asyncio.sleep(0)
+                    await asyncio.sleep(0)
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+            output = "\n".join(logs.output)
+            self.assertIn("inbox sweep: archiving unanswered", output)
+            self.assertIn("msg_fp=" + daemon._id_digest(raw_id), output)
+            self.assertIn("msg_len=%d" % len(raw_id), output)
+            self.assertNotIn(raw_id, output)
+            self.assertNotIn("ROBOT1.0_", output)
+            self.assertTrue((done / f"{raw_id}.SKIPPED").exists())
+
     def test_moderation_skip_logs_redact_group_id(self):
         group = 'SECRET-GROUP-ID-9876543210'
         bridge = self._bridge(moderation_enabled=True)
@@ -670,6 +707,9 @@ class TestInboundLogRedaction(unittest.IsolatedAsyncioTestCase):
             self.assertIn('proactive message sent', joined)
             self.assertIn('scene=c2c', joined)
             self.assertIn(f'target_len={len(secret_target)}', joined)
+            self.assertIn(
+                'file_fp=' + daemon._id_digest(path.name), joined)
+            self.assertNotIn(path.name, joined)
 
 
 class TestSDKLogRedaction(unittest.TestCase):
