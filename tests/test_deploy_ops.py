@@ -725,6 +725,119 @@ class DeployOpsTests(unittest.TestCase):
         self.assertEqual(state["ops_sync"]["state"], "failed")
         self.assertEqual(state["ops_sync"]["error"], "write_failed")
 
+    def test_bootstrap_ops_creates_verified_runtime_idempotently(self):
+        self.write_ops(self.project, "1")
+        app_before = (self.project / "app.py").read_text(encoding="utf-8")
+        args = [
+            "--project-dir", str(self.project),
+            "--state-dir", str(self.state_dir),
+            "--ops-install-dir", str(self.ops_dir),
+            "--bootstrap-ops",
+        ]
+        out = io.StringIO()
+        with mock.patch.object(sys, "stdout", out), \
+             mock.patch.object(deploy_mod.subprocess, "run",
+                               side_effect=AssertionError("must not run commands")):
+            rc = deploy_mod.main(args)
+        self.assertEqual(rc, 0)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["state"], "updated")
+        self.assertEqual(payload["files"], 4)
+        self.assertEqual(payload["changed"], 4)
+        self.assertTrue(payload["drift_detected"])
+        self.assertTrue(payload["verified"])
+        self.assertTrue(payload["mode_ok"])
+        self.assertEqual(payload["regular"], 4)
+        self.assertEqual(payload["executable"], 4)
+        self.assertEqual(payload["content_match"], 4)
+        self.assertEqual(payload["source_digest"], payload["installed_digest"])
+        self.assertEqual(payload["error"], "")
+        for name, text in self._ops_text("1").items():
+            path = self.ops_dir / name
+            self.assertFalse(path.is_symlink())
+            self.assertTrue(path.is_file())
+            self.assertEqual(path.stat().st_mode & 0o777, 0o755)
+            self.assertEqual(path.read_text(encoding="utf-8"), text)
+        self.assertEqual(list(self.ops_dir.glob(".*")), [])
+        state_text = (self.state_dir / "deploy_state.json").read_text(
+            encoding="utf-8")
+        state = json.loads(state_text)
+        self.assertTrue(state["ops_sync"]["verified"])
+        self.assertTrue(state["ops_sync"]["mode_ok"])
+        self.assertTrue(state["ops_bootstrap"]["verified"])
+        self.assertTrue(state["ops_bootstrap"]["mode_ok"])
+        self.assertEqual(state["ops_bootstrap"]["files"], 4)
+        self.assertNotIn("# deploy v1", state_text)
+        self.assertNotIn(str(self.ops_dir), state_text)
+        # Business files and service lifecycle are untouched by bootstrap.
+        self.assertEqual((self.project / "app.py").read_text(
+            encoding="utf-8"), app_before)
+        # Repeated execution is an idempotent no-op.
+        out = io.StringIO()
+        with mock.patch.object(sys, "stdout", out):
+            rc = deploy_mod.main(args)
+        self.assertEqual(rc, 0)
+        second = json.loads(out.getvalue())
+        self.assertEqual(second["state"], "synced")
+        self.assertEqual(second["changed"], 0)
+        self.assertFalse(second["drift_detected"])
+        self.assertTrue(second["verified"])
+        self.assertTrue(second["mode_ok"])
+        self.assertEqual(second["source_digest"], second["installed_digest"])
+        self.assertNotIn(str(self.ops_dir), out.getvalue())
+        self.assertNotIn("# deploy v1", out.getvalue())
+
+    def test_ops_verify_detects_and_repairs_mode_and_symlink_drift(self):
+        self.write_ops(self.project, "1")
+        first = deploy_mod.bootstrap_ops_only(
+            self.project, self.state_dir, self.ops_dir)
+        self.assertTrue(first["verified"])
+        os.chmod(self.ops_dir / "deploy.py", 0o644)
+        mode_check = deploy_mod.verify_ops_install(
+            self.project, self.ops_dir)
+        self.assertFalse(mode_check["verified"])
+        self.assertEqual(mode_check["regular"], 4)
+        self.assertEqual(mode_check["executable"], 3)
+        self.assertEqual(mode_check["content_match"], 4)
+        self.assertEqual(mode_check["error"], "mode_mismatch")
+        repaired = deploy_mod.sync_ops_runtime(self.project, self.ops_dir)
+        self.assertEqual(repaired["state"], "updated")
+        self.assertEqual(repaired["changed"], 1)
+        self.assertTrue(repaired["verified"])
+        self.assertTrue(repaired["mode_ok"])
+        self.assertEqual((self.ops_dir / "deploy.py").stat().st_mode & 0o777,
+                         0o755)
+        target = self.ops_dir / "self_heal.py"
+        outside = Path(self.tmp.name) / "linked-copy.py"
+        outside.write_text(self._ops_text("1")["self_heal.py"],
+                           encoding="utf-8")
+        target.unlink()
+        target.symlink_to(outside)
+        link_check = deploy_mod.verify_ops_install(
+            self.project, self.ops_dir)
+        self.assertFalse(link_check["verified"])
+        self.assertEqual(link_check["regular"], 3)
+        self.assertEqual(link_check["content_match"], 3)
+        self.assertEqual(link_check["error"], "non_regular_file")
+        self.assertNotIn(str(self.ops_dir), json.dumps(link_check))
+        repaired_link = deploy_mod.sync_ops_runtime(
+            self.project, self.ops_dir)
+        self.assertEqual(repaired_link["state"], "updated")
+        self.assertEqual(repaired_link["changed"], 1)
+        self.assertTrue(repaired_link["verified"])
+        self.assertFalse(target.is_symlink())
+        self.assertEqual(target.stat().st_mode & 0o777, 0o755)
+        self.assertTrue(outside.exists())
+        final_check = deploy_mod.verify_ops_install(
+            self.project, self.ops_dir)
+        self.assertTrue(final_check["verified"])
+        self.assertEqual(final_check["regular"], 4)
+        self.assertEqual(final_check["executable"], 4)
+        self.assertEqual(final_check["content_match"], 4)
+        self.assertEqual(final_check["source_digest"],
+                         final_check["installed_digest"])
+        self.assertEqual(final_check["error"], "")
+
     def test_git_config_health_reports_stale_lock_without_modifying(self):
         home = Path(self.tmp.name) / "home"
         home.mkdir()

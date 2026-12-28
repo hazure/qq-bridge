@@ -1,0 +1,17 @@
+[Unit]
+Description=One-shot QQ Bridge ops runtime bootstrap and consistency check
+After=network.target qq-bridge.service
+Wants=qq-bridge.service
+
+[Service]
+Type=oneshot
+User=hazure
+Group=hazure
+WorkingDirectory=/home/hazure/qq-bridge
+Environment=HOME=/home/hazure
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /home/hazure/qq-bridge/ops/deploy.py --project-dir /home/hazure/qq-bridge --state-dir /home/hazure/.local/state/qq-bridge-ops --ops-install-dir /home/hazure/.local/lib/qq-bridge-ops --bootstrap-ops
+TimeoutStartSec=45
+Nice=5
+StandardOutput=journal
+StandardError=journal

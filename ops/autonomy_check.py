@@ -620,6 +620,8 @@ def build_brief(kind: str, previous_review: float, now: float, state: dict) -> s
                 "drift_detected": ops_sync.get("drift_detected"),
                 "source_digest": ops_sync.get("source_digest"),
                 "installed_digest": ops_sync.get("installed_digest"),
+                "verified": ops_sync.get("verified"),
+                "mode_ok": ops_sync.get("mode_ok"),
                 "error": ops_sync.get("error"),
             } if ops_sync else None,
             "git_config": {
