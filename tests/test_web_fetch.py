@@ -165,7 +165,7 @@ class WebSearchResilience(unittest.TestCase):
                 ('bing_rss', 'format=rss'), ('moegirl', 'moegirl'),
                 ('wikipedia', 'wikipedia'), ('cnbing', 'cn.bing'),
                 ('baidu', 'baidu'), ('sogou', 'sogou'),
-                ('duckduckgo', 'duckduckgo')):
+                ('duckduckgo', 'duckduckgo'), ('mwmbl', 'mwmbl')):
             if marker in url:
                 return name
         return 'unknown'
@@ -227,13 +227,14 @@ class WebSearchResilience(unittest.TestCase):
                     fake_host_grants=['evil.baidu.com'])
             # Bing search-source hosts are exact-match only under Fake-IP
             # and never widen to sibling subdomains.
-            with self.assertRaisesRegex(features.FetchError,
-                                        'fake_ip_denied'):
-                features._raw_fetch(
-                    'https://evil.bing.com/',
-                    allowed_hosts=['bing.com'],
-                    allow_proxy_fake_ip=True,
-                    fake_host_grants=['evil.bing.com'])
+            for host in ('evil.bing.com', 'evil.mwmbl.org', 'api.mwmbl.org'):
+                with self.assertRaisesRegex(features.FetchError,
+                                            'fake_ip_denied'):
+                    features._raw_fetch(
+                        'https://' + host + '/',
+                        allowed_hosts=[host.split('.', 1)[1]],
+                        allow_proxy_fake_ip=True,
+                        fake_host_grants=[host])
             # web_fetch exact-match semantics remain unchanged.
             with self.assertRaisesRegex(features.FetchError,
                                         'fake_ip_denied'):
@@ -274,12 +275,13 @@ class WebSearchResilience(unittest.TestCase):
         self.assertIn('测试条目', out)
         self.assertEqual(set(counts), {
             'moegirl', 'wikipedia', 'cnbing', 'bing_rss', 'baidu',
-            'sogou', 'duckduckgo'})
+            'sogou', 'duckduckgo', 'mwmbl'})
         self.assertEqual(set(counts.values()), {2})
         combined = '\n'.join(logs.output)
         self.assertIn('web_search sources=', combined)
         self.assertIn('reasons=', combined)
         self.assertIn("'moegirl': 'timeout'", combined)
+        self.assertIn("'mwmbl': 'timeout'", combined)
         self.assertNotIn('RAW_SECRET_EXC', combined)
         self.assertNotIn('bad.example', combined)
         self.assertNotIn('web_search failed', combined)
@@ -347,6 +349,74 @@ class WebSearchResilience(unittest.TestCase):
         self.assertEqual(res[0]['title'], '旧版条目')
         self.assertEqual(res[0]['snippet'], '旧版摘要')
 
+    def test_mwmbl_parser_partial_success_and_failures(self):
+        fixture = json.dumps([
+            {
+                'url': 'https://docs.python.org/3/tutorial/',
+                'title': [
+                    {'value': 'Python', 'is_bold': True},
+                    {'value': ' 官方教程', 'is_bold': False},
+                ],
+                'extract': [
+                    {'value': 'Python ', 'is_bold': False},
+                    {'value': '入门 &amp; 指南', 'is_bold': False},
+                ],
+                'source': 'docs.python.org',
+            },
+            {'url': 'javascript:alert(1)', 'title': 'bad',
+             'extract': []},
+            {'url': 'https://example.com/no-title', 'title': [],
+             'extract': []},
+            'not-an-object',
+        ], ensure_ascii=False)
+        parsed = features.parse_mwmbl_results(fixture)
+        self.assertEqual(parsed, [{
+            'title': 'Python 官方教程',
+            'url': 'https://docs.python.org/3/tutorial/',
+            'snippet': 'Python 入门 & 指南',
+            'source': 'mwmbl',
+        }])
+        self.assertEqual(features.parse_mwmbl_results(fixture, limit=1),
+                         parsed)
+        self.assertEqual(features.parse_search_results(fixture, 'mwmbl'),
+                         parsed)
+        for bad in ('', '<html></html>', '{}', '{"url": "x"}', 'null'):
+            self.assertEqual(features.parse_mwmbl_results(bad), [])
+        sources = {name: (url, kind)
+                   for name, url, kind, _base
+                   in features._search_sources('python 教程')}
+        self.assertIn('mwmbl', sources)
+        self.assertEqual(urllib.parse.urlparse(sources['mwmbl'][0]).hostname,
+                         'mwmbl.org')
+        self.assertEqual(sources['mwmbl'][1], 'mwmbl')
+
+        def fetch(url):
+            if self.source_for(url) == 'mwmbl':
+                return fixture
+            raise features.FetchError('connection_failed')
+
+        with self.assertLogs(features.logger, 'INFO') as logs:
+            out = features.web_search('Python 教程', fetcher=fetch, retries=0)
+        self.assertIn('[mwmbl] Python 官方教程', out)
+        self.assertIn("'mwmbl': 1", '\n'.join(logs.output))
+
+        one = [('mwmbl', 'https://mwmbl.org/api/v1/search/?s=q',
+                'mwmbl', 'https://mwmbl.org')]
+        challenge = ('<html><head><title>人机验证</title></head>'
+                     '<body>captcha</body></html>')
+        with patch.object(features, '_search_sources', return_value=one), \
+                self.assertLogs(features.logger, 'WARNING'):
+            with self.assertRaises(features.FetchError) as caught:
+                features.web_search('q', fetcher=lambda _url: challenge,
+                                    retries=1)
+        self.assertIn('反爬/验证码拦截[anti_bot]', str(caught.exception))
+        with patch.object(features, '_search_sources', return_value=one), \
+                self.assertLogs(features.logger, 'WARNING'):
+            with self.assertRaises(features.FetchError) as caught:
+                features.web_search('q', fetcher=lambda _url: '<html></html>',
+                                    retries=1)
+        self.assertIn('无结果[empty]', str(caught.exception))
+
     def test_bing_rss_and_baidu_new_layout_partial_success(self):
         rss = (
             '<rss><channel><item><title>检索测试 RSS</title>'
@@ -388,7 +458,7 @@ class WebSearchResilience(unittest.TestCase):
                 self.assertLogs(features.logger, 'WARNING') as logs:
             out = features.run_web_tool(
                 'web_search', {'query': 'QUERYSECRET'}, cfg)
-        self.assertEqual(raw.call_count, 14)
+        self.assertEqual(raw.call_count, 16)
         self.assertIn('工具调用失败', out)
         self.assertIn('未知错误', out)
         self.assertIn('other', out)
@@ -450,6 +520,7 @@ class WebSearchResilience(unittest.TestCase):
             'bing_rss': 'HTTP 403',
             'baidu': 'HTTP 302',
             'sogou': 'HTTP 429',
+            'mwmbl': 'HTTP 404',
         }
         counts = defaultdict(int)
         lock = threading.Lock()
@@ -470,14 +541,15 @@ class WebSearchResilience(unittest.TestCase):
         self.assertIn('QWORD 结果', out)
         self.assertEqual(dict(counts), {
             'moegirl': 1, 'wikipedia': 1, 'cnbing': 1, 'bing_rss': 1,
-            'baidu': 1, 'sogou': 1, 'duckduckgo': 3})
+            'baidu': 1, 'sogou': 1, 'duckduckgo': 3, 'mwmbl': 1})
         combined = '\n'.join(logs.output)
         for pair in ("'moegirl': 'fake_ip_denied'",
                      "'wikipedia': 'non_public'",
                      "'bing_rss': 'http_403'",
                      "'baidu': 'http_302'",
                      "'sogou': 'http_429'",
-                     "'duckduckgo': 'connection_failed'"):
+                     "'duckduckgo': 'connection_failed'",
+                     "'mwmbl': 'http_404'"):
             self.assertIn(pair, combined)
         self.assertNotIn('QWORD', combined)
 
@@ -587,7 +659,7 @@ class WebSearchResilience(unittest.TestCase):
                 features.web_search('emptyquery', fetcher=fetch, retries=2)
         self.assertEqual(set(counts), {
             'moegirl', 'wikipedia', 'cnbing', 'bing_rss', 'baidu',
-            'sogou', 'duckduckgo'})
+            'sogou', 'duckduckgo', 'mwmbl'})
         self.assertEqual(set(counts.values()), {1})
         msg = str(caught.exception)
         self.assertIn('无结果', msg)

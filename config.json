@@ -245,7 +245,8 @@
     "bing.com",
     "baidu.com",
     "sogou.com",
-    "duckduckgo.com"
+    "duckduckgo.com",
+    "mwmbl.org"
   ],
   "memory_inject_low_trust_max": 2,
   "memory_inject_low_trust_when_trusted": false,

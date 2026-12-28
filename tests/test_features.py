@@ -574,6 +574,8 @@ def test_web():
             return sogou
         if "cn.bing" in url:
             return bing.replace("标题B", "三咲泉 角色图鉴")
+        if "mwmbl" in url:
+            return "[]"
         return ddg
     out = web_search("三咲泉 是什么", fetcher=fake_fetch)
     check("web_search multisource format",
