@@ -26,6 +26,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import signal
 import socket
 import ssl
 import stat
@@ -467,21 +468,41 @@ def _classify_resolve_values(values) -> tuple[int, bool, set[str]]:
     return count, has_github, ips
 
 
-def _active_git_process() -> bool:
-    proc = Path("/proc")
+def _is_git_process_name(name: str) -> bool:
+    base = os.path.basename(str(name or "").strip())
+    return base == "git" or base.startswith("git-")
+
+
+def _active_git_process(proc_root: Path | None = None) -> bool:
+    """Detect git and its helper processes (git-remote-*, git-upload-pack,...).
+
+    ``comm`` is truncated to 15 characters by the kernel, so matching only
+    ``git`` misses helpers such as ``git-remote-http``; check both ``comm``
+    and the executable basename from ``cmdline``.
+    """
+    proc = Path(proc_root) if proc_root is not None else Path("/proc")
     try:
         entries = list(proc.iterdir())
     except OSError:
         return False
+    own_pid = str(os.getpid())
     for entry in entries:
-        if not entry.name.isdigit():
+        if not entry.name.isdigit() or entry.name == own_pid:
             continue
         try:
             comm = (entry / "comm").read_text(
                 encoding="utf-8", errors="replace").strip()
         except OSError:
+            comm = ""
+        if _is_git_process_name(comm):
+            return True
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
             continue
-        if comm == "git":
+        argv0 = raw.split(b"\x00", 1)[0].decode(
+            "utf-8", errors="replace").strip()
+        if argv0 and _is_git_process_name(argv0):
             return True
     return False
 
@@ -540,15 +561,33 @@ def git_config_health(project: Path, state_dir: Path | None = None,
         if configured_ips and cached_ips:
             matches = bool(configured_ips & set(cached_ips))
 
+    lock_paths = list(global_lock_paths)
+    if local_lock_exists:
+        lock_paths.append(local_lock)
+    ages = [age for age in (_age_seconds(lock, stamp_now)
+                            for lock in lock_paths) if age is not None]
+    min_stale_age = float(GIT_LOCK_CLEANUP_MIN_AGE_SECONDS)
+    global_age = _age_seconds(global_lock_paths[0], stamp_now) if (
+        global_lock_paths) else None
+    local_age = _age_seconds(local_lock, stamp_now) if (
+        local_lock_exists) else None
+    # A lock past the cleanup age is stale regardless of a transient git
+    # process.  Otherwise periodic deploy fetches flip the warning code
+    # between active_* and stale_* and trigger dedupe churn.
+    global_stale = bool(global_lock_paths) and (
+        not active or (global_age is not None and global_age >= min_stale_age))
+    local_stale = bool(local_lock_exists) and (
+        not active or (local_age is not None and local_age >= min_stale_age))
+
     warnings: list[str] = []
     if global_lock_paths:
-        warnings.append("active_global_gitconfig_lock" if active
-                        else "stale_global_gitconfig_lock")
+        warnings.append("stale_global_gitconfig_lock" if global_stale
+                        else "active_global_gitconfig_lock")
     if local_lock_exists:
-        warnings.append("active_local_gitconfig_lock" if active
-                        else "stale_local_gitconfig_lock")
-    if (global_lock_paths or local_lock_exists) and not active and (
-            global_entries or local_entries):
+        warnings.append("stale_local_gitconfig_lock" if local_stale
+                        else "active_local_gitconfig_lock")
+    if (global_lock_paths or local_lock_exists) and (not active
+            or global_stale or local_stale) and (global_entries or local_entries):
         warnings.append("resolve_update_blocked_by_lock")
     if global_entries and not global_has_github:
         warnings.append("global_resolve_unexpected_host")
@@ -557,11 +596,6 @@ def git_config_health(project: Path, state_dir: Path | None = None,
     if matches is False:
         warnings.append("resolve_ip_not_in_edge_cache")
 
-    lock_paths = list(global_lock_paths)
-    if local_lock_exists:
-        lock_paths.append(local_lock)
-    ages = [age for age in (_age_seconds(lock, stamp_now)
-                            for lock in lock_paths) if age is not None]
     return {
         "read_only": True,
         "global_lock": bool(global_lock_paths),
@@ -685,8 +719,33 @@ def git(project: Path, args: list[str], *, timeout: float = GIT_TIMEOUT,
     cmd.extend(args)
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
-    return subprocess.run(cmd, capture_output=True, text=True,
-                          timeout=timeout, check=False, env=env)
+    # Run in a dedicated process group so a timeout also reaps git's
+    # helper children (git remote-https / git-remote-http / upload-pack)
+    # instead of leaving orphan helpers behind.
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        env=env, start_new_session=True)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            stdout, stderr = proc.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            stdout, stderr = "", ""
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        raise subprocess.TimeoutExpired(
+            cmd, timeout, output=stdout, stderr=stderr)
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 def _github_ips() -> list[str]:

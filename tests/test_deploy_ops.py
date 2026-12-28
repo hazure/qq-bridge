@@ -928,6 +928,141 @@ class DeployOpsTests(unittest.TestCase):
         self.assertEqual(clean["warnings"], [])
         self.assertIsNone(clean["matches_edge_cache"])
 
+    def test_active_git_process_detects_helpers_and_skips_own_pid(self):
+        proc_root = Path(self.tmp.name) / "proc"
+        self.assertFalse(deploy_mod._active_git_process(proc_root=proc_root))
+        proc_root.mkdir()
+
+        def make_proc(pid, comm="", cmdline=()):
+            entry = proc_root / str(pid)
+            entry.mkdir()
+            (entry / "comm").write_text(comm + "\n", encoding="utf-8")
+            raw = b"".join(part.encode("utf-8") + b"\x00"
+                           for part in cmdline)
+            (entry / "cmdline").write_bytes(raw)
+            return entry
+
+        def drop(entry):
+            for child in entry.iterdir():
+                child.unlink()
+            entry.rmdir()
+
+        helper = make_proc(
+            101, comm="git-remote-http",
+            cmdline=("/usr/lib/git-core/git-remote-http", "origin", "x"))
+        self.assertTrue(deploy_mod._active_git_process(proc_root=proc_root))
+        drop(helper)
+        helper_alt = make_proc(
+            102, comm="python3",
+            cmdline=("/usr/lib/git-core/git-remote-https", "origin", "x"))
+        self.assertTrue(deploy_mod._active_git_process(proc_root=proc_root))
+        drop(helper_alt)
+        # Non-git processes, including a prefix lookalike, do not match.
+        other = make_proc(103, comm="digit", cmdline=("digit", "serve"))
+        self.assertFalse(deploy_mod._active_git_process(proc_root=proc_root))
+        drop(other)
+        main_git = make_proc(104, comm="git", cmdline=("git", "fetch"))
+        self.assertTrue(deploy_mod._active_git_process(proc_root=proc_root))
+        marker = proc_root / "not-a-pid"
+        marker.mkdir()
+        with mock.patch.object(deploy_mod.os, "getpid", return_value=104):
+            self.assertFalse(
+                deploy_mod._active_git_process(proc_root=proc_root))
+        drop(main_git)
+        marker.rmdir()
+        self.assertFalse(deploy_mod._active_git_process(proc_root=proc_root))
+
+    def test_git_timeout_kills_process_group_children(self):
+        fake_bin = Path(self.tmp.name) / "fake-bin"
+        fake_bin.mkdir()
+        fake_git = fake_bin / "git"
+        pid_file = Path(self.tmp.name) / "child.pid"
+        fake_git.write_text(
+            "#!/bin/sh\n"
+            "sleep 30 &\n"
+            "echo \"$!\" > \"$QQ_TEST_PID_FILE\"\n"
+            "wait\n",
+            encoding="utf-8")
+        fake_git.chmod(0o755)
+        env = {
+            "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+            "QQ_TEST_PID_FILE": str(pid_file),
+        }
+        started = time.monotonic()
+        with mock.patch.dict(os.environ, env, clear=False):
+            with self.assertRaises(subprocess.TimeoutExpired) as caught:
+                deploy_mod.git(self.project, ["fetch"], timeout=1.0)
+        elapsed = time.monotonic() - started
+        self.assertEqual(caught.exception.cmd[0], "git")
+        self.assertEqual(caught.exception.timeout, 1.0)
+        self.assertLess(elapsed, 5.0)
+        self.assertTrue(pid_file.exists(), "fake git did not spawn child")
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        try:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(child_pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail("child process survived git timeout")
+        finally:
+            try:
+                os.kill(child_pid, 9)
+            except ProcessLookupError:
+                pass
+
+    def test_git_config_health_stale_lock_warning_stable_during_activity(self):
+        home = Path(self.tmp.name) / "home-stable"
+        home.mkdir()
+        cfg = home / ".gitconfig"
+        cfg.write_text(
+            "[http]\n\tcurloptResolve = github.com:443:203.0.113.9\n",
+            encoding="utf-8")
+        lock = home / ".gitconfig.lock"
+        lock.write_text("", encoding="utf-8")
+        now = time.time()
+        old = now - 3600
+        os.utime(lock, (old, old))
+        git("config", "--local", "http.curloptResolve",
+            "github.com:443:203.0.113.9", cwd=self.project)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / deploy_mod.EDGE_CACHE_NAME).write_text(json.dumps({
+            "at": now - 60, "ips": ["203.0.113.9"],
+        }), encoding="utf-8")
+        env = {"HOME": str(home),
+               "XDG_CONFIG_HOME": str(home / ".config")}
+        with mock.patch.dict(os.environ, env, clear=False):
+            with_active = deploy_mod.git_config_health(
+                self.project, self.state_dir, now=now, active_git=True)
+            without_active = deploy_mod.git_config_health(
+                self.project, self.state_dir, now=now, active_git=False)
+        self.assertEqual(with_active["warnings"],
+                         without_active["warnings"])
+        for report in (with_active, without_active):
+            self.assertIn("stale_global_gitconfig_lock",
+                          report["warnings"])
+            self.assertIn("resolve_update_blocked_by_lock",
+                          report["warnings"])
+            self.assertNotIn("active_global_gitconfig_lock",
+                             report["warnings"])
+        self.assertTrue(with_active["git_process_active"])
+        self.assertEqual(with_active["recommended_action"], "")
+        self.assertEqual(without_active["recommended_action"],
+                         "verify_no_git_process_then_remove_lock")
+        # A young lock with an active git process is still active_*.
+        os.utime(lock, (now, now))
+        with mock.patch.dict(os.environ, env, clear=False):
+            young = deploy_mod.git_config_health(
+                self.project, self.state_dir, now=now, active_git=True)
+        self.assertIn("active_global_gitconfig_lock", young["warnings"])
+        self.assertNotIn("stale_global_gitconfig_lock", young["warnings"])
+        self.assertNotIn("resolve_update_blocked_by_lock",
+                         young["warnings"])
+        self.assertEqual(young["recommended_action"], "")
+
     def test_deploy_records_git_config_diagnostic_and_cli(self):
         home = Path(self.tmp.name) / "home3"
         home.mkdir()

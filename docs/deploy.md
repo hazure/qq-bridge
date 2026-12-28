@@ -30,7 +30,7 @@ GitHub 的 `github.com` 解析地址在当前网络可能不可达；`deploy.py`
 
 fetch 会按环境变量指定 IP、已验证缓存/新探测 IP、仓库本地与全局 git 配置中现有 `github.com` 解析 IP 的顺序去重尝试，使用 `git -c http.curloptResolve=...` 单次覆盖，因此缓存被清空时仍可回退到当前仍可用的已配置 IP。fetch 内部发现不会直接改写既有边缘缓存；只有 fetch 成功后才把可用 IP 提升到缓存首位并剔除失败过的 IP。全部候选失败时保留既有缓存/配置与 last-known-good 不回退，删除任何失败细节中的 IP 后只返回固定错误分类，并交由连续失败计数与告警阈值处理。
 
-fetch 成功后，`refresh_resolve_config()` 会检查仓库本地与全局 `http.curloptResolve` 是否已指向本次可用 IP；仅当不存在活跃 `git` 进程且对应配置锁不存在时，才使用 `--replace-all` 刷新对应范围。存在活跃 `git` 进程、锁文件或更新失败时跳过/记录固定分类，不改写受保护配置（陈旧全局锁仍由下方显式清理流程处理）。该刷新结果以固定分类写入状态与历史，不包含 IP、路径或 git 输出。
+fetch 成功后，`refresh_resolve_config()` 会检查仓库本地与全局 `http.curloptResolve` 是否已指向本次可用 IP；仅当不存在活跃 `git` 进程且对应配置锁不存在时，才使用 `--replace-all` 刷新对应范围。活跃 `git` 进程检测同时匹配 `git` 与 `git-*` 辅助进程（如 `git-remote-http`/`git-remote-https`/`git-upload-pack`，内核截断后的 `comm` 及 `cmdline` 可执行文件名都会检查）。`git()` 在独立进程组中运行，超时时按进程组强制清理主进程与遗留 helper 子进程，避免孤儿 `git-remote-*` 进程干扰锁判断。存在活跃 `git` 进程、锁文件或更新失败时跳过/记录固定分类，不改写受保护配置（陈旧全局锁仍由下方显式清理流程处理）。该刷新结果以固定分类写入状态与历史，不包含 IP、路径或 git 输出。
 
 为避免把偶发网络抖动与部署失败混在一起，`deploy_state.json` 额外记录脱敏的 fetch 健康字段：
 
@@ -44,9 +44,9 @@ fetch 成功后，`refresh_resolve_config()` 会检查仓库本地与全局 `htt
 
 `deploy.py` 在每次检查时运行 `git_config_health()`（也可用 `python3 ops/deploy.py --diagnose-git-config` 手动查看），只读检查全局 `~/.gitconfig` / `$XDG_CONFIG_HOME/git/config` 与线上仓库 `.git/config` 是否存在遗留锁文件、`http.curloptResolve` 条目数量及是否指向 `github.com`、配置 IP 是否与 `github_edge_cache.json` 中已验证缓存一致、缓存条目数与年龄，以及当前是否有活跃 `git` 进程。诊断绝不删除锁文件、不重写任何 git 配置，也不输出原始 IP、配置值或其他主机名，仅保存计数、布尔值、固定归类警告与以下固定处理建议：
 
-- `stale_global_gitconfig_lock` / `stale_local_gitconfig_lock`：锁文件存在且未发现活跃 `git` 进程；
-- `active_global_gitconfig_lock` / `active_local_gitconfig_lock`：锁存在但当前有活跃 `git` 进程，需等待其结束；
-- `resolve_update_blocked_by_lock`：存在陈旧锁且已有解析条目，受控解析配置刷新会被锁阻塞；`recommended_action=verify_no_git_process_then_remove_lock` 提示人工确认无活跃 git 进程后删除锁文件并重跑部署自检；
+- `stale_global_gitconfig_lock` / `stale_local_gitconfig_lock`：锁文件存在，且未发现活跃 `git` 进程，或锁年龄已达清理阈值（600 秒）——即使此刻有自动部署 fetch 的瞬时 `git` 进程，陈旧锁仍稳定归类为 `stale_*`，避免告警码在 `stale_*` 与 `active_*` 间反复切换；
+- `active_global_gitconfig_lock` / `active_local_gitconfig_lock`：锁存在、锁年龄小于 600 秒且当前有活跃 `git`（含 `git-*` 辅助进程），需等待其结束；
+- `resolve_update_blocked_by_lock`：存在陈旧锁（或锁仍处于年轻活跃状态）且已有解析条目，受控解析配置刷新会被锁阻塞；`recommended_action=verify_no_git_process_then_remove_lock` 仅在未发现活跃 `git` 进程时给出，提示人工确认无活跃 git 进程后删除锁文件并重跑部署自检；
 - `global_resolve_unexpected_host` / `local_resolve_unexpected_host`：存在条目但不含 `github.com`；
 - `resolve_ip_not_in_edge_cache`：配置里的 `github.com` IP 不在已验证边缘缓存中。
 
