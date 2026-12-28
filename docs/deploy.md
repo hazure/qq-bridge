@@ -69,18 +69,29 @@ python3 /home/hazure/qq-bridge/ops/deploy.py --cleanup-stale-git-locks --confirm
 systemd 的 `qq-bridge-autodeploy.service`、`qq-bridge-guardian.service` 与 `qq-bridge-autonomy.service` 执行 `/home/hazure/.local/lib/qq-bridge-ops/*.py`，该副本不会随 `/home/hazure/qq-bridge` 的 fast-forward 自动变化。`deploy.py` 在每次成功 fetch 后的 `idle`、`baseline_synced` 与 `deployed` 路径都会调用 `sync_ops_runtime()`：
 
 - 从线上仓库 `ops/{deploy,self_heal,autonomy_check,autonomy_dispatch}.py` 读取源码，逐个做内存语法编译校验；
-- 与安装副本按文件比对，若全部一致则记录 `ops_sync.state=synced`，不写磁盘；
-- 若存在缺失或哈希漂移，则临时文件 + `fsync` + 原子替换写入，权限 `0755`，写后重新读取校验字节一致，记录 `state=updated`、`changed` 数量与脱敏摘要 `source_digest`/`installed_digest`（不含文件内容或原始路径）；
+- 与安装副本按文件比对，同时检查必须是普通文件（拒绝沿用符号链接）且权限为 `0755`；全部一致才记录 `ops_sync.state=synced`、`verified=true`、`mode_ok=true`，不写磁盘；
+- 若存在缺失、内容哈希漂移、非普通文件或权限漂移，则临时文件 + `fsync` + 原子替换写入，显式 `fchmod` 为 `0755`，写后重新读取校验字节与权限，记录 `state=updated`、`changed` 数量、`verified`/`mode_ok` 与脱敏摘要 `source_digest`/`installed_digest`（不含文件内容或原始路径）；
 - 任一写入/校验失败会从内存备份回滚全部文件，记录 `state=rolled_back` 与固定 `error` 分类（`write_failed`/`verify_failed`），不会把部署本身判为失败，但会出现在 `deploy_state.json`、`deploy_history.jsonl` 与自治巡检简报的 `ops_sync` 字段中供后续巡检发现；
 - `ops_sync.state=missing_source` 或 `sync_failed` 同样不会阻断业务部署。
 
-首次从旧副本引导或手动核对可运行：
+### 首次引导与全新安装检查清单
+
+旧版安装副本里的 `deploy.py` 无法自行同步新版本，或运行副本整体丢失、新主机首次安装 systemd 单元时，必须显式执行一次引导。建议使用 `--bootstrap-ops`（只读源码仓库里的 `ops/deploy.py`）：
 
 ```bash
-python3 /home/hazure/qq-bridge/ops/deploy.py --sync-ops-only
+python3 /home/hazure/qq-bridge/ops/deploy.py --bootstrap-ops
 ```
 
-该命令只持有部署锁、同步 ops 副本并更新 `deploy_state.json` 的 `ops_sync`，不会修改线上业务文件或重启服务；`updated`/`synced` 退出 0，其他状态退出 1。
+该模式只持有部署锁，把 4 个 ops 文件同步为普通文件且权限 `0755`，随后只读复核并写入脱敏摘要，不会 fetch/合并业务代码、修改线上业务文件或重启 `qq-bridge.service`；`ops_sync` 与 `ops_bootstrap` 只包含状态、计数、布尔值和 digest。满足 `state` 为 `updated`/`synced` 且 `verified=true` 时退出 0，否则退出 1；重复执行幂等（第二次为 `synced`、`changed=0`），可安全重跑。
+
+全新 / 缺失运行副本环境按以下顺序执行并自检：
+
+1. 以线上仓库或已 fast-forward 的 `/home/hazure/qq-bridge` 为源码，运行上述 `--bootstrap-ops`，确认输出 `files=4`、`verified=true`、`mode_ok=true`、`source_digest == installed_digest`；
+2. 再次运行同一命令，确认 `state=synced`、`changed=0`（幂等，不触发重启）；
+3. 需要显式 systemd 步骤时，可复制 `ops/qq-bridge-ops-bootstrap.service` 到 `/etc/systemd/system/`，`systemctl daemon-reload` 后手动 `systemctl start qq-bridge-ops-bootstrap.service`；它是独立 oneshot 模板，不启用开机自启、不带 timer，也不修改现有三个 timer 的行为；
+4. 核对 `/home/hazure/.local/lib/qq-bridge-ops/` 下 4 个文件均为普通文件、权限 `0755`，并与 `production` 的 `ops/` 哈希一致；`deploy_state.json` 中 `ops_sync.verified` 与 `ops_bootstrap.verified` 应为 `true`。
+
+已有部署只读核对仍可使用 `--sync-ops-only`（不写入 `ops_bootstrap`）：同样只持有部署锁、同步 ops 副本并更新 `deploy_state.json` 的 `ops_sync`，不修改线上业务文件或重启服务；`updated`/`synced` 退出 0，其他状态退出 1。
 
 ## 守护工单生命周期与闭环收敛
 

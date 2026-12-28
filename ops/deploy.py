@@ -28,6 +28,7 @@ import json
 import os
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import time
@@ -43,6 +44,7 @@ OPS_SYNC_FILES = (
     "autonomy_check.py",
     "autonomy_dispatch.py",
 )
+OPS_FILE_MODE = 0o755
 DEFAULT_REMOTE = "origin"
 DEFAULT_BRANCH = "production"
 DEFAULT_HEALTH_URL = "http://127.0.0.1:8000/"
@@ -922,14 +924,94 @@ def _read_ops_sources(source_dir: Path) -> dict[str, bytes]:
     return files
 
 
-def _read_installed_ops(install_dir: Path) -> dict[str, bytes]:
-    existing: dict[str, bytes] = {}
+def _inspect_installed_ops(install_dir: Path) -> dict[str, dict]:
+    """Inspect installed ops copies without following symlinks."""
+    entries: dict[str, dict] = {}
     for name in OPS_SYNC_FILES:
+        path = install_dir / name
+        entry = {
+            "exists": False,
+            "regular": False,
+            "mode_ok": False,
+            "data": None,
+        }
         try:
-            existing[name] = (install_dir / name).read_bytes()
+            info = path.lstat()
         except FileNotFoundError:
+            entries[name] = entry
             continue
-    return existing
+        entry["exists"] = True
+        entry["regular"] = stat.S_ISREG(info.st_mode)
+        if entry["regular"]:
+            entry["mode_ok"] = stat.S_IMODE(info.st_mode) == OPS_FILE_MODE
+            entry["data"] = path.read_bytes()
+        entries[name] = entry
+    return entries
+
+
+def _read_installed_ops(install_dir: Path) -> dict[str, bytes]:
+    entries = _inspect_installed_ops(install_dir)
+    return {name: entry["data"] for name, entry in entries.items()
+            if entry["regular"] and entry["data"] is not None}
+
+
+def verify_ops_install(project: Path,
+                       install_dir: Path | None = None) -> dict:
+    """Read-only consistency check of the installed ops runtime copies."""
+    install = (Path(install_dir) if install_dir is not None
+               else DEFAULT_OPS_INSTALL_DIR)
+    result = {
+        "verified": False,
+        "files": len(OPS_SYNC_FILES),
+        "regular": 0,
+        "executable": 0,
+        "content_match": 0,
+        "source_digest": "",
+        "installed_digest": "",
+        "error": "",
+    }
+    try:
+        source = _read_ops_sources(Path(project) / "ops")
+    except FileNotFoundError:
+        result["error"] = "source_missing"
+        return result
+    except SyntaxError:
+        result["error"] = "compile_failed"
+        return result
+    except ValueError:
+        result["error"] = "empty_source"
+        return result
+    except OSError:
+        result["error"] = "read_failed"
+        return result
+    result["source_digest"] = _ops_digest(source)
+    try:
+        entries = _inspect_installed_ops(install)
+    except OSError:
+        result["error"] = "read_failed"
+        return result
+    regular = [name for name in OPS_SYNC_FILES if entries[name]["regular"]]
+    executable = [name for name in regular if entries[name]["mode_ok"]]
+    matched = [name for name in regular
+               if entries[name]["data"] == source[name]]
+    result["regular"] = len(regular)
+    result["executable"] = len(executable)
+    result["content_match"] = len(matched)
+    result["installed_digest"] = _ops_digest(
+        {name: entries[name]["data"] for name in regular})
+    missing = [name for name in OPS_SYNC_FILES
+               if not entries[name]["exists"]]
+    if missing:
+        result["error"] = "missing_file"
+    elif len(regular) != len(OPS_SYNC_FILES):
+        result["error"] = "non_regular_file"
+    elif len(executable) != len(OPS_SYNC_FILES):
+        result["error"] = "mode_mismatch"
+    elif len(matched) != len(OPS_SYNC_FILES):
+        result["error"] = "content_mismatch"
+    else:
+        result["verified"] = True
+    return result
 
 
 def sync_ops_runtime(project: Path, install_dir: Path | None = None,
@@ -938,8 +1020,9 @@ def sync_ops_runtime(project: Path, install_dir: Path | None = None,
 
     The timer units execute copies under ``~/.local/lib/qq-bridge-ops`` so a
     production fast-forward alone leaves them stale.  This copies validated
-    sources atomically, verifies the installed bytes, rolls back on failure,
-    and records only fixed states/digests (never file contents).
+    regular files atomically with mode 0755, verifies bytes and permissions,
+    rolls back on failure, and records only fixed states/digests (never file
+    contents or paths).
     """
     stamp_now = time.time() if now is None else float(now)
     install = (Path(install_dir) if install_dir is not None
@@ -950,6 +1033,8 @@ def sync_ops_runtime(project: Path, install_dir: Path | None = None,
         "files": len(OPS_SYNC_FILES),
         "changed": 0,
         "drift_detected": False,
+        "verified": False,
+        "mode_ok": False,
         "source_digest": "",
         "installed_digest": "",
         "error": "",
@@ -973,15 +1058,23 @@ def sync_ops_runtime(project: Path, install_dir: Path | None = None,
         source_digest = _ops_digest(source)
         result["source_digest"] = source_digest
         try:
-            installed = _read_installed_ops(install)
+            entries = _inspect_installed_ops(install)
         except OSError:
             result.update(state="failed", error="read_failed")
             return result
-        changed = [name for name in OPS_SYNC_FILES
-                   if installed.get(name) != source[name]]
+        installed = {name: entries[name]["data"]
+                     for name in OPS_SYNC_FILES
+                     if entries[name]["regular"]}
+        changed = [
+            name for name in OPS_SYNC_FILES
+            if (not entries[name]["regular"]
+                or not entries[name]["mode_ok"]
+                or entries[name]["data"] != source[name])
+        ]
         result["drift_detected"] = bool(changed)
         if not changed:
-            result.update(state="synced", installed_digest=source_digest)
+            result.update(state="synced", installed_digest=source_digest,
+                          verified=True, mode_ok=True)
             return result
         try:
             install.mkdir(parents=True, exist_ok=True, mode=0o755)
@@ -993,18 +1086,23 @@ def sync_ops_runtime(project: Path, install_dir: Path | None = None,
             for name in changed:
                 target = install / name
                 tmp = install / f".{name}.{os.getpid()}.tmp"
-                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o755)
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                             OPS_FILE_MODE)
+                os.fchmod(fd, OPS_FILE_MODE)
                 with os.fdopen(fd, "wb") as handle:
                     handle.write(source[name])
                     handle.flush()
                     os.fsync(handle.fileno())
                 os.replace(tmp, target)
-            after = _read_installed_ops(install)
-            if any(after.get(name) != source[name]
+            after = _inspect_installed_ops(install)
+            if any(not after[name]["regular"]
+                   or not after[name]["mode_ok"]
+                   or after[name]["data"] != source[name]
                    for name in OPS_SYNC_FILES):
                 raise OSError("verify_failed")
             result.update(state="updated", changed=len(changed),
-                          installed_digest=source_digest)
+                          installed_digest=source_digest,
+                          verified=True, mode_ok=True)
             return result
         except OSError as exc:
             error_kind = ("verify_failed" if str(exc) == "verify_failed"
@@ -1028,9 +1126,11 @@ def sync_ops_runtime(project: Path, install_dir: Path | None = None,
                             pass
                     else:
                         tmp = install / f".{name}.{os.getpid()}.rollback"
-                        with open(tmp, "wb") as handle:
+                        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                                     OPS_FILE_MODE)
+                        os.fchmod(fd, OPS_FILE_MODE)
+                        with os.fdopen(fd, "wb") as handle:
                             handle.write(previous)
-                        os.chmod(tmp, 0o755)
                         os.replace(tmp, target)
                 except OSError:
                     rollback_ok = False
@@ -1060,7 +1160,8 @@ def sync_ops_only(project: Path, state_dir: Path,
         except BlockingIOError:
             return {"state": "busy", "changed": 0,
                     "files": len(OPS_SYNC_FILES),
-                    "drift_detected": False, "error": "locked"}
+                    "drift_detected": False, "verified": False,
+                    "mode_ok": False, "error": "locked"}
         state = read_json(state_path)
         now = time.time()
         result = sync_ops_runtime(project, ops_install_dir, now=now)
@@ -1068,6 +1169,83 @@ def sync_ops_only(project: Path, state_dir: Path,
         state["updated_at"] = now
         atomic_write(state_path, state)
         return result
+
+
+def bootstrap_ops_only(project: Path, state_dir: Path,
+                       ops_install_dir: Path | None = None) -> dict:
+    """One-shot ops runtime bootstrap/repair with read-back verification.
+
+    Holds the deploy lock, never fetches/merges business code and never
+    restarts the service.  Repeated runs are idempotent; only fixed states,
+    counts, booleans and digests are stored or returned.
+    """
+    project = Path(project)
+    state_dir = Path(state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    state_path = state_dir / "deploy_state.json"
+    lock_path = state_dir / "deploy.lock"
+    with lock_path.open("a+", encoding="utf-8") as lock_handle:
+        try:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {
+                "state": "busy", "changed": 0,
+                "files": len(OPS_SYNC_FILES),
+                "drift_detected": False, "verified": False,
+                "mode_ok": False, "regular": 0, "executable": 0,
+                "content_match": 0, "source_digest": "",
+                "installed_digest": "", "error": "locked",
+            }
+        state = read_json(state_path)
+        now = time.time()
+        sync_result = sync_ops_runtime(
+            project, ops_install_dir, now=now)
+        verify = verify_ops_install(project, ops_install_dir)
+        if (sync_result.get("state") in ("synced", "updated")
+                and not verify.get("verified")):
+            sync_result["state"] = "failed"
+            sync_result["error"] = "verify_failed"
+            sync_result["verified"] = False
+        sync_result["verified"] = bool(
+            verify.get("verified")
+            and sync_result.get("state") in ("synced", "updated"))
+        sync_result["mode_ok"] = bool(
+            verify.get("regular") == len(OPS_SYNC_FILES)
+            and verify.get("executable") == len(OPS_SYNC_FILES))
+        if not sync_result["verified"] and not sync_result.get("error"):
+            sync_result["error"] = verify.get("error") or "verify_failed"
+        state["ops_sync"] = sync_result
+        state["ops_bootstrap"] = {
+            "at": now,
+            "state": sync_result.get("state"),
+            "changed": sync_result.get("changed", 0),
+            "files": sync_result.get("files", len(OPS_SYNC_FILES)),
+            "drift_detected": bool(sync_result.get("drift_detected")),
+            "verified": sync_result["verified"],
+            "mode_ok": sync_result["mode_ok"],
+            "regular": verify.get("regular", 0),
+            "executable": verify.get("executable", 0),
+            "content_match": verify.get("content_match", 0),
+            "source_digest": verify.get("source_digest", ""),
+            "installed_digest": verify.get("installed_digest", ""),
+            "error": sync_result.get("error", ""),
+        }
+        state["updated_at"] = now
+        atomic_write(state_path, state)
+        return {
+            "state": sync_result.get("state"),
+            "changed": sync_result.get("changed", 0),
+            "files": sync_result.get("files", len(OPS_SYNC_FILES)),
+            "drift_detected": bool(sync_result.get("drift_detected")),
+            "verified": sync_result["verified"],
+            "mode_ok": sync_result["mode_ok"],
+            "regular": verify.get("regular", 0),
+            "executable": verify.get("executable", 0),
+            "content_match": verify.get("content_match", 0),
+            "source_digest": verify.get("source_digest", ""),
+            "installed_digest": verify.get("installed_digest", ""),
+            "error": sync_result.get("error", ""),
+        }
 
 
 def rev_parse(project: Path, rev: str) -> str | None:
@@ -1186,7 +1364,8 @@ def deploy_once(project: Path, *, remote: str = DEFAULT_REMOTE,
                 state["ops_sync"] = {
                     "state": "failed", "at": float(now_fn()),
                     "changed": 0, "files": len(OPS_SYNC_FILES),
-                    "drift_detected": False, "error": "sync_failed",
+                    "drift_detected": False, "verified": False,
+                    "mode_ok": False, "error": "sync_failed",
                 }
 
         def save(result: str, **fields) -> dict:
@@ -1345,6 +1524,7 @@ def main(argv: list[str] | None = None) -> int:
                             "QQ_BRIDGE_OPS_INSTALL_DIR",
                             str(DEFAULT_OPS_INSTALL_DIR)))
     parser.add_argument("--sync-ops-only", action="store_true")
+    parser.add_argument("--bootstrap-ops", action="store_true")
     parser.add_argument("--diagnose-git-config", action="store_true")
     parser.add_argument("--cleanup-stale-git-locks", action="store_true")
     parser.add_argument("--confirm-cleanup", action="store_true")
@@ -1362,6 +1542,24 @@ def main(argv: list[str] | None = None) -> int:
     project = Path(args.project_dir)
     state_dir = Path(args.state_dir)
     ops_install_dir = Path(args.ops_install_dir)
+    if args.bootstrap_ops:
+        result = bootstrap_ops_only(project, state_dir, ops_install_dir)
+        print(json.dumps({
+            "state": result.get("state"),
+            "changed": result.get("changed", 0),
+            "files": result.get("files", len(OPS_SYNC_FILES)),
+            "drift_detected": bool(result.get("drift_detected")),
+            "verified": bool(result.get("verified")),
+            "mode_ok": bool(result.get("mode_ok")),
+            "regular": result.get("regular", 0),
+            "executable": result.get("executable", 0),
+            "content_match": result.get("content_match", 0),
+            "source_digest": result.get("source_digest", ""),
+            "installed_digest": result.get("installed_digest", ""),
+            "error": result.get("error", ""),
+        }, ensure_ascii=False))
+        return 0 if (result.get("state") in ("synced", "updated")
+                     and result.get("verified")) else 1
     if args.sync_ops_only:
         result = sync_ops_only(project, state_dir, ops_install_dir)
         print(json.dumps({
@@ -1369,6 +1567,8 @@ def main(argv: list[str] | None = None) -> int:
             "changed": result.get("changed", 0),
             "files": result.get("files", len(OPS_SYNC_FILES)),
             "drift_detected": bool(result.get("drift_detected")),
+            "verified": bool(result.get("verified")),
+            "mode_ok": bool(result.get("mode_ok")),
             "source_digest": result.get("source_digest", ""),
             "installed_digest": result.get("installed_digest", ""),
             "error": result.get("error", ""),
