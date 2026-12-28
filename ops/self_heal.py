@@ -697,6 +697,13 @@ def _update_search_window(state: dict, now: float) -> tuple[dict, list[dict]]:
         name for name in SEARCH_SOURCES
         if trend_stats[name]["failed"] > 0 and trend_stats[name]["ok"] == 0
     ]
+    # Sources that succeeded at least once but also failed within the
+    # trend window: intermittent anti-bot/timeout/parse flapping must not
+    # be counted as stable redundancy.
+    trend_unstable_sources = [
+        name for name in SEARCH_SOURCES
+        if trend_stats[name]["ok"] > 0 and trend_stats[name]["failed"] > 0
+    ]
     single_source_dependency = (
         len(trend_healthy_sources) == 1
         and bool(trend_degraded_sources)
@@ -711,6 +718,33 @@ def _update_search_window(state: dict, now: float) -> tuple[dict, list[dict]]:
     single_provider_dependency = (
         len(trend_healthy_providers) == 1
         and bool(trend_degraded_sources)
+    )
+    provider_totals = {
+        provider: {"ok": 0, "failed": 0}
+        for provider in SEARCH_PROVIDERS
+    }
+    for name in SEARCH_SOURCES:
+        provider = SEARCH_SOURCE_PROVIDERS[name]
+        provider_totals[provider]["ok"] += trend_stats[name]["ok"]
+        provider_totals[provider]["failed"] += trend_stats[name]["failed"]
+    trend_stable_providers = [
+        provider for provider in SEARCH_PROVIDERS
+        if provider_totals[provider]["ok"] > 0
+        and provider_totals[provider]["failed"] == 0
+    ]
+    trend_unstable_providers = [
+        provider for provider in SEARCH_PROVIDERS
+        if provider_totals[provider]["ok"] > 0
+        and provider_totals[provider]["failed"] > 0
+    ]
+    trend_degraded_providers = [
+        provider for provider in SEARCH_PROVIDERS
+        if provider_totals[provider]["ok"] == 0
+        and provider_totals[provider]["failed"] > 0
+    ]
+    single_stable_provider_dependency = (
+        len(trend_stable_providers) == 1
+        and bool(trend_unstable_providers or trend_degraded_providers)
     )
     anti_bot_sources = [
         name for name in SEARCH_SOURCES if stats[name]["anti_bot"] > 0
@@ -743,10 +777,16 @@ def _update_search_window(state: dict, now: float) -> tuple[dict, list[dict]]:
         "trend_healthy_sources": trend_healthy_sources,
         "trend_healthy_providers": trend_healthy_providers,
         "trend_degraded_sources": trend_degraded_sources,
+        "trend_unstable_sources": trend_unstable_sources,
+        "trend_stable_providers": trend_stable_providers,
+        "trend_unstable_providers": trend_unstable_providers,
+        "trend_degraded_providers": trend_degraded_providers,
         "trend_anti_bot_sources": trend_anti_bot_sources,
         "trend_parse_error_sources": trend_parse_error_sources,
         "trend_single_source_dependency": single_source_dependency,
         "trend_single_provider_dependency": single_provider_dependency,
+        "trend_single_stable_provider_dependency": (
+            single_stable_provider_dependency),
         "trend_truncated": bool(window["trend_truncated"]),
     }
     window["metrics"] = metrics
