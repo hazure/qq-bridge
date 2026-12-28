@@ -336,6 +336,13 @@ def test_sanitizer_and_redaction_boundaries():
     truncated = features.strip_platform_tags("x <qqbot-at-everyone")
     check("truncated platform tag removed",
           "<qqbot" not in truncated and truncated.startswith("x"))
+    unicode_clean = features.strip_platform_tags(
+        "ok\x00\x85\ud800\udfff\u202e\u2066"
+        "<\u200bqqbot-at-everyone />"
+        "\U0001f468\u200d\U0001f469\u200d\U0001f467\ufe0f")
+    check("control/bidi/surrogate stripped but emoji joiners kept",
+          unicode_clean == "ok\U0001f468\u200d\U0001f469\u200d\U0001f467\ufe0f"
+          and unicode_clean.encode("utf-8"))
     daemon_src = (ROOT / "outbound_sender.py").read_text(encoding="utf-8")
     check("sanitizer covers all outbound send paths",
           "_sanitize_outbound(" in daemon_src

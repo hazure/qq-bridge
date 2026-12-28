@@ -158,6 +158,30 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
         sent = self.b.api.post_group_message.call_args.args[1].content
         self.assertEqual(sent, 'ok')
 
+    async def test_outbound_unicode_controls_stripped_end_to_end(self):
+        emoji = '\U0001f468\u200d\U0001f469\u200d\U0001f467\ufe0f'
+        raw = ('正文\x00\x85\ud800\udfff\u202e\u2066'
+               '<\u200bqqbot-at-everyone />' + emoji)
+        with self.assertLogs(daemon.logger, level='WARNING') as captured:
+            await self.b._send_text_part(
+                'group', 'g', raw, reply_to='m', markdown=False)
+        sent = self.b.api.post_group_message.call_args.args[1].content
+        self.assertEqual(sent, '正文' + emoji)
+        self.assertEqual(sent.encode('utf-8'), ('正文' + emoji).encode('utf-8'))
+        self.assertTrue(any('removed' in line for line in captured.output))
+        self.assertFalse(any('正文' in line for line in captured.output))
+
+        await self.b._send_stream_chunk(
+            'u', dict(index=0, msg_id='m', seq=1), raw)
+        streamed = self.b.api.request.call_args.args[1]['content_raw']
+        self.assertEqual(streamed, '正文' + emoji)
+
+        await self.b._send_proactive_part(
+            'c2c', 'u', dict(kind='text', text=raw),
+            wakeup=True, markdown=False)
+        woken = self.b.api.request.call_args.args[1]['content']
+        self.assertEqual(woken, '正文' + emoji)
+
     async def test_feedback_notify_no_recipient_waits(self):
         self.b.feedback = Mock()
         self.b.feedback.pending_feedback_notifications.return_value = [
