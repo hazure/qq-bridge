@@ -452,6 +452,7 @@ class SearchWindowTests(unittest.TestCase):
             "failed_sources": ["moegirl"],
             "anti_bot_sources": [],
             "parse_error_sources": [],
+            "local_fault_sources": [],
             "full_failures": 1,
             "alerted": True,
             "trend_window_seconds": 0,
@@ -465,6 +466,7 @@ class SearchWindowTests(unittest.TestCase):
             "trend_degraded_providers": [],
             "trend_anti_bot_sources": [],
             "trend_parse_error_sources": [],
+            "trend_local_fault_sources": [],
             "trend_single_source_dependency": False,
             "trend_single_provider_dependency": False,
             "trend_single_stable_provider_dependency": False,
@@ -540,7 +542,8 @@ class SearchTrendTests(unittest.TestCase):
              "duckduckgo"])
         self.assertEqual(metrics["trend_sources"]["wikipedia"],
                          {"ok": 0, "failed": 1, "last_error": "timeout",
-                          "anti_bot": 0, "parse_error": 0})
+                          "anti_bot": 0, "parse_error": 0,
+                          "local_fault": 0})
         self.assertTrue(metrics["trend_single_source_dependency"])
         self.assertTrue(metrics["trend_single_provider_dependency"])
         self.assertFalse(metrics["trend_truncated"])
@@ -671,6 +674,63 @@ class SearchTrendTests(unittest.TestCase):
         self.assertFalse(metrics["trend_single_source_dependency"])
         self.assertFalse(metrics["trend_single_provider_dependency"])
 
+    def test_local_policy_faults_classified_separately_from_anti_bot(self):
+        counts = _counts(
+            moegirl="error", wikipedia="error", cnbing=3, bing_rss=3,
+            baidu="error", sogou="error", duckduckgo="error")
+        reasons = {
+            "moegirl": "allowlist", "wikipedia": "non_public",
+            "baidu": "http_302", "sogou": "parse_error",
+            "duckduckgo": "timeout",
+        }
+        ts = BASE + 10
+        metrics, notices = self.scan(
+            _search_info(ts, counts, 6, reasons=reasons), ts + 1)
+        self.assertEqual(notices, [])
+        self.assertEqual(
+            metrics["local_fault_sources"], ["moegirl", "wikipedia"])
+        self.assertEqual(
+            metrics["trend_local_fault_sources"], ["moegirl", "wikipedia"])
+        self.assertEqual(metrics["anti_bot_sources"], ["baidu"])
+        self.assertEqual(metrics["parse_error_sources"], ["sogou"])
+        self.assertEqual(
+            metrics["sources"]["wikipedia"]["local_fault"], 1)
+        self.assertEqual(metrics["sources"]["wikipedia"]["anti_bot"], 0)
+        self.assertEqual(metrics["sources"]["wikipedia"]["parse_error"], 0)
+        self.assertEqual(metrics["sources"]["wikipedia"]["last_error"],
+                         "non_public")
+        self.assertEqual(
+            metrics["trend_sources"]["moegirl"]["local_fault"], 1)
+        self.assertEqual(
+            metrics["trend_sources"]["moegirl"]["anti_bot"], 0)
+        # Intermittent success clears last_error but keeps local_fault count
+        # in the 24h trend, distinguishing it from upstream anti-bot noise.
+        counts_ok = _counts(
+            moegirl="error", wikipedia=4, cnbing=3, bing_rss=3,
+            baidu="error", sogou=2, duckduckgo="error")
+        reasons_ok = {
+            "moegirl": "fake_ip_denied", "baidu": "http_302",
+            "duckduckgo": "connection_failed",
+        }
+        metrics, notices = self.scan(
+            _search_info(ts + 10, counts_ok, 8, reasons=reasons_ok),
+            ts + 11)
+        # The 900s window still contains the first wikipedia fault event;
+        # the 24h trend keeps the local-fault count after the success.
+        self.assertEqual(
+            metrics["local_fault_sources"], ["moegirl", "wikipedia"])
+        self.assertEqual(
+            metrics["trend_local_fault_sources"], ["moegirl", "wikipedia"])
+        self.assertEqual(
+            metrics["trend_sources"]["wikipedia"]["local_fault"], 1)
+        self.assertEqual(metrics["trend_sources"]["wikipedia"]["failed"], 1)
+        self.assertEqual(metrics["trend_sources"]["wikipedia"]["ok"], 1)
+        self.assertEqual(metrics["trend_sources"]["wikipedia"]["last_error"],
+                         None)
+        self.assertEqual(notices, [])
+        dumped = json.dumps(self.state, ensure_ascii=False)
+        self.assertNotIn("SECRET", dumped)
+
     def test_trend_capacity_truncation_and_state_normalization(self):
         window = self.heal._search_window(self.state)
         window["trend_events"] = [
@@ -687,7 +747,8 @@ class SearchTrendTests(unittest.TestCase):
         self.assertEqual(metrics["trend_healthy_sources"], ["cnbing"])
         self.assertEqual(metrics["trend_sources"]["cnbing"],
                          {"ok": 1, "failed": 1, "last_error": "other",
-                          "anti_bot": 0, "parse_error": 0})
+                          "anti_bot": 0, "parse_error": 0,
+                          "local_fault": 0})
         self.assertEqual(metrics["trend_degraded_sources"], [])
         for event in self.state["search_window"]["trend_events"]:
             self.assertEqual(set(event), {"at", "sources"})
@@ -738,10 +799,10 @@ class SearchTrendTests(unittest.TestCase):
         self.assertEqual(metrics["parse_error_sources"], ["sogou"])
         self.assertEqual(metrics["trend_sources"]["baidu"], {
             "ok": 1, "failed": 2, "last_error": None,
-            "anti_bot": 2, "parse_error": 0})
+            "anti_bot": 2, "parse_error": 0, "local_fault": 0})
         self.assertEqual(metrics["trend_sources"]["sogou"], {
             "ok": 0, "failed": 3, "last_error": "parse_error",
-            "anti_bot": 0, "parse_error": 3})
+            "anti_bot": 0, "parse_error": 3, "local_fault": 0})
         self.assertEqual(metrics["trend_anti_bot_sources"], ["baidu"])
         self.assertEqual(metrics["trend_parse_error_sources"], ["sogou"])
         self.assertNotIn("baidu", metrics["trend_degraded_sources"])
@@ -773,6 +834,8 @@ class SearchTrendTests(unittest.TestCase):
                         ],
                         "anti_bot_sources": ["baidu", "evil", "baidu"],
                         "parse_error_sources": ["sogou", "secret_source"],
+                        "local_fault_sources": [
+                            "wikipedia", "evil", "secret_source", "wikipedia"],
                         "full_failures": 0,
                         "alerted": True,
                         "trend_window_seconds": "999999999",
@@ -792,6 +855,8 @@ class SearchTrendTests(unittest.TestCase):
                             "wikipedia", "evil", "SECRET_PROVIDER"],
                         "trend_anti_bot_sources": ["baidu", "evil"],
                         "trend_parse_error_sources": ["sogou", "secret_source"],
+                        "trend_local_fault_sources": [
+                            "wikipedia", "evil", "SECRET_SOURCE"],
                         "trend_single_source_dependency": "yes",
                         "trend_single_provider_dependency": "yes",
                         "trend_single_stable_provider_dependency": "yes",
@@ -805,6 +870,7 @@ class SearchTrendTests(unittest.TestCase):
         self.assertEqual(search["failed_sources"], ["wikipedia"])
         self.assertEqual(search["anti_bot_sources"], ["baidu"])
         self.assertEqual(search["parse_error_sources"], ["sogou"])
+        self.assertEqual(search["local_fault_sources"], ["wikipedia"])
         self.assertEqual(search["trend_window_seconds"], 86400)
         self.assertEqual(search["trend_calls"], 0)
         self.assertEqual(search["trend_healthy_sources"], ["cnbing"])
@@ -816,6 +882,7 @@ class SearchTrendTests(unittest.TestCase):
         self.assertEqual(search["trend_degraded_providers"], ["wikipedia"])
         self.assertEqual(search["trend_anti_bot_sources"], ["baidu"])
         self.assertEqual(search["trend_parse_error_sources"], ["sogou"])
+        self.assertEqual(search["trend_local_fault_sources"], ["wikipedia"])
         self.assertFalse(search["trend_single_source_dependency"])
         self.assertFalse(search["trend_single_provider_dependency"])
         self.assertFalse(

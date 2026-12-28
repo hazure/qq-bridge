@@ -112,6 +112,11 @@ _SEARCH_ANTI_BOT_CODES = frozenset({
     "anti_bot", "http_302", "http_403", "http_429",
 })
 _SEARCH_PARSE_ERROR_CODES = frozenset({"parse_error"})
+# Local SSRF/policy/DNS refusals are actionable config/resolver faults,
+# distinct from upstream anti-bot responses and HTML parse failures.
+_SEARCH_LOCAL_FAULT_CODES = frozenset({
+    "fake_ip_denied", "allowlist", "non_public", "dns_resolve_failed",
+})
 _SEARCH_PAIR_RE = re.compile(
     r"(['\"])([a-z0-9_]+)\1\s*:\s*(?:(\d+)|(['\"])([a-z0-9_]+)\4)"
 )
@@ -606,7 +611,8 @@ def _update_search_window(state: dict, now: float) -> tuple[dict, list[dict]]:
     window["trend_events"] = trend_events
     stats = {
         name: {"ok": 0, "failed": 0, "consecutive_failures": 0,
-               "last_error": None, "anti_bot": 0, "parse_error": 0}
+               "last_error": None, "anti_bot": 0, "parse_error": 0,
+               "local_fault": 0}
         for name in SEARCH_SOURCES
     }
     for name in SEARCH_SOURCES:
@@ -628,6 +634,8 @@ def _update_search_window(state: dict, now: float) -> tuple[dict, list[dict]]:
                     entry["anti_bot"] += 1
                 elif status in _SEARCH_PARSE_ERROR_CODES:
                     entry["parse_error"] += 1
+                elif status in _SEARCH_LOCAL_FAULT_CODES:
+                    entry["local_fault"] += 1
     failed_sources = [
         name for name in SEARCH_SOURCES
         if stats[name]["consecutive_failures"] >= SEARCH_SOURCE_STREAK_THRESHOLD
@@ -671,7 +679,7 @@ def _update_search_window(state: dict, now: float) -> tuple[dict, list[dict]]:
     ]
     trend_stats = {
         name: {"ok": 0, "failed": 0, "last_error": None,
-               "anti_bot": 0, "parse_error": 0}
+               "anti_bot": 0, "parse_error": 0, "local_fault": 0}
         for name in SEARCH_SOURCES
     }
     for event in trend_events:
@@ -690,6 +698,8 @@ def _update_search_window(state: dict, now: float) -> tuple[dict, list[dict]]:
                     entry["anti_bot"] += 1
                 elif status in _SEARCH_PARSE_ERROR_CODES:
                     entry["parse_error"] += 1
+                elif status in _SEARCH_LOCAL_FAULT_CODES:
+                    entry["local_fault"] += 1
     trend_healthy_sources = [
         name for name in SEARCH_SOURCES if trend_stats[name]["ok"] > 0
     ]
@@ -752,11 +762,17 @@ def _update_search_window(state: dict, now: float) -> tuple[dict, list[dict]]:
     parse_error_sources = [
         name for name in SEARCH_SOURCES if stats[name]["parse_error"] > 0
     ]
+    local_fault_sources = [
+        name for name in SEARCH_SOURCES if stats[name]["local_fault"] > 0
+    ]
     trend_anti_bot_sources = [
         name for name in SEARCH_SOURCES if trend_stats[name]["anti_bot"] > 0
     ]
     trend_parse_error_sources = [
         name for name in SEARCH_SOURCES if trend_stats[name]["parse_error"] > 0
+    ]
+    trend_local_fault_sources = [
+        name for name in SEARCH_SOURCES if trend_stats[name]["local_fault"] > 0
     ]
     metrics = {
         "window_seconds": SEARCH_WINDOW_SECONDS,
@@ -766,6 +782,7 @@ def _update_search_window(state: dict, now: float) -> tuple[dict, list[dict]]:
         "failed_sources": failed_sources,
         "anti_bot_sources": anti_bot_sources,
         "parse_error_sources": parse_error_sources,
+        "local_fault_sources": local_fault_sources,
         "full_failures": full_failures,
         "full_failure_active": full_active,
         "alerted_sources": list(failed_sources),
@@ -783,6 +800,7 @@ def _update_search_window(state: dict, now: float) -> tuple[dict, list[dict]]:
         "trend_degraded_providers": trend_degraded_providers,
         "trend_anti_bot_sources": trend_anti_bot_sources,
         "trend_parse_error_sources": trend_parse_error_sources,
+        "trend_local_fault_sources": trend_local_fault_sources,
         "trend_single_source_dependency": single_source_dependency,
         "trend_single_provider_dependency": single_provider_dependency,
         "trend_single_stable_provider_dependency": (
