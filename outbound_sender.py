@@ -161,12 +161,18 @@ class OutboundSender:
         markdown: bool,
         quote_ref: str = "",
         track: bool = True,
+        allow_at_user: bool = False,
     ) -> None:
         """Send one text part. C2C/group/guild go through MessageToCreate
         so the daemon controls msg_seq; channel DMs have no seq concept
-        and use the SDK's generic request with the official /dms route."""
+        and use the SDK's generic request with the official /dms route.
+
+        ``allow_at_user`` is only for messages whose @ tag was built by
+        trusted daemon code (feedback fix notices); ordinary replies,
+        proactive payloads and user/model text never opt in."""
         self._require_online()
-        text = _sanitize_outbound(text)[:MAX_MESSAGE_LENGTH]
+        text = _sanitize_outbound(
+            text, allow_at_user=allow_at_user)[:MAX_MESSAGE_LENGTH]
         if scene == "dm":
             body = GuildMessageToCreate(
                 content=text,
@@ -190,7 +196,8 @@ class OutboundSender:
             else QQApiClient.next_msg_seq()
 
         async def _post(md: bool, body_text: str, quote: str = ""):
-            body_text = _sanitize_outbound(body_text)
+            body_text = _sanitize_outbound(
+                body_text, allow_at_user=allow_at_user)
             if quote and scene in ("c2c", "group"):
                 body: dict = {
                     "msg_type": 2 if md else 0,
@@ -483,6 +490,7 @@ class OutboundSender:
         reply_to: Optional[str],
         markdown: bool,
         quote_ref: str = "",
+        allow_at_user: bool = False,
     ) -> None:
         if part["kind"] == "card":
             await self._send_card_part(
@@ -525,6 +533,7 @@ class OutboundSender:
                 reply_to=reply_to,
                 markdown=markdown,
                 quote_ref=quote_ref,
+                allow_at_user=allow_at_user,
             )
 
     async def _send_wakeup_part(self, target: str, part: dict, *, markdown: bool) -> None:

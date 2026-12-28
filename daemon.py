@@ -687,6 +687,13 @@ DEFAULT_CONFIG: dict = {
     # Bearer token from env FEEDBACK_API_TOKEN; no token = API 403
     # even when enabled.  app.py reads this switch from config.json.
     "feedback_api_enabled": True,
+    # Fix notices (fb-21fbf194): when a Problem.md entry is marked
+    # done, briefly @ its original requester (private: DM); if the
+    # full target was not saved, broadcast once to all known chats.
+    # No secrets/raw openids in logs; state stays in 0600 files.
+    "feedback_notify_enabled": True,
+    "feedback_notify_interval_seconds": 30,
+    "feedback_notify_max_attempts": 3,
     # Stickers (send-only): send_sticker tool queues one cat
     # reaction image into the current reply.  Repo stickers/ seeds
     # merge with state/stickers/ owner-dropped images.  Per-chat
@@ -926,6 +933,7 @@ _BOOL_KEYS = ("typing", "group_full_messages", "actions_enabled",
               "decision_silence_streak_enabled",
               "timezone_tool_enabled",
               "feedback_tool_enabled", "feedback_api_enabled",
+              "feedback_notify_enabled",
               "sticker_tool_enabled", "markdown_reply_enabled",
               "usage_ledger_enabled", "message_merge_enabled",
               "voice_tool_enabled", "card_tool_enabled",
@@ -974,6 +982,7 @@ _INT_KEYS = (
     "moderation_threshold",
     "moderation_cooldown_minutes", "moderation_max_per_hour",
     "feedback_max_per_hour",
+    "feedback_notify_interval_seconds", "feedback_notify_max_attempts",
     "sticker_max_per_hour", "sticker_min_interval_s",
     "context_window_keep", "context_anchor_block",
     "usage_ledger_retention_days", "usage_cache_warn_rate",
@@ -5292,6 +5301,76 @@ class Bridge(OutboundSender):
                 interval = 3600
             await asyncio.sleep(interval)
 
+    async def _notify_completed_feedback(self) -> None:
+        """Send one brief notice for each newly-done feedback entry.
+
+        Must run in the bridge's event loop: outbound sends are async.
+        Targets stay private; logs carry only feedback id/mode/count.
+        """
+        if offline_safe_active():
+            return
+        now = time.time()
+        max_attempts = max(1, int(self.cfg.get(
+            "feedback_notify_max_attempts", 3)))
+        for entry in self.feedback.pending_feedback_notifications():
+            pid = str(entry.get("id") or "")
+            if not pid:
+                continue
+            attempt = self.feedback.claim_feedback_notification(pid, now)
+            if attempt is None:
+                continue
+            plan = self.feedback.notification_plan(entry)
+            recipients = plan["recipients"]
+            if not recipients:
+                # No known chat yet: wait for one instead of burning
+                # the attempt budget.
+                self.feedback.release_feedback_notification(pid)
+                continue
+            sent = 0
+            for scene, target in recipients:
+                try:
+                    await self._deliver_part(
+                        scene,
+                        target,
+                        {"kind": "text", "text": plan["text"]},
+                        reply_to=None,
+                        markdown=False,
+                        allow_at_user=bool(plan.get("allow_at_user")),
+                    )
+                    sent += 1
+                except Exception as exc:
+                    # Never log target ids or message text here.
+                    logger.warning(
+                        "feedback notice %s send failed (%s, %s)",
+                        pid, scene, type(exc).__name__)
+            if sent:
+                self.feedback.complete_feedback_notification(
+                    pid, plan["mode"], sent, now)
+                logger.info(
+                    "feedback notice %s sent (%s, %d chat(s))",
+                    pid, plan["mode"], sent)
+            else:
+                self.feedback.fail_feedback_notification(
+                    pid, now, max_attempts=max_attempts)
+                logger.warning(
+                    "feedback notice %s failed (%s, attempt %d/%d)",
+                    pid, plan["mode"], attempt, max_attempts)
+
+    async def feedback_notify_loop(self) -> None:
+        while True:
+            try:
+                interval = max(5, int(self.cfg.get(
+                    "feedback_notify_interval_seconds", 30)))
+                if self.cfg.get("feedback_notify_enabled", True):
+                    await self._notify_completed_feedback()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log_exception_summary(
+                    logger, "feedback notify loop failed", exc)
+                interval = 60
+            await asyncio.sleep(interval)
+
     async def reminder_loop(self) -> None:
         """Send due set_reminder messages proactively.
 
@@ -6247,6 +6326,7 @@ async def main(*, start_health=None) -> int:
         asyncio.create_task(bridge._warmup_judge()),
         asyncio.create_task(bridge.outbox_loop()),
         asyncio.create_task(bridge.proactive_loop()),
+        asyncio.create_task(bridge.feedback_notify_loop()),
         asyncio.create_task(bridge.reminder_loop()),
         asyncio.create_task(bridge.media_archive_loop()),
         asyncio.create_task(bridge.heartbeat_loop()),
