@@ -4550,6 +4550,93 @@ def test_feedback_notify(tmp):
           == [e2["id"]])
 
 
+def test_feedback_notify_batch_ratelimit(tmp):
+    from features import FeedbackStore
+    base = Path(tmp) / "feedback_notify_batch"
+    state = base / "state"
+    state.mkdir(parents=True)
+    store = FeedbackStore(state)
+    group = "GROUPOIDBATCH01"
+    users = ("USEROIDBATCH001", "USEROIDBATCH001", "USEROIDBATCH002")
+    ids = []
+    for index, (title, user) in enumerate(zip(
+            ("图片上传失败", "语音消息乱码", "卡片按钮失效"), users), 1):
+        status, entry = store.add(
+            "bug", title, "detail", "reason", scene="group",
+            group_openid=group, speaker_openid=user,
+            speaker_label="反馈人", max_per_hour=0)
+        check(f"batch fixture {index} recorded",
+              status == "recorded" and entry.get("id"))
+        ids.append(entry["id"])
+    store.ack(ids, "done")
+    pending = {x["id"]: x for x in store.pending_feedback_notifications()}
+    entries = [pending[pid] for pid in ids]
+    plans = [store.notification_plan(entry) for entry in entries]
+    single = store.combine_notice_plans(entries[:1], plans[:1])
+    check("single notice plan keeps original wording",
+          single == plans[0] and single is not plans[0])
+    combined = store.combine_notice_plans(entries, plans)
+    check("batch notice merges ids and keeps requester ats",
+          combined["mode"] == "direct"
+          and combined["recipients"] == [("group", group)]
+          and combined["allow_at_user"] is True
+          and all(pid in combined["text"] for pid in ids)
+          and combined["text"].count("<qqbot-at-user") == 2
+          and users[0] in combined["text"]
+          and users[2] in combined["text"]
+          and "「图片上传失败」等3个问题" in combined["text"]
+          and len(combined["text"]) < 180)
+    fallback = {"id": "fb-legacy99", "title": "旧问题"}
+    fallback_plan = {
+        "mode": "broadcast",
+        "recipients": [("group", group), ("c2c", users[0])],
+        "text": "之前反馈的「旧问题」已修好（fb-legacy99）",
+        "allow_at_user": False,
+    }
+    mixed = store.combine_notice_plans(
+        entries[:1] + [fallback], [plans[0], fallback_plan])
+    check("mixed batch uses broadcast wording and keeps trusted at",
+          mixed["mode"] == "broadcast"
+          and mixed["allow_at_user"] is True
+          and "反馈的「图片上传失败」等2个问题已修好（" in mixed["text"]
+          and ids[0] in mixed["text"] and "fb-legacy99" in mixed["text"]
+          and set(mixed["recipients"]) == {
+              ("group", group), ("c2c", users[0])})
+    t0 = 50000.0
+    check("chat notice budget starts empty",
+          store.chat_notice_allowed(
+              "group", group, now=t0, max_per_hour=2))
+    store.record_chat_notice("group", group, now=t0)
+    check("chat notice budget allows second",
+          store.chat_notice_allowed(
+              "group", group, now=t0 + 1, max_per_hour=2))
+    store.record_chat_notice("group", group, now=t0 + 1)
+    check("chat notice budget blocks over hourly cap",
+          not store.chat_notice_allowed(
+              "group", group, now=t0 + 2, max_per_hour=2)
+          and store.chat_notice_allowed(
+              "group", group, now=t0 + 2, max_per_hour=0))
+    check("chat notice budget is per conversation",
+          store.chat_notice_allowed(
+              "c2c", "OTHERUSERCHAT01", now=t0 + 2, max_per_hour=2))
+    check("over cap keeps pending feedback ids",
+          all(x["id"] in ids
+              for x in store.pending_feedback_notifications()))
+    raw = store.notify_path.read_text(encoding="utf-8")
+    check("chat rate state stores only digest keys",
+          "chat_sends" in json.loads(raw)
+          and group not in raw
+          and users[0] not in raw and users[2] not in raw)
+    check("chat notice budget recovers after window",
+          store.chat_notice_allowed(
+              "group", group, now=t0 + 3601, max_per_hour=2))
+    store.record_chat_notice("group", group, now=t0 + 3601)
+    state_now = json.loads(store.notify_path.read_text(encoding="utf-8"))
+    digest = FeedbackStore._notice_chat_digest("group", group)
+    check("record prunes expired chat timestamps",
+          state_now["chat_sends"][digest] == [t0 + 3601])
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         test_memory(tmp)
@@ -4561,6 +4648,7 @@ def main():
         test_feedback(tmp)
         test_problem_md_feedback(tmp)
         test_feedback_notify(tmp)
+        test_feedback_notify_batch_ratelimit(tmp)
         test_feedback_concurrency(tmp)
         test_log_redaction(tmp)
         test_stickers(tmp)

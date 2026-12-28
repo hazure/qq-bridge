@@ -123,6 +123,8 @@
   "feedback_notify_enabled": true,
   "feedback_notify_interval_seconds": 30,
   "feedback_notify_max_attempts": 3,
+  "feedback_notify_max_per_message": 3,
+  "feedback_notify_max_chat_per_hour": 3,
   "sticker_tool_enabled": true,
   "sticker_max_per_hour": 6,
   "sticker_min_interval_s": 120,

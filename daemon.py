@@ -694,6 +694,10 @@ DEFAULT_CONFIG: dict = {
     "feedback_notify_enabled": True,
     "feedback_notify_interval_seconds": 30,
     "feedback_notify_max_attempts": 3,
+    # Merge notices per chat into one short message, and cap sends per
+    # chat per hour; state keys are hashed chat digests only.
+    "feedback_notify_max_per_message": 3,
+    "feedback_notify_max_chat_per_hour": 3,
     # Stickers (send-only): send_sticker tool queues one cat
     # reaction image into the current reply.  Repo stickers/ seeds
     # merge with state/stickers/ owner-dropped images.  Per-chat
@@ -983,6 +987,7 @@ _INT_KEYS = (
     "moderation_cooldown_minutes", "moderation_max_per_hour",
     "feedback_max_per_hour",
     "feedback_notify_interval_seconds", "feedback_notify_max_attempts",
+    "feedback_notify_max_per_message", "feedback_notify_max_chat_per_hour",
     "sticker_max_per_hour", "sticker_min_interval_s",
     "context_window_keep", "context_anchor_block",
     "usage_ledger_retention_days", "usage_cache_warn_rate",
@@ -5301,60 +5306,117 @@ class Bridge(OutboundSender):
                 interval = 3600
             await asyncio.sleep(interval)
 
-    async def _notify_completed_feedback(self) -> None:
-        """Send one brief notice for each newly-done feedback entry.
+    async def _notify_completed_feedback(
+            self, now: Optional[float] = None) -> None:
+        """Batch newly-done feedback notices per chat with hourly caps.
 
         Must run in the bridge's event loop: outbound sends are async.
         Targets stay private; logs carry only feedback id/mode/count.
         """
         if offline_safe_active():
             return
-        now = time.time()
+        now = time.time() if now is None else float(now)
         max_attempts = max(1, int(self.cfg.get(
             "feedback_notify_max_attempts", 3)))
+        max_per_message = max(1, int(self.cfg.get(
+            "feedback_notify_max_per_message", 3)))
+        max_chat_per_hour = max(0, int(self.cfg.get(
+            "feedback_notify_max_chat_per_hour", 3)))
+        plans_by_pid: dict = {}
+        entries_by_pid: dict = {}
+        ordered_pids: list = []
         for entry in self.feedback.pending_feedback_notifications():
             pid = str(entry.get("id") or "")
-            if not pid:
-                continue
-            attempt = self.feedback.claim_feedback_notification(pid, now)
-            if attempt is None:
+            if not pid or pid in plans_by_pid:
                 continue
             plan = self.feedback.notification_plan(entry)
-            recipients = plan["recipients"]
+            recipients = plan.get("recipients") or []
             if not recipients:
                 # No known chat yet: wait for one instead of burning
-                # the attempt budget.
-                self.feedback.release_feedback_notification(pid)
+                # the attempt budget (claim/release keeps legacy tests).
+                attempt = self.feedback.claim_feedback_notification(pid, now)
+                if attempt is not None:
+                    self.feedback.release_feedback_notification(pid)
                 continue
-            sent = 0
-            for scene, target in recipients:
-                try:
-                    await self._deliver_part(
-                        scene,
-                        target,
-                        {"kind": "text", "text": plan["text"]},
-                        reply_to=None,
-                        markdown=False,
-                        allow_at_user=bool(plan.get("allow_at_user")),
-                    )
-                    sent += 1
-                except Exception as exc:
-                    # Never log target ids or message text here.
-                    logger.warning(
-                        "feedback notice %s send failed (%s, %s)",
-                        pid, scene, type(exc).__name__)
-            if sent:
+            plans_by_pid[pid] = plan
+            entries_by_pid[pid] = entry
+            ordered_pids.append(pid)
+        if not ordered_pids:
+            return
+        buckets: dict = {}
+        allowed: dict = {}
+        for pid in ordered_pids:
+            for recipient in plans_by_pid[pid].get("recipients") or []:
+                scene, target = recipient
+                key = (scene, target)
+                if key not in allowed:
+                    if max_chat_per_hour > 0:
+                        allowed[key] = bool(
+                            self.feedback.chat_notice_allowed(
+                                scene, target, now=now,
+                                max_per_hour=max_chat_per_hour))
+                    else:
+                        allowed[key] = True
+                if not allowed[key]:
+                    continue
+                bucket = buckets.setdefault(key, [])
+                if pid in bucket or len(bucket) >= max_per_message:
+                    continue
+                bucket.append(pid)
+        selected = {pid for bucket in buckets.values() for pid in bucket}
+        claimed: dict = {}
+        for pid in ordered_pids:
+            if pid not in selected:
+                continue
+            attempt = self.feedback.claim_feedback_notification(pid, now)
+            if attempt is not None:
+                claimed[pid] = attempt
+        for key in list(buckets):
+            buckets[key] = [pid for pid in buckets[key] if pid in claimed]
+            if not buckets[key]:
+                del buckets[key]
+        sent_counts = {pid: 0 for pid in claimed}
+        modes = {pid: str(plans_by_pid[pid].get("mode") or "")
+                 for pid in claimed}
+        for (scene, target), pids in buckets.items():
+            batch_entries = [entries_by_pid[pid] for pid in pids]
+            batch_plans = [plans_by_pid[pid] for pid in pids]
+            if len(batch_plans) == 1:
+                combined = dict(batch_plans[0])
+            else:
+                combined = self.feedback.combine_notice_plans(
+                    batch_entries, batch_plans)
+            try:
+                await self._deliver_part(
+                    scene,
+                    target,
+                    {"kind": "text", "text": combined["text"]},
+                    reply_to=None,
+                    markdown=False,
+                    allow_at_user=bool(combined.get("allow_at_user")),
+                )
+            except Exception as exc:
+                # Never log target ids or message text here.
+                logger.warning(
+                    "feedback notice %s send failed (%s, %s)",
+                    ",".join(pids), scene, type(exc).__name__)
+                continue
+            self.feedback.record_chat_notice(scene, target, now=now)
+            for pid in pids:
+                sent_counts[pid] += 1
+        for pid, attempt in claimed.items():
+            if sent_counts[pid]:
                 self.feedback.complete_feedback_notification(
-                    pid, plan["mode"], sent, now)
+                    pid, modes[pid], sent_counts[pid], now)
                 logger.info(
                     "feedback notice %s sent (%s, %d chat(s))",
-                    pid, plan["mode"], sent)
+                    pid, modes[pid], sent_counts[pid])
             else:
                 self.feedback.fail_feedback_notification(
                     pid, now, max_attempts=max_attempts)
                 logger.warning(
                     "feedback notice %s failed (%s, attempt %d/%d)",
-                    pid, plan["mode"], attempt, max_attempts)
+                    pid, modes[pid], attempt, max_attempts)
 
     async def feedback_notify_loop(self) -> None:
         while True:

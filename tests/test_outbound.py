@@ -196,6 +196,134 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
             'secret-group' in line or 'u1' in line
             for line in captured.output))
 
+    async def test_feedback_notice_batches_same_chat(self):
+        from features import FeedbackStore
+        store = self.b.feedback = FeedbackStore(daemon.STATE)
+        group = "GROUPOIDTEST001"
+        users = ("USEROIDTEST0001", "USEROIDTEST0001", "USEROIDTEST0002")
+        ids = []
+        for title, user in zip(
+                ("图片上传失败", "语音消息乱码", "卡片按钮失效"), users):
+            status, entry = store.add(
+                "bug", title, "detail", "reason", scene="group",
+                group_openid=group, speaker_openid=user,
+                speaker_label="反馈人", max_per_hour=0)
+            self.assertEqual(status, "recorded")
+            ids.append(entry["id"])
+        store.ack(ids, "done")
+        await self.b._notify_completed_feedback(now=1000.0)
+        self.assertEqual(self.b.api.post_group_message.await_count, 1)
+        sent = self.b.api.post_group_message.call_args.args[1].content
+        self.assertTrue(all(pid in sent for pid in ids))
+        self.assertEqual(sent.count("<qqbot-at-user"), 2)
+        self.assertIn(users[0], sent)
+        self.assertIn(users[2], sent)
+        self.assertIn("等3个问题", sent)
+        self.assertLess(len(sent), 200)
+        self.assertEqual(store.pending_feedback_notifications(), [])
+        raw = (daemon.STATE / "feedback_notify.json").read_text(
+            encoding="utf-8")
+        state = json.loads(raw)
+        self.assertTrue(all(pid in state["notified"] for pid in ids))
+        self.assertNotIn(group, raw)
+        self.assertNotIn(users[0], raw)
+        self.assertNotIn(users[2], raw)
+
+    async def test_feedback_notice_batch_cap_defers_extra(self):
+        from features import FeedbackStore
+        store = self.b.feedback = FeedbackStore(daemon.STATE)
+        self.b.cfg["feedback_notify_max_per_message"] = 3
+        group = "GROUPOIDCAP0001"
+        ids = []
+        for title in ("图片上传失败", "语音消息乱码", "卡片按钮失效",
+                      "夜间提醒延迟"):
+            status, entry = store.add(
+                "bug", title, "detail", "reason",
+                scene="group", group_openid=group,
+                speaker_openid="USEROIDCAP0001",
+                speaker_label="反馈人", max_per_hour=0)
+            self.assertEqual(status, "recorded")
+            ids.append(entry["id"])
+        store.ack(ids, "done")
+        await self.b._notify_completed_feedback(now=2000.0)
+        self.assertEqual(self.b.api.post_group_message.await_count, 1)
+        first = self.b.api.post_group_message.call_args.args[1].content
+        self.assertTrue(all(pid in first for pid in ids[:3]))
+        self.assertNotIn(ids[3], first)
+        self.assertEqual(
+            [x["id"] for x in store.pending_feedback_notifications()],
+            [ids[3]])
+        await self.b._notify_completed_feedback(now=2001.0)
+        self.assertEqual(self.b.api.post_group_message.await_count, 2)
+        second = self.b.api.post_group_message.call_args.args[1].content
+        self.assertIn(ids[3], second)
+        self.assertEqual(store.pending_feedback_notifications(), [])
+
+    async def test_feedback_notice_chat_hourly_limit_defers(self):
+        from features import FeedbackStore
+        store = self.b.feedback = FeedbackStore(daemon.STATE)
+        self.b.cfg["feedback_notify_max_per_message"] = 1
+        self.b.cfg["feedback_notify_max_chat_per_hour"] = 2
+        group = "GROUPOIDLIMIT01"
+        ids = []
+        for title in ("图片上传失败", "语音消息乱码", "卡片按钮失效",
+                      "夜间提醒延迟"):
+            status, entry = store.add(
+                "bug", title, "detail", "reason",
+                scene="group", group_openid=group,
+                speaker_openid="USEROIDLIMIT01",
+                speaker_label="反馈人", max_per_hour=0)
+            self.assertEqual(status, "recorded")
+            ids.append(entry["id"])
+        store.ack(ids, "done")
+        await self.b._notify_completed_feedback(now=3000.0)
+        await self.b._notify_completed_feedback(now=3010.0)
+        self.assertEqual(self.b.api.post_group_message.await_count, 2)
+        await self.b._notify_completed_feedback(now=3020.0)
+        self.assertEqual(self.b.api.post_group_message.await_count, 2)
+        self.assertEqual(
+            [x["id"] for x in store.pending_feedback_notifications()],
+            ids[2:])
+        state = json.loads((daemon.STATE / "feedback_notify.json").read_text(
+            encoding="utf-8"))
+        self.assertNotIn(ids[2], state["attempts"])
+        self.assertNotIn(ids[3], state["attempts"])
+        self.assertNotIn(group, json.dumps(state))
+        await self.b._notify_completed_feedback(now=3000.0 + 3601.0)
+        self.assertEqual(self.b.api.post_group_message.await_count, 3)
+        recovered = self.b.api.post_group_message.call_args.args[1].content
+        self.assertIn(ids[2], recovered)
+        self.assertEqual(
+            [x["id"] for x in store.pending_feedback_notifications()],
+            [ids[3]])
+
+    async def test_feedback_notice_broadcast_fallback_real(self):
+        from features import FeedbackStore
+        (daemon.STATE / "identities.json").write_text(json.dumps({
+            "g:GROUPFALLBACK01:MEMBER": "group member",
+            "c:USERFALLBACK01": "private user",
+        }), encoding="utf-8")
+        store = self.b.feedback = FeedbackStore(daemon.STATE)
+        with (self.root / "Problem.md").open("a", encoding="utf-8") as fh:
+            fh.write(
+                "\n### [x] fb-legacy77 — [P2][bug] 找不到人的旧问题\n"
+                "- 状态: done\n")
+        await self.b._notify_completed_feedback(now=4000.0)
+        self.assertEqual(self.b.api.post_group_message.await_count, 1)
+        self.assertEqual(self.b.api.post_c2c_message.await_count, 1)
+        for call in (self.b.api.post_group_message,
+                     self.b.api.post_c2c_message):
+            sent = call.call_args.args[1].content
+            self.assertIn("fb-legacy77", sent)
+            self.assertNotIn("qqbot-at-user", sent)
+        self.assertEqual(store.pending_feedback_notifications(), [])
+        state = json.loads((daemon.STATE / "feedback_notify.json").read_text(
+            encoding="utf-8"))
+        self.assertEqual(
+            state["notified"]["fb-legacy77"]["recipients"], 2)
+        self.assertEqual(state["notified"]["fb-legacy77"]["mode"],
+                         "broadcast")
+
     async def test_reminder(self):
         self.b.reminders = Mock()
         self.b.reminders.claim_due.return_value = ([dict(id='r',chat_id='g',content='due'+TAG)],[])

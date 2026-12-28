@@ -4958,6 +4958,7 @@ class FeedbackStore:
     _PROBLEM_ENTRY_RE = re.compile(
         r"^### \[[ xX]\] (fb-[0-9A-Za-z]+)\b([^\n]*)\n(.*?)(?=^### |\Z)",
         re.M | re.S)
+    _CHAT_NOTICE_HISTORY_CAP = 64
 
     def __init__(self, state_dir: Path, problem_path: Optional[Path] = None) -> None:
         self.state_dir = Path(state_dir)
@@ -5192,6 +5193,8 @@ class FeedbackStore:
             state["notified"] = {}
         if not isinstance(state.get("attempts"), dict):
             state["attempts"] = {}
+        if not isinstance(state.get("chat_sends"), dict):
+            state["chat_sends"] = {}
         return state
 
     def _ensure_notify_state(self) -> None:
@@ -5201,7 +5204,7 @@ class FeedbackStore:
             if self.notify_path.exists():
                 return
             now = time.time()
-            state = {"notified": {}, "attempts": {}}
+            state = {"notified": {}, "attempts": {}, "chat_sends": {}}
             for entry in self.completed_feedback():
                 state["notified"][entry["id"]] = {
                     "at": datetime.fromtimestamp(
@@ -5313,6 +5316,138 @@ class FeedbackStore:
             "text": text,
             "allow_at_user": False,
         }
+
+    @staticmethod
+    def combine_notice_plans(entries: list, plans: list) -> dict:
+        """Merge several fix notices going to one chat into one message."""
+        if not plans:
+            return {}
+        if len(plans) == 1:
+            return dict(plans[0])
+        tags: list = []
+        seen_tags = set()
+        recipients: list = []
+        seen_recipients = set()
+        for plan in plans:
+            if plan.get("allow_at_user"):
+                for tag_id in re.findall(
+                        r'<qqbot-at-user id="([A-Za-z0-9_.:-]{1,64})" />',
+                        str(plan.get("text") or "")):
+                    if tag_id not in seen_tags:
+                        seen_tags.add(tag_id)
+                        tags.append(f'<qqbot-at-user id="{tag_id}" />')
+            for rec in plan.get("recipients") or []:
+                if not isinstance(rec, (list, tuple)) or len(rec) < 2:
+                    continue
+                key = (str(rec[0]), str(rec[1]))
+                if key not in seen_recipients:
+                    seen_recipients.add(key)
+                    recipients.append(key)
+        pids: list = []
+        seen_pids = set()
+        title = ""
+        for entry in entries or []:
+            entry = entry or {}
+            pid = str(entry.get("id") or "")
+            if pid and pid not in seen_pids:
+                seen_pids.add(pid)
+                pids.append(pid)
+            if not title:
+                title = FeedbackStore._notice_title(entry.get("title"))
+        modes = [str(p.get("mode") or "") for p in plans]
+        all_direct = all(m == "direct" for m in modes)
+        if all_direct:
+            lead = "你反馈的"
+        elif all(m == "broadcast" for m in modes):
+            lead = "之前反馈的"
+        else:
+            lead = "反馈的"
+        count = len(plans)
+        label = (f"「{title}」等{count}个问题" if title
+                 else f"{count}个问题")
+        pid_text = "、".join(pids) if pids else f"{count}个问题"
+        text = f"{lead}{label}已修好（{pid_text}）"
+        if tags:
+            text = "".join(tags) + " " + text
+        return {
+            "mode": "direct" if all_direct else "broadcast",
+            "recipients": recipients,
+            "text": text,
+            "allow_at_user": bool(tags),
+        }
+
+    @staticmethod
+    def _notice_chat_digest(scene: str, target: str) -> str:
+        scene = str(scene or "").strip()
+        target = str(target or "").strip()
+        if not scene or not target:
+            return ""
+        raw = f"feedback-notice\0{scene}\0{target}".encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()[:16]
+
+    def chat_notice_allowed(
+            self, scene: str, target: str, now: Optional[float] = None,
+            max_per_hour: int = 3,
+            window_seconds: float = 3600.0) -> bool:
+        """True while this chat still has hourly notice budget.
+
+        Stores only a short digest of the chat target, never raw ids.
+        """
+        try:
+            limit = int(max_per_hour)
+        except (TypeError, ValueError):
+            limit = 3
+        if limit <= 0:
+            return True
+        digest = self._notice_chat_digest(scene, target)
+        if not digest:
+            return True
+        now = time.time() if now is None else float(now)
+        cutoff = now - max(1.0, float(window_seconds))
+        stamps = self._load_notify_state()["chat_sends"].get(digest)
+        if not isinstance(stamps, list):
+            return True
+        recent = 0
+        for ts in stamps:
+            try:
+                value = float(ts)
+            except (TypeError, ValueError):
+                continue
+            if value > cutoff:
+                recent += 1
+        return recent < limit
+
+    def record_chat_notice(
+            self, scene: str, target: str, now: Optional[float] = None,
+            window_seconds: float = 3600.0) -> None:
+        """Record one notice send for a chat using only a digest key."""
+        digest = self._notice_chat_digest(scene, target)
+        if not digest:
+            return
+        now = time.time() if now is None else float(now)
+        cutoff = now - max(1.0, float(window_seconds))
+        with _state_lock(self.notify_path):
+            state = self._load_notify_state()
+            sends = state["chat_sends"]
+            cleaned: dict = {}
+            for key, values in sends.items():
+                if not isinstance(key, str) or not isinstance(values, list):
+                    continue
+                kept = []
+                for ts in values:
+                    try:
+                        value = float(ts)
+                    except (TypeError, ValueError):
+                        continue
+                    if value > cutoff:
+                        kept.append(value)
+                if kept:
+                    cleaned[key] = kept[-self._CHAT_NOTICE_HISTORY_CAP:]
+            bucket = cleaned.setdefault(digest, [])
+            bucket.append(now)
+            cleaned[digest] = bucket[-self._CHAT_NOTICE_HISTORY_CAP:]
+            state["chat_sends"] = cleaned
+            _write_json_atomic(self.notify_path, state)
 
     def pending_feedback_notifications(self) -> list:
         notified = self._load_notify_state()["notified"]
