@@ -888,25 +888,79 @@ class TestSDKLogRedaction(unittest.TestCase):
         path = f"/v2/groups/{self.GROUP}/members/{self.MEMBER}"
         for expected_text in (
                 f"API GET {path} failed: status=403 trace_id=-",
-                f"API GET {path} error [403] 11253 permission denied"):
+                f"API GET {path} error [403] 11253 permission denied",
+                f"API GET {path} failed: [400] invalid member"):
             outside = self._record(expected_text)
-            flt.filter(outside)
+            self.assertTrue(flt.filter(outside))
             self.assertEqual(outside.levelno, logging.ERROR)
             self.assertNotIn(self.GROUP, outside.getMessage())
             with daemon._sdk_quiet_expected():
                 inside = self._record(expected_text)
-                flt.filter(inside)
+                self.assertFalse(flt.filter(inside))
             self.assertEqual(inside.levelno, logging.DEBUG)
             self.assertEqual(inside.levelname, "DEBUG")
             self.assertNotIn(self.GROUP, inside.getMessage())
             self.assertNotIn(self.MEMBER, inside.getMessage())
-        with daemon._sdk_quiet_expected():
-            unexpected = self._record(
-                f"API POST {path} failed: status=500 trace_id=-")
-            flt.filter(unexpected)
-        self.assertEqual(unexpected.levelno, logging.ERROR)
-        self.assertIn("status=500", unexpected.getMessage())
-        self.assertNotIn(self.GROUP, unexpected.getMessage())
+            self.assertIsNone(inside.exc_info)
+            self.assertIsNone(inside.exc_text)
+        for unexpected_status in ("500", "401"):
+            with daemon._sdk_quiet_expected():
+                unexpected = self._record(
+                    f"API POST {path} failed: status={unexpected_status} "
+                    f"trace_id=-")
+                self.assertTrue(flt.filter(unexpected))
+            self.assertEqual(unexpected.levelno, logging.ERROR)
+            self.assertIn(
+                f"status={unexpected_status}", unexpected.getMessage())
+            self.assertNotIn(self.GROUP, unexpected.getMessage())
+
+    def test_quiet_expected_traceback_suppressed_but_server_error_emitted(self):
+        stream = io.StringIO()
+        handler = logging.StreamHandler(stream)
+        handler.setLevel(logging.INFO)
+        handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+        handler.addFilter(daemon._SDKLogRedactionFilter())
+        debug_handler = logging.StreamHandler(stream)
+        debug_handler.setLevel(logging.DEBUG)
+        debug_handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+        debug_handler.addFilter(daemon._SDKLogRedactionFilter())
+        sdk_logger = logging.getLogger("qqbot_agent_sdk.api_client")
+        old_handlers = sdk_logger.handlers[:]
+        old_level = sdk_logger.level
+        old_propagate = sdk_logger.propagate
+        sdk_logger.handlers = [handler, debug_handler]
+        sdk_logger.setLevel(logging.DEBUG)
+        sdk_logger.propagate = False
+        try:
+            for detail in ("status=403", "[400] invalid member"):
+                with daemon._sdk_quiet_expected():
+                    try:
+                        raise RuntimeError(
+                            f"API GET /v2/groups/{self.GROUP}/members/"
+                            f"{self.MEMBER} failed: {detail} "
+                            f"token={self.TOKEN}")
+                    except RuntimeError:
+                        sdk_logger.exception("[bot] API GET failed")
+                self.assertEqual(stream.getvalue(), "")
+
+            with daemon._sdk_quiet_expected():
+                try:
+                    raise RuntimeError(
+                        f"API POST /v2/groups/{self.GROUP} failed: "
+                        f"status=500 token={self.TOKEN}")
+                except RuntimeError:
+                    sdk_logger.exception("[bot] API POST failed")
+            out = stream.getvalue()
+            self.assertIn("ERROR", out)
+            self.assertIn("Traceback (most recent call last)", out)
+            self.assertIn("status=500", out)
+            for leaked in (
+                    self.GROUP, self.MEMBER, self.TOKEN, "SECRET-"):
+                self.assertNotIn(leaked, out)
+        finally:
+            sdk_logger.handlers = old_handlers
+            sdk_logger.setLevel(old_level)
+            sdk_logger.propagate = old_propagate
 
     def test_probe_paths_enter_quiet_context(self):
         group = self.GROUP

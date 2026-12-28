@@ -284,8 +284,8 @@ _SDK_PAYLOAD_PATTERNS = (
      r"\1{value_redacted}\2"),
 )
 _SDK_QUIET_EXPECTED_RE = re.compile(
-    r"status=403\b|\[403\]|\b11253\b|permission denied|"
-    r"无接口访问权限|\bForbidden\b", re.IGNORECASE)
+    r"status=(?:400|403|404)\b|\[(?:400|403|404)\]|\b11253\b|"
+    r"permission denied|无接口访问权限|\bForbidden\b", re.IGNORECASE)
 
 # Process-local, fixed-schema observability counters for best-effort
 # permission probes. Only bounded integer counts leave the process; no
@@ -372,7 +372,7 @@ class _SDKLogRedactionFilter(logging.Filter):
                 _SDK_LOGGER_PREFIX + "."):
             return True
         if getattr(record, "_qq_sdk_log_redacted", False):
-            return True
+            return not getattr(record, "_qq_sdk_log_drop", False)
         try:
             raw = record.getMessage()
             safe = _redact_sdk_log_text(raw)
@@ -387,8 +387,19 @@ class _SDKLogRedactionFilter(logging.Filter):
             if (_SDK_QUIET_EXPECTED.get()
                     and record.levelno >= logging.WARNING
                     and _SDK_QUIET_EXPECTED_RE.search(combined)):
+                # Handler level checks run before filters, so an emitted
+                # record keeps its original routing even after downgrading.
+                # Drop expected probe failures entirely to keep their
+                # traceback out of logs and avoid false guardian alerts.
                 record.levelno = logging.DEBUG
                 record.levelname = "DEBUG"
+                record.msg = safe
+                record.args = ()
+                record.exc_info = None
+                record.exc_text = None
+                record._qq_sdk_log_redacted = True
+                record._qq_sdk_log_drop = True
+                return False
             if safe != raw:
                 record.msg = safe
                 record.args = ()
