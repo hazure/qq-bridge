@@ -162,9 +162,10 @@ class WebSearchResilience(unittest.TestCase):
     @staticmethod
     def source_for(url):
         for name, marker in (
-                ('moegirl', 'moegirl'), ('wikipedia', 'wikipedia'),
-                ('cnbing', 'cn.bing'), ('baidu', 'baidu'),
-                ('sogou', 'sogou'), ('duckduckgo', 'duckduckgo')):
+                ('bing_rss', 'format=rss'), ('moegirl', 'moegirl'),
+                ('wikipedia', 'wikipedia'), ('cnbing', 'cn.bing'),
+                ('baidu', 'baidu'), ('sogou', 'sogou'),
+                ('duckduckgo', 'duckduckgo')):
             if marker in url:
                 return name
         return 'unknown'
@@ -224,6 +225,15 @@ class WebSearchResilience(unittest.TestCase):
                     'https://evil.baidu.com/', allowed_hosts=['baidu.com'],
                     allow_proxy_fake_ip=True,
                     fake_host_grants=['evil.baidu.com'])
+            # Bing search-source hosts are exact-match only under Fake-IP
+            # and never widen to sibling subdomains.
+            with self.assertRaisesRegex(features.FetchError,
+                                        'fake_ip_denied'):
+                features._raw_fetch(
+                    'https://evil.bing.com/',
+                    allowed_hosts=['bing.com'],
+                    allow_proxy_fake_ip=True,
+                    fake_host_grants=['evil.bing.com'])
             # web_fetch exact-match semantics remain unchanged.
             with self.assertRaisesRegex(features.FetchError,
                                         'fake_ip_denied'):
@@ -263,8 +273,8 @@ class WebSearchResilience(unittest.TestCase):
             out = features.web_search('测试', fetcher=fetch, retries=1)
         self.assertIn('测试条目', out)
         self.assertEqual(set(counts), {
-            'moegirl', 'wikipedia', 'cnbing', 'baidu', 'sogou',
-            'duckduckgo'})
+            'moegirl', 'wikipedia', 'cnbing', 'bing_rss', 'baidu',
+            'sogou', 'duckduckgo'})
         self.assertEqual(set(counts.values()), {2})
         combined = '\n'.join(logs.output)
         self.assertIn('web_search sources=', combined)
@@ -272,6 +282,101 @@ class WebSearchResilience(unittest.TestCase):
         self.assertIn("'moegirl': 'timeout'", combined)
         self.assertNotIn('RAW_SECRET_EXC', combined)
         self.assertNotIn('bad.example', combined)
+        self.assertNotIn('web_search failed', combined)
+
+    def test_bing_rss_parser_and_baidu_new_layout(self):
+        rss = (
+            '<?xml version="1.0"?><rss><channel>'
+            '<item><title><![CDATA[Python 官方教程]]></title>'
+            '<link>https://docs.python.org/3/tutorial/</link>'
+            '<description><![CDATA[<b>Python</b> 入门 &amp; 指南]]>'
+            '</description></item>'
+            '<item><title>Example &amp; Docs</title>'
+            '<link>https://example.com/a?x=1&amp;y=2</link>'
+            '<description>Plain desc</description></item>'
+            '<item><title>Bad</title><link>javascript:alert(1)</link>'
+            '<description>skip</description></item>'
+            '<item><title>Broken</title></channel></rss>'
+        )
+        res = features.parse_rss_results(rss, 'bing_rss')
+        self.assertEqual(len(res), 2)
+        self.assertEqual(res[0]['title'], 'Python 官方教程')
+        self.assertEqual(res[0]['url'],
+                         'https://docs.python.org/3/tutorial/')
+        self.assertEqual(res[0]['snippet'], 'Python 入门 & 指南')
+        self.assertEqual(res[0]['source'], 'bing_rss')
+        self.assertEqual(res[1]['url'],
+                         'https://example.com/a?x=1&y=2')
+        self.assertEqual(
+            features.parse_rss_results('<rss></rss>', 'bing_rss'), [])
+        self.assertEqual(
+            features.parse_rss_results('<item><title>no', 'bing_rss'), [])
+
+        new_baidu = (
+            '<div class="result c-container xpath-log new-pmd" srcid="1599" '
+            'id="3" tpl="www_index" '
+            'mu="https://docs.python.org/3/tutorial/">'
+            '<div class="cosc-card"><div class="title-box">'
+            '<h3 class="cosc-title cos-link t">'
+            '<a class="cosc-title-a" '
+            'href="http://www.baidu.com/link?url=abc">'
+            '<span>Python 官方教程</span></a></h3></div>'
+            '<div data-module="abstract" class="content-gap">'
+            '<div class="cos-line-clamp-2">'
+            '<span class="summary-text_15QGa">Python <em>入门</em> 文档</span>'
+            '</div></div></div></div>'
+        )
+        res = features.parse_search_results(new_baidu, 'baidu')
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0]['url'],
+                         'https://docs.python.org/3/tutorial/')
+        self.assertEqual(res[0]['title'], 'Python 官方教程')
+        self.assertEqual(res[0]['snippet'], 'Python 入门 文档')
+        self.assertEqual(res[0]['source'], 'baidu')
+        fallback = new_baidu.replace(
+            ' mu="https://docs.python.org/3/tutorial/"', '')
+        res = features.parse_search_results(fallback, 'baidu')
+        self.assertEqual(res[0]['url'],
+                         'http://www.baidu.com/link?url=abc')
+        legacy = (
+            '<h3 class="t"><a href="https://www.baidu.com/link?url=x">'
+            '旧版条目</a></h3>'
+            '<span class="c-abstract">旧版摘要</span>'
+        )
+        res = features.parse_search_results(legacy, 'baidu')
+        self.assertEqual(res[0]['title'], '旧版条目')
+        self.assertEqual(res[0]['snippet'], '旧版摘要')
+
+    def test_bing_rss_and_baidu_new_layout_partial_success(self):
+        rss = (
+            '<rss><channel><item><title>检索测试 RSS</title>'
+            '<link>https://example.com/rss-result</link>'
+            '<description>RSS 摘要</description></item></channel></rss>'
+        )
+        baidu_html = (
+            '<div class="result c-container new-pmd" '
+            'mu="https://example.com/baidu-result">'
+            '<h3 class="cosc-title">'
+            '<a href="http://www.baidu.com/link?url=z">检索测试 百度</a></h3>'
+            '<span class="summary-text_abc">百度摘要</span></div>'
+        )
+
+        def fetch(url):
+            name = self.source_for(url)
+            if name == 'bing_rss':
+                return rss
+            if name == 'baidu':
+                return baidu_html
+            raise features.FetchError('connection_failed')
+
+        with self.assertLogs(features.logger, 'INFO') as logs:
+            out = features.web_search('检索测试', fetcher=fetch, retries=1)
+        self.assertIn('[bing_rss] 检索测试 RSS', out)
+        self.assertIn('[baidu] 检索测试 百度', out)
+        combined = '\n'.join(logs.output)
+        self.assertIn("'bing_rss': 1", combined)
+        self.assertIn("'baidu': 1", combined)
+        self.assertIn("'cnbing': 'connection_failed'", combined)
         self.assertNotIn('web_search failed', combined)
 
     def test_all_sources_failed_is_redacted(self):
@@ -283,7 +388,7 @@ class WebSearchResilience(unittest.TestCase):
                 self.assertLogs(features.logger, 'WARNING') as logs:
             out = features.run_web_tool(
                 'web_search', {'query': 'QUERYSECRET'}, cfg)
-        self.assertEqual(raw.call_count, 12)
+        self.assertEqual(raw.call_count, 14)
         self.assertIn('工具调用失败', out)
         self.assertIn('未知错误', out)
         self.assertIn('other', out)
@@ -355,11 +460,13 @@ class WebSearchResilience(unittest.TestCase):
 
     def test_per_attempt_timeout_shrinks_within_budget(self):
         seen = []
+        seen_caps = []
         lock = threading.Lock()
 
         def raw(url, timeout=15, **kwargs):
             with lock:
                 seen.append(timeout)
+                seen_caps.append(kwargs.get('max_bytes'))
             time.sleep(0.03)
             raise TimeoutError('slow')
 
@@ -374,6 +481,8 @@ class WebSearchResilience(unittest.TestCase):
         self.assertGreaterEqual(len(seen), 2)
         self.assertTrue(all(t <= 0.201 for t in seen))
         self.assertGreater(seen[0], seen[-1])
+        self.assertEqual(set(seen_caps), {features.SEARCH_FETCH_MAX_BYTES})
+        self.assertGreaterEqual(features.SEARCH_FETCH_MAX_BYTES, 1_000_000)
 
     def test_tool_passes_configured_lookup_budgets(self):
         cfg = self.search_cfg(
@@ -409,8 +518,8 @@ class WebSearchResilience(unittest.TestCase):
             with self.assertRaises(features.FetchError) as caught:
                 features.web_search('emptyquery', fetcher=fetch, retries=2)
         self.assertEqual(set(counts), {
-            'moegirl', 'wikipedia', 'cnbing', 'baidu', 'sogou',
-            'duckduckgo'})
+            'moegirl', 'wikipedia', 'cnbing', 'bing_rss', 'baidu',
+            'sogou', 'duckduckgo'})
         self.assertEqual(set(counts.values()), {1})
         msg = str(caught.exception)
         self.assertIn('无结果', msg)

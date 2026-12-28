@@ -117,10 +117,10 @@ python3 /home/hazure/qq-bridge/ops/deploy.py --bootstrap-ops
 
 ## 搜索源健康窗口聚合
 
-`self_heal.py` 从新增的 `daemon.log` 行中解析固定的 `web_search sources=... returned=... reasons=...` 与 `web_search failed sources=... reasons=...` 模板，在 900 秒滑动窗口内按固定源名（`moegirl`、`wikipedia`、`cnbing`、`baidu`、`sogou`、`duckduckgo`）统计成功/失败次数、连续失败次数和最近错误码。部分源失败但整体有结果时，`INFO` 行同样附带脱敏后的固定错误码 `reasons={...}`；旧格式缺少 `reasons` 时仍兼容回退为 `error -> other`、`0 -> empty`。错误码只接受白名单固定分类（如 `timeout`、`fake_ip_denied`、`http_503`、`empty`、`other`），未知值归一为 `other`；状态、守护报告和告警只保存源名、错误码、计数与判定，不保存查询词、URL、结果正文或原始异常文本。
+`self_heal.py` 从新增的 `daemon.log` 行中解析固定的 `web_search sources=... returned=... reasons=...` 与 `web_search failed sources=... reasons=...` 模板，在 900 秒滑动窗口内按固定源名（`moegirl`、`wikipedia`、`cnbing`、`bing_rss`、`baidu`、`sogou`、`duckduckgo`）统计成功/失败次数、连续失败次数和最近错误码。部分源失败但整体有结果时，`INFO` 行同样附带脱敏后的固定错误码 `reasons={...}`；旧格式缺少 `reasons` 时仍兼容回退为 `error -> other`、`0 -> empty`。错误码只接受白名单固定分类（如 `timeout`、`fake_ip_denied`、`http_503`、`empty`、`other`），未知值归一为 `other`；状态、守护报告和告警只保存源名、错误码、计数与判定，不保存查询词、URL、结果正文或原始异常文本。
 
 - 同一源在窗口内连续失败达到阈值（默认 3 次）时只首次告警一次，持续失败不重复告警；该源恢复成功或窗口过期后清除连续失败并发出恢复提示，之后再次达到阈值会重新告警。
-- 最近一次调用六个源全部失败时发出一次全源失败告警；恢复为至少一个源成功或窗口过期后发出恢复提示并清除全源告警状态。
+- 最近一次调用七个源全部失败时发出一次全源失败告警；恢复为至少一个源成功或窗口过期后发出恢复提示并清除全源告警状态。
 - 聚合指标写入守护报告 `observed.logs.web_search`（`calls`、`sources`、`healthy_sources`、`failed_sources`、`full_failures`、`full_failure_active`、`alerted_sources`、`full_alerted`、`alerted`），其中 `healthy_sources` 为窗口内至少成功一次且最近一次成功的固定源名。
 - 另维护 24 小时（`trend_window_seconds=86400`、最多保留 2000 条事件）滚动可用率趋势：`trend_calls`、`trend_sources`（每固定源 `ok/failed/last_error`）、`trend_healthy_sources`（24 小时内至少成功一次）、`trend_degraded_sources`（失败过但从未成功）、`trend_single_source_dependency`（仅剩 1 个健康源且存在降级源时提示单点依赖风险）、`trend_truncated`（曾因容量上限丢弃未过期事件）。长期趋势在 900 秒窗口过期与守护/桥接重启后仍保留（仅存源名、固定错误码、计数与时间戳），不保存查询词、URL 或原始异常。
 - 自治巡检 JSON 简报在 `搜索源窗口` 字段中展示精简摘要（窗口 `calls`/`healthy_sources`/`failed_sources`/`full_failures`/`alerted` + 24 小时 `trend_*` 字段，仅接受固定源白名单并限幅），便于判断是否出现单一搜索源依赖与上游可达性变化。

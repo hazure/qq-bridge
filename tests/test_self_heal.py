@@ -17,7 +17,10 @@ sys.path.insert(0, str(ROOT))
 from ops import autonomy_check, self_heal  # noqa: E402
 
 BASE = time.mktime(time.strptime("2026-12-27 21:00:00", "%Y-%m-%d %H:%M:%S"))
-SOURCES = ("moegirl", "wikipedia", "cnbing", "baidu", "sogou", "duckduckgo")
+SOURCES = (
+    "moegirl", "wikipedia", "cnbing", "bing_rss", "baidu", "sogou",
+    "duckduckgo",
+)
 
 
 def _line(ts, level, message):
@@ -273,7 +276,8 @@ class SearchWindowTests(unittest.TestCase):
         self.assertNotIn("SECRET_EXCEPTION_TEXT", dumped)
         self.assertEqual(self.state["search_window"]["events"][-1]["sources"], {
             "moegirl": "timeout", "wikipedia": "http_503", "sogou": "other",
-            "cnbing": "ok", "baidu": "ok", "duckduckgo": "ok"})
+            "cnbing": "ok", "bing_rss": "ok", "baidu": "ok",
+            "duckduckgo": "ok"})
 
     def test_legacy_info_without_reasons_still_maps_counts(self):
         counts = _counts(moegirl="error", wikipedia=0)
@@ -506,8 +510,8 @@ class SearchTrendTests(unittest.TestCase):
         return self.heal._update_search_window(self.state, now)
 
     def test_trend_persists_beyond_window_and_flags_single_source(self):
-        counts = _counts(moegirl=0, wikipedia="error", baidu=0, sogou=0,
-                         duckduckgo="error")
+        counts = _counts(moegirl=0, wikipedia="error", bing_rss=0, baidu=0,
+                         sogou=0, duckduckgo="error")
         reasons = {"wikipedia": "timeout", "duckduckgo": "timeout"}
         metrics, _ = self.scan(
             _search_info(BASE + 10, counts, 3, " query=SECRET_QUERY_XYZ",
@@ -518,7 +522,8 @@ class SearchTrendTests(unittest.TestCase):
         self.assertEqual(metrics["trend_healthy_sources"], ["cnbing"])
         self.assertEqual(
             metrics["trend_degraded_sources"],
-            ["moegirl", "wikipedia", "baidu", "sogou", "duckduckgo"])
+            ["moegirl", "wikipedia", "bing_rss", "baidu", "sogou",
+             "duckduckgo"])
         self.assertEqual(metrics["trend_sources"]["wikipedia"],
                          {"ok": 0, "failed": 1, "last_error": "timeout"})
         self.assertTrue(metrics["trend_single_source_dependency"])
