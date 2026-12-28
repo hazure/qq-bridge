@@ -38,7 +38,9 @@ fetch 成功后，`refresh_resolve_config()` 会检查仓库本地与全局 `htt
 - `last_success_check_at`：最近一次成功 fetch 的时间戳；
 - `last_error`：仅保存固定分类（如 `timeout`、`network`、`dns`、`auth`、`tls`、`not_found`、`missing_remote_ref`、`fetch_failed`），不保存原始边缘 IP、URL 或 stderr 细节；
 - `fetch_alert`：`state` 在 `ok`/`watching`/`alerted`/`recovered` 之间流转，连续失败达到阈值（默认 3 次）时进入 `alerted` 且仅在首次升级时写 `alerted_at`，后续失败只累加计数；成功 fetch 后清零并记录 `recovered_at`/`recovered_from`，下一次新失败重新开始计数。告警状态会出现在自治巡检简报的自动部署状态中，`deploy_history.jsonl` 也记录脱敏后的 `fetch_failures` 与 `fetch_alert` 状态；
-- `fetch_edge`：仅白名单计数/布尔/固定分类（`attempts`、`failed_attempts`、`configured_candidates`、`fresh_discovery`、`cache_preserved`、`resolve_refresh`、`resolve_refresh_reason`、`resolve_local`、`resolve_global`、`error_kind`），`deploy_history.jsonl` 同样附带该脱敏摘要，不含任何 IP 或配置值。
+- `fetch_edge`：仅白名单计数/布尔/固定分类（`attempts`、`failed_attempts`、`configured_candidates`、`fresh_discovery`、`cache_preserved`、`resolve_refresh`、`resolve_refresh_reason`、`resolve_local`、`resolve_global`、`error_kind`、`api_requests`、`api_objects`、`api_fallback_used`、`fetch_source`、`api_result`），`deploy_history.jsonl` 同样附带该脱敏摘要，不含任何 IP、URL、token 或配置值。
+
+当普通 git fetch 连续失败且下一次失败将达到告警阈值（默认 3 次）时，`deploy_once()` 会在远端为 `https://github.com/<owner>/<repo>` 的情况下尝试只读 GitHub API 兜底，阈值之前不会发起任何 API 请求，现有 fetch 正常路径不变。兜底使用 `api.github.com`：读取目标分支 ref 的真实 SHA，通过 compare 接口校验当前 HEAD 到目标提交为 fast-forward（`identical`/`ahead`，`merge_base` 等于当前 HEAD），限制提交数与对象大小，再通过 Git Data API 递归重建缺失的 blob/tree/commit 对象；签名提交优先按 `verification.payload` + `signature` 精确还原 gpgsig 头，未签名提交按 API 字段重建，每个对象写入前都用本地 SHA-1 校验并与 API 声明 SHA 比对，失败时立即拒绝且不更新任何 ref 或工作树。全部对象与祖先关系校验通过后仅更新 `refs/remotes/<remote>/<branch>`，后续仍走原有的脏工作区拒绝、`--ff-only`、重启验证与失败回滚/`blocked_sha` 流程；若 API 返回目标 SHA 与本地已部署提交一致，则记录 `api_result=ref_unchanged` 并清除连续失败计数与告警。API token 依次取 `GH_TOKEN`、`GITHUB_TOKEN` 或 `gh auth token`，只用于请求头，不写入状态、历史或日志；请求错误与对象校验失败只保存固定 `api_result` 分类（如 `timeout`/`network`/`auth`/`not_found`/`rate_limit`/`object_mismatch`/`not_fast_forward`/`history_mismatch`/`ref_update_failed`），不保存原始 URL、响应内容、token 或用户数据，兜底失败时保留原有 fetch 错误分类且不触碰线上目录。
 
 ## Git 配置陈旧锁与解析缓存只读自检
 
