@@ -84,6 +84,51 @@ _SEARCH_SOURCES = (
 _SEARCH_PROVIDERS = (
     "moegirl", "wikipedia", "bing", "baidu", "sogou", "duckduckgo",
 )
+_LOG_COUNT_KEYS = (
+    "api_error", "critical", "gateway", "queue_corrupt",
+    "send_failure", "traceback",
+)
+_JOURNAL_COUNT_KEYS = ("error", "retry")
+_PLUGIN_FAILURE_CATEGORIES = (
+    "manifest_invalid", "incompatible", "import_failed",
+    "register_failed", "other",
+)
+_PLUGIN_KEY_RE = re.compile(r"^(?:[a-z][a-z0-9_]{0,31}|idx-\d{1,6})$")
+_VISION_FAILURE_CATEGORIES = (
+    "http_4xx", "http_5xx", "timeout", "invalid_json",
+    "bad_structure", "empty_result", "low_quality",
+    "connection", "other",
+)
+_WORK_ORDER_SIGNATURE_RE = re.compile(
+    r"^[a-z0-9][a-z0-9_-]{0,39}:[a-z0-9_]{1,60}$")
+_ISSUE_SERVICES = frozenset({"qq-bridge", "openchamber"})
+_ISSUE_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,59}$")
+_ENUM_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+_DEPLOY_GIT_WARNING_CODES = frozenset({
+    "stale_global_gitconfig_lock",
+    "stale_local_gitconfig_lock",
+    "resolve_update_blocked_by_lock",
+    "active_global_gitconfig_lock",
+    "active_local_gitconfig_lock",
+    "global_resolve_unexpected_host",
+    "local_resolve_unexpected_host",
+    "resolve_ip_not_in_edge_cache",
+})
+_DEPLOY_RECOMMENDED_ACTIONS = frozenset({
+    "verify_no_git_process_then_remove_lock",
+})
+_DEPLOY_RESULTS = frozenset({
+    "fetch_failed", "blocked_wrong_branch", "blocked_missing_head", "idle",
+    "baseline_synced", "baseline_unhealthy", "blocked_previous_failure",
+    "blocked_dirty_worktree", "blocked_non_fast_forward", "merge_failed",
+    "restarting", "deployed", "rolled_back", "busy",
+})
+_FETCH_ALERT_STATES = frozenset({"ok", "recovered", "watching", "alerted"})
+_OPS_SYNC_STATES = frozenset({
+    "updated", "synced", "failed", "missing_source", "rolled_back", "busy",
+})
+_BRIEF_MAX_COUNT = 1_000_000
+_BRIEF_MAX_ITEMS = 64
 
 
 def read_json(path: Path) -> dict:
@@ -104,7 +149,54 @@ def atomic(path: Path, value: dict) -> None:
     os.replace(tmp, path)
 
 
+def _bounded_int(value: object, maximum: int = _BRIEF_MAX_COUNT) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return max(0, min(number, maximum))
+
+
+def _bounded_float(value: object, maximum: float = 86400.0) -> float:
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if not math.isfinite(number):
+        return 0.0
+    return max(0.0, min(number, maximum))
+
+
+def _clean_text(value: object, limit: int = 160) -> str:
+    if not isinstance(value, str):
+        return ""
+    return value.replace("\r", " ").replace("\n", " ")[:limit]
+
+
+def _clean_enum(value: object, allowed: frozenset[str] | None = None) -> str | None:
+    if not isinstance(value, str) or not _ENUM_RE.fullmatch(value):
+        return None
+    if allowed is not None and value not in allowed:
+        return None
+    return value
+
+
+def _safe_epoch(value: object) -> float:
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        epoch = float(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return epoch if math.isfinite(epoch) else 0.0
+
+
 def stamp(epoch: float) -> str:
+    epoch = _safe_epoch(epoch)
     if not epoch:
         return "从未"
     return datetime.fromtimestamp(epoch).astimezone().isoformat(timespec="seconds")
@@ -376,17 +468,37 @@ def health_summary(latest: dict) -> str:
     search = logs.get("web_search") if isinstance(logs.get("web_search"), dict) else {}
     plugins = logs.get("plugins") if isinstance(logs.get("plugins"), dict) else {}
     vision = logs.get("vision") if isinstance(logs.get("vision"), dict) else {}
-    issues = []
-    for item in latest.get("issues") or []:
-        if isinstance(item, dict):
-            issues.append(f"{item.get('service')}:{item.get('code')}")
-    warnings = []
-    for item in latest.get("warnings") or []:
-        if isinstance(item, dict):
-            warnings.append(str(item.get("code") or "warning"))
-        elif isinstance(item, str):
-            warnings.append(item[:160])
-    actions = len(latest.get("actions") or [])
+    issues: list[str] = []
+    raw_issues = latest.get("issues")
+    if isinstance(raw_issues, list):
+        for item in raw_issues:
+            if not isinstance(item, dict):
+                continue
+            service = item.get("service")
+            code = item.get("code")
+            if service not in _ISSUE_SERVICES or not isinstance(code, str):
+                continue
+            if not _ISSUE_CODE_RE.fullmatch(code):
+                continue
+            text = f"{service}:{code}"
+            if text not in issues:
+                issues.append(text)
+                if len(issues) >= _BRIEF_MAX_ITEMS:
+                    break
+    warnings: list[str] = []
+    raw_warnings = latest.get("warnings")
+    if isinstance(raw_warnings, list):
+        for item in raw_warnings:
+            if isinstance(item, dict):
+                text = _clean_text(item.get("code"), 160) or "warning"
+                warnings.append(text)
+            elif isinstance(item, str):
+                warnings.append(_clean_text(item, 160))
+            if len(warnings) >= _BRIEF_MAX_ITEMS:
+                break
+    raw_actions = latest.get("actions")
+    actions = min(len(raw_actions), _BRIEF_MAX_COUNT) if isinstance(
+        raw_actions, list) else 0
     work_order_summary = (
         latest.get("work_order_summary")
         if isinstance(latest.get("work_order_summary"), dict) else {}
@@ -399,6 +511,19 @@ def health_summary(latest: dict) -> str:
         work_order_summary.get("file")
         if isinstance(work_order_summary.get("file"), dict) else {}
     )
+    unresolved_signatures: list[str] = []
+    raw_signatures = work_order_summary.get("unresolved_signatures")
+    if isinstance(raw_signatures, list):
+        for signature in raw_signatures:
+            if not isinstance(signature, str) or not (
+                    _WORK_ORDER_SIGNATURE_RE.fullmatch(signature)):
+                continue
+            if signature.split(":", 1)[0] not in _ISSUE_SERVICES:
+                continue
+            if signature not in unresolved_signatures:
+                unresolved_signatures.append(signature)
+                if len(unresolved_signatures) >= _BRIEF_MAX_ITEMS:
+                    break
     feedback_notify = (
         obs.get("feedback_notify")
         if isinstance(obs.get("feedback_notify"), dict) else {}
@@ -411,51 +536,31 @@ def health_summary(latest: dict) -> str:
     if not isinstance(feedback_updated_at, str) or not (
             _FEEDBACK_NOTIFY_TS_RE.match(feedback_updated_at)):
         feedback_updated_at = ""
-    try:
-        feedback_runs = max(0, int(feedback_notify.get("runs", 0) or 0))
-    except (TypeError, ValueError):
-        feedback_runs = 0
-    feedback_counts = {}
-    for name in _FEEDBACK_NOTIFY_COUNTERS:
-        try:
-            value = int(feedback_last.get(name, 0) or 0)
-        except (TypeError, ValueError):
-            value = 0
-        feedback_counts[name] = max(0, min(value, 1_000_000))
+    feedback_runs = _bounded_int(feedback_notify.get("runs", 0))
+    feedback_counts = {
+        name: _bounded_int(feedback_last.get(name, 0))
+        for name in _FEEDBACK_NOTIFY_COUNTERS
+    }
     probes = obs.get("probes") if isinstance(obs.get("probes"), dict) else {}
     raw_probe_counts = (
         probes.get("counts") if isinstance(probes.get("counts"), dict) else {}
     )
-    probe_counts = {}
+    probe_counts: dict[str, dict[str, int]] = {}
     for source in _PROBE_SOURCES:
         raw_source = raw_probe_counts.get(source)
         raw_source = raw_source if isinstance(raw_source, dict) else {}
-        probe_counts[source] = {}
-        for category in _PROBE_CATEGORIES:
-            try:
-                value = int(raw_source.get(category, 0) or 0)
-            except (TypeError, ValueError):
-                value = 0
-            probe_counts[source][category] = max(0, min(value, 1_000_000))
+        probe_counts[source] = {
+            category: _bounded_int(raw_source.get(category, 0))
+            for category in _PROBE_CATEGORIES
+        }
     raw_probe_window = (
         probes.get("window_counts")
         if isinstance(probes.get("window_counts"), dict) else {}
     )
-    probe_window_counts = {}
-    for category in _PROBE_CATEGORIES:
-        try:
-            value = int(raw_probe_window.get(category, 0) or 0)
-        except (TypeError, ValueError):
-            value = 0
-        probe_window_counts[category] = max(0, min(value, 1_000_000))
-
-    def _bounded_probe_int(name: str, maximum: int = 1_000_000) -> int:
-        try:
-            value = int(probes.get(name, 0) or 0)
-        except (TypeError, ValueError):
-            value = 0
-        return max(0, min(value, maximum))
-
+    probe_window_counts = {
+        category: _bounded_int(raw_probe_window.get(category, 0))
+        for category in _PROBE_CATEGORIES
+    }
     trend = obs.get("trend") if isinstance(obs.get("trend"), dict) else {}
 
     def _search_source_names(value: object) -> list[str]:
@@ -466,59 +571,72 @@ def health_summary(latest: dict) -> str:
         raw = value if isinstance(value, list) else []
         return [name for name in _SEARCH_PROVIDERS if name in raw]
 
-    def _bounded_search_int(name: str, maximum: int = 1_000_000) -> int:
-        value = search.get(name, 0)
-        if isinstance(value, bool):
-            return 0
-        try:
-            value = int(value)
-        except (TypeError, ValueError, OverflowError):
-            return 0
-        return max(0, min(value, maximum))
+    def _bounded_search_int(name: str, maximum: int = _BRIEF_MAX_COUNT) -> int:
+        return _bounded_int(search.get(name, 0), maximum)
 
-    def _bounded_trend_int(name: str, maximum: int = 1_000_000) -> int:
-        value = trend.get(name, 0)
-        if isinstance(value, bool):
-            return 0
-        try:
-            value = int(value)
-        except (TypeError, ValueError, OverflowError):
-            return 0
-        return max(0, min(value, maximum))
+    def _bounded_trend_int(name: str, maximum: int = _BRIEF_MAX_COUNT) -> int:
+        return _bounded_int(trend.get(name, 0), maximum)
 
     def _bounded_trend_float(name: str) -> float:
-        value = trend.get(name, 0)
-        if isinstance(value, bool):
-            return 0.0
-        try:
-            value = float(value)
-        except (TypeError, ValueError, OverflowError):
-            return 0.0
-        if not math.isfinite(value):
-            return 0.0
-        return max(0.0, min(value, 86400.0))
+        return _bounded_float(trend.get(name, 0))
 
+    plugin_categories = plugins.get("categories")
+    plugin_categories = (
+        plugin_categories if isinstance(plugin_categories, dict) else {}
+    )
+    failed_plugins: list[str] = []
+    raw_failed_plugins = plugins.get("failed_plugins")
+    if isinstance(raw_failed_plugins, list):
+        for name in raw_failed_plugins:
+            if not isinstance(name, str) or not _PLUGIN_KEY_RE.fullmatch(name):
+                continue
+            if name not in failed_plugins:
+                failed_plugins.append(name)
+                if len(failed_plugins) >= _BRIEF_MAX_ITEMS:
+                    break
+    vision_categories = vision.get("categories")
+    vision_categories = (
+        vision_categories if isinstance(vision_categories, dict) else {}
+    )
+    raw_heartbeat_age = bridge.get("heartbeat_age_s")
+    heartbeat_age = None if raw_heartbeat_age is None else _bounded_float(
+        raw_heartbeat_age)
+
+    status = latest.get("status")
+    if not isinstance(status, str) or not _ENUM_RE.fullmatch(status):
+        status = "unknown"
+    mode = bridge.get("mode")
+    if not isinstance(mode, str) or not _ENUM_RE.fullmatch(mode):
+        mode = "unknown"
     fields = {
-        "守护状态": str(latest.get("status") or "unknown"),
-        "守护报告时间": stamp(float(latest.get("at") or 0)),
-        "桥模式": str(bridge.get("mode") or "unknown"),
-        "桥HTTP正常": bool(bridge.get("http_ok")),
-        "心跳年龄秒": bridge.get("heartbeat_age_s"),
-        "网关就绪": bool(bridge.get("gateway_ready")),
-        "网关断开秒": bridge.get("gateway_down_s"),
-        "OpenChamber HTTP正常": bool(openchamber.get("http_ok")),
-        "日志计数": {key: files.get(key) for key in sorted(files)},
-        "journal计数": {key: journal.get(key) for key in sorted(journal)},
+        "守护状态": status,
+        "守护报告时间": stamp(_safe_epoch(latest.get("at"))),
+        "桥模式": mode,
+        "桥HTTP正常": bridge.get("http_ok") is True,
+        "心跳年龄秒": heartbeat_age,
+        "网关就绪": bridge.get("gateway_ready") is True,
+        "网关断开秒": _bounded_int(bridge.get("gateway_down_s", 0)),
+        "OpenChamber HTTP正常": openchamber.get("http_ok") is True,
+        "日志计数": {
+            key: _bounded_int(files.get(key, 0))
+            for key in _LOG_COUNT_KEYS
+        },
+        "journal计数": {
+            key: _bounded_int(journal.get(key, 0))
+            for key in _JOURNAL_COUNT_KEYS
+        },
         "搜索源窗口": {
-            "calls": search.get("calls", 0),
-            "healthy_sources": _search_source_names(search.get("healthy_sources")),
-            "failed_sources": search.get("failed_sources") or [],
+            "calls": _bounded_search_int("calls"),
+            "healthy_sources": _search_source_names(
+                search.get("healthy_sources")),
+            "failed_sources": _search_source_names(
+                search.get("failed_sources")),
             "anti_bot_sources": _search_source_names(
                 search.get("anti_bot_sources")),
             "parse_error_sources": _search_source_names(
                 search.get("parse_error_sources")),
-            "full_failures": search.get("full_failures", 0),
-            "alerted": bool(search.get("alerted")),
+            "full_failures": _bounded_search_int("full_failures"),
+            "alerted": search.get("alerted") is True,
             "trend_window_seconds": _bounded_search_int(
                 "trend_window_seconds", 86400),
             "trend_calls": _bounded_search_int("trend_calls"),
@@ -548,28 +666,34 @@ def health_summary(latest: dict) -> str:
                 search.get("trend_single_stable_provider_dependency") is True),
         },
         "插件失败窗口": {
-            "events": plugins.get("events", 0),
-            "categories": plugins.get("categories") or {},
-            "failed_plugins": plugins.get("failed_plugins") or [],
-            "alerted": bool(plugins.get("alerted")),
+            "events": _bounded_int(plugins.get("events", 0)),
+            "categories": {
+                name: _bounded_int(plugin_categories.get(name, 0))
+                for name in _PLUGIN_FAILURE_CATEGORIES
+            },
+            "failed_plugins": failed_plugins,
+            "alerted": plugins.get("alerted") is True,
         },
         "视觉接口窗口": {
-            "events": vision.get("events", 0),
-            "categories": vision.get("categories") or {},
-            "alerted": bool(vision.get("alerted")),
+            "events": _bounded_int(vision.get("events", 0)),
+            "categories": {
+                name: _bounded_int(vision_categories.get(name, 0))
+                for name in _VISION_FAILURE_CATEGORIES
+            },
+            "alerted": vision.get("alerted") is True,
         },
         "反馈通知观测": {
-            "available": bool(feedback_notify.get("available", False)),
+            "available": feedback_notify.get("available", False) is True,
             "updated_at": feedback_updated_at,
             "runs": feedback_runs,
             "last": feedback_counts,
         },
         "预期权限探测": {
-            "available": bool(probes.get("available", False)),
-            "alerted": bool(probes.get("alerted", False)),
-            "window_seconds": _bounded_probe_int("window_seconds"),
-            "threshold": _bounded_probe_int("threshold"),
-            "events": _bounded_probe_int("events"),
+            "available": probes.get("available", False) is True,
+            "alerted": probes.get("alerted", False) is True,
+            "window_seconds": _bounded_int(probes.get("window_seconds", 0)),
+            "threshold": _bounded_int(probes.get("threshold", 0)),
+            "events": _bounded_int(probes.get("events", 0)),
             "counts": probe_counts,
             "window_counts": probe_window_counts,
         },
@@ -593,21 +717,21 @@ def health_summary(latest: dict) -> str:
         },
         "未闭环问题": issues,
         "工单状态": {
-            "open": int(work_order_counts.get("open", 0) or 0),
-            "pending_resolution": int(
-                work_order_counts.get("pending_resolution", 0) or 0),
-            "resolved": int(work_order_counts.get("resolved", 0) or 0),
-            "unresolved": int(work_order_summary.get("unresolved", 0) or 0),
-            "unresolved_signatures": list(
-                work_order_summary.get("unresolved_signatures") or []),
+            "open": _bounded_int(work_order_counts.get("open", 0)),
+            "pending_resolution": _bounded_int(
+                work_order_counts.get("pending_resolution", 0)),
+            "resolved": _bounded_int(work_order_counts.get("resolved", 0)),
+            "unresolved": _bounded_int(
+                work_order_summary.get("unresolved", 0)),
+            "unresolved_signatures": unresolved_signatures,
             "file": {
-                "rotated": bool(work_order_file.get("rotated", False)),
-                "rotation_count": int(
-                    work_order_file.get("rotation_count", 0) or 0),
-                "index_signatures": int(
-                    work_order_file.get("index_signatures", 0) or 0),
-                "archive_present": bool(
-                    work_order_file.get("archive_present", False)),
+                "rotated": work_order_file.get("rotated", False) is True,
+                "rotation_count": _bounded_int(
+                    work_order_file.get("rotation_count", 0)),
+                "index_signatures": _bounded_int(
+                    work_order_file.get("index_signatures", 0)),
+                "archive_present": (
+                    work_order_file.get("archive_present", False) is True),
             },
         },
         "警告": warnings,
@@ -615,10 +739,12 @@ def health_summary(latest: dict) -> str:
     }
     return json.dumps(fields, ensure_ascii=False, sort_keys=True)
 
-
 def build_brief(kind: str, previous_review: float, now: float, state: dict) -> str:
     latest = read_json(OPS / "latest.json")
-    incident_codes = state.get("last_codes") if kind == "incident" else ""
+    incident_codes = (
+        _clean_text(state.get("last_codes"), 160)
+        if kind == "incident" else ""
+    )
     lines: list[str] = []
     lines.append(f"【QQ 桥自治巡检触发】类型={kind}；上次模型巡检={stamp(previous_review)}；本次巡检窗口开始={stamp(previous_review)}；当前时间={stamp(now)}。")
     if kind == "incident":
@@ -653,55 +779,109 @@ def build_brief(kind: str, previous_review: float, now: float, state: dict) -> s
         ops_sync = ops_sync if isinstance(ops_sync, dict) else {}
         git_config = deploy_state.get("git_config")
         git_config = git_config if isinstance(git_config, dict) else {}
+
+        def _deploy_int(mapping: dict, key: str,
+                        default: int = 0) -> int:
+            return _bounded_int(mapping.get(key, default), _BRIEF_MAX_COUNT)
+
+        def _deploy_timestamp(value: object) -> float | None:
+            if value is None:
+                return None
+            timestamp = _safe_epoch(value)
+            return timestamp if timestamp > 0 else None
+
+        def _deploy_bool(value: object) -> bool | None:
+            return value if isinstance(value, bool) else None
+
+        def _digest(value: object) -> str:
+            text = _clean_text(value, 64)
+            return text if re.fullmatch(r"[0-9a-fA-F]{0,64}", text) else ""
+
+        fetch_state = _clean_enum(
+            fetch_alert.get("state"), _FETCH_ALERT_STATES)
+        fetch_error_kind = _clean_enum(fetch_alert.get("error_kind"))
+        fetch_threshold = fetch_alert.get("threshold")
+        if fetch_threshold is not None:
+            fetch_threshold = _bounded_int(fetch_threshold, _BRIEF_MAX_COUNT)
+        ops_state = _clean_enum(ops_sync.get("state"), _OPS_SYNC_STATES)
+        git_warnings: list[str] = []
+        raw_git_warnings = git_config.get("warnings")
+        if isinstance(raw_git_warnings, list):
+            for code in raw_git_warnings:
+                if not isinstance(code, str) or (
+                        code not in _DEPLOY_GIT_WARNING_CODES):
+                    continue
+                if code not in git_warnings:
+                    git_warnings.append(code)
+                    if len(git_warnings) >= _BRIEF_MAX_ITEMS:
+                        break
+        recommended_action = git_config.get("recommended_action")
+        if recommended_action not in _DEPLOY_RECOMMENDED_ACTIONS:
+            recommended_action = ""
+        lock_age_s = git_config.get("lock_age_s")
+        lock_age_s = (
+            None if lock_age_s is None
+            else _bounded_float(lock_age_s, maximum=10 ** 9))
+        edge_cache_age_s = git_config.get("edge_cache_age_s")
+        edge_cache_age_s = (
+            None if edge_cache_age_s is None
+            else _bounded_float(edge_cache_age_s, maximum=10 ** 9))
+        matches_edge_cache = git_config.get("matches_edge_cache")
+        matches_edge_cache = (
+            matches_edge_cache if isinstance(matches_edge_cache, bool)
+            else None)
+        rollback_healthy = deploy_state.get("rollback_healthy")
+        rollback_healthy = (
+            rollback_healthy if isinstance(rollback_healthy, bool) else None)
         lines.append("- 自动部署状态：" + json.dumps({
-            "last_result": deploy_state.get("last_result"),
-            "deployed_sha": str(deploy_state.get("deployed_sha") or "")[:12],
-            "previous_sha": str(deploy_state.get("previous_sha") or "")[:12],
-            "blocked_sha": str(deploy_state.get("blocked_sha") or "")[:12],
-            "last_error": str(deploy_state.get("last_error") or "")[:160],
-            "rollback_healthy": deploy_state.get("rollback_healthy"),
-            "consecutive_fetch_failures": deploy_state.get(
-                "consecutive_fetch_failures", 0),
+            "last_result": _clean_enum(
+                deploy_state.get("last_result"), _DEPLOY_RESULTS),
+            "deployed_sha": _digest(deploy_state.get("deployed_sha"))[:12],
+            "previous_sha": _digest(deploy_state.get("previous_sha"))[:12],
+            "blocked_sha": _digest(deploy_state.get("blocked_sha"))[:12],
+            "last_error": _clean_text(deploy_state.get("last_error"), 160),
+            "rollback_healthy": rollback_healthy,
+            "consecutive_fetch_failures": _deploy_int(
+                deploy_state, "consecutive_fetch_failures"),
             "fetch_alert": {
-                "state": fetch_alert.get("state"),
-                "failures": fetch_alert.get("failures", 0),
-                "threshold": fetch_alert.get("threshold"),
-                "error_kind": fetch_alert.get("error_kind"),
-                "alerted_at": fetch_alert.get("alerted_at"),
-                "recovered_at": fetch_alert.get("recovered_at"),
+                "state": fetch_state,
+                "failures": _deploy_int(fetch_alert, "failures"),
+                "threshold": fetch_threshold,
+                "error_kind": fetch_error_kind,
+                "alerted_at": _deploy_timestamp(
+                    fetch_alert.get("alerted_at")),
+                "recovered_at": _deploy_timestamp(
+                    fetch_alert.get("recovered_at")),
             } if fetch_alert else None,
             "ops_sync": {
-                "state": ops_sync.get("state"),
-                "changed": ops_sync.get("changed", 0),
-                "files": ops_sync.get("files"),
-                "drift_detected": ops_sync.get("drift_detected"),
-                "source_digest": ops_sync.get("source_digest"),
-                "installed_digest": ops_sync.get("installed_digest"),
-                "verified": ops_sync.get("verified"),
-                "mode_ok": ops_sync.get("mode_ok"),
-                "error": ops_sync.get("error"),
+                "state": ops_state,
+                "changed": _deploy_int(ops_sync, "changed"),
+                "files": _deploy_int(ops_sync, "files"),
+                "drift_detected": ops_sync.get("drift_detected") is True,
+                "source_digest": _digest(ops_sync.get("source_digest")),
+                "installed_digest": _digest(ops_sync.get("installed_digest")),
+                "verified": ops_sync.get("verified") is True,
+                "mode_ok": ops_sync.get("mode_ok") is True,
+                "error": _clean_text(ops_sync.get("error"), 160),
             } if ops_sync else None,
             "git_config": {
-                "global_lock": bool(git_config.get("global_lock")),
-                "local_lock": bool(git_config.get("local_lock")),
-                "lock_age_s": git_config.get("lock_age_s"),
-                "git_process_active": bool(
-                    git_config.get("git_process_active")),
-                "global_entries": int(
-                    git_config.get("global_entries") or 0),
-                "local_entries": int(
-                    git_config.get("local_entries") or 0),
-                "global_has_github": bool(
-                    git_config.get("global_has_github")),
-                "local_has_github": bool(
-                    git_config.get("local_has_github")),
-                "matches_edge_cache": git_config.get("matches_edge_cache"),
-                "edge_cache_entries": int(
-                    git_config.get("edge_cache_entries") or 0),
-                "edge_cache_age_s": git_config.get("edge_cache_age_s"),
-                "recommended_action": str(
-                    git_config.get("recommended_action") or ""),
-                "warnings": list(git_config.get("warnings") or []),
+                "global_lock": git_config.get("global_lock") is True,
+                "local_lock": git_config.get("local_lock") is True,
+                "lock_age_s": lock_age_s,
+                "git_process_active": (
+                    git_config.get("git_process_active") is True),
+                "global_entries": _deploy_int(git_config, "global_entries"),
+                "local_entries": _deploy_int(git_config, "local_entries"),
+                "global_has_github": (
+                    git_config.get("global_has_github") is True),
+                "local_has_github": (
+                    git_config.get("local_has_github") is True),
+                "matches_edge_cache": matches_edge_cache,
+                "edge_cache_entries": _deploy_int(
+                    git_config, "edge_cache_entries"),
+                "edge_cache_age_s": edge_cache_age_s,
+                "recommended_action": recommended_action,
+                "warnings": git_warnings,
             } if git_config else None,
         }, ensure_ascii=False))
     lines.append("- 所有报告和持久文件：" + "；".join(file_meta(path) for path in REPORT_FILES))
@@ -751,7 +931,7 @@ def build_brief(kind: str, previous_review: float, now: float, state: dict) -> s
 def decide(now: float) -> tuple[str, str, dict] | None:
     latest = read_json(OPS / "latest.json")
     state = read_json(STATE)
-    previous_review = float(state.get("last_agent_at", 0) or 0)
+    previous_review = _safe_epoch(state.get("last_agent_at", 0))
     issues = latest.get("issues") or []
     if issues and now - previous_review >= INCIDENT_COOLDOWN:
         codes = ", ".join(
@@ -783,7 +963,7 @@ def build_manual_run(now: float) -> tuple[str, str, dict]:
     """
     latest = read_json(OPS / "latest.json")
     state = read_json(STATE)
-    previous_review = float(state.get("last_agent_at", 0) or 0)
+    previous_review = _safe_epoch(state.get("last_agent_at", 0))
     issues = latest.get("issues") or []
     if issues:
         codes = ", ".join(

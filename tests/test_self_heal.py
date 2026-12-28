@@ -767,7 +767,10 @@ class SearchTrendTests(unittest.TestCase):
                     "web_search": {
                         "calls": 2,
                         "healthy_sources": ["cnbing", "evil", {"x": 1}, "cnbing"],
-                        "failed_sources": ["wikipedia"],
+                        "failed_sources": [
+                            "wikipedia", "evil", {"x": 1},
+                            "SECRET_SOURCE", "wikipedia",
+                        ],
                         "anti_bot_sources": ["baidu", "evil", "baidu"],
                         "parse_error_sources": ["sogou", "secret_source"],
                         "full_failures": 0,
@@ -799,6 +802,7 @@ class SearchTrendTests(unittest.TestCase):
         fields = json.loads(autonomy_check.health_summary(payload))
         search = fields["搜索源窗口"]
         self.assertEqual(search["healthy_sources"], ["cnbing"])
+        self.assertEqual(search["failed_sources"], ["wikipedia"])
         self.assertEqual(search["anti_bot_sources"], ["baidu"])
         self.assertEqual(search["parse_error_sources"], ["sogou"])
         self.assertEqual(search["trend_window_seconds"], 86400)
@@ -820,6 +824,7 @@ class SearchTrendTests(unittest.TestCase):
         self.assertNotIn("evil", summary)
         self.assertNotIn("secret_source", summary)
         self.assertNotIn("SECRET_PROVIDER", summary)
+        self.assertNotIn("SECRET_SOURCE", summary)
         payload["observed"]["logs"]["web_search"][
             "trend_single_source_dependency"] = True
         payload["observed"]["logs"]["web_search"][
@@ -2617,6 +2622,356 @@ class HealthTrendTests(unittest.TestCase):
         self.assertFalse(parsed["degraded_alerted"])
         self.assertFalse(parsed["gap_alerted"])
         self.assertFalse(parsed["alerted"])
+
+
+class HealthSummarySanitizationTests(unittest.TestCase):
+    def test_whitelists_plugin_vision_and_log_counts(self):
+        payload = {
+            "status": "healthy",
+            "at": BASE,
+            "observed": {
+                "bridge": {}, "openchamber": {},
+                "logs": {
+                    "files": {
+                        "api_error": True,
+                        "critical": 2,
+                        "gateway": -1,
+                        "queue_corrupt": 10 ** 9,
+                        "send_failure": "bad",
+                        "traceback": 1,
+                        "extra": "SENTINEL_SECRET",
+                    },
+                    "journal": {
+                        "error": 3,
+                        "retry": 2,
+                        "extra": "SENTINEL_SECRET",
+                    },
+                    "web_search": {},
+                    "plugins": {
+                        "events": "bad",
+                        "categories": {
+                            "manifest_invalid": 4,
+                            "incompatible": "bad",
+                            "import_failed": True,
+                            "register_failed": -2,
+                            "other": 10 ** 9,
+                            "bogus": 9,
+                            "SENTINEL_SECRET": 1,
+                        },
+                        "failed_plugins": [
+                            "vision", "../../secret", "SECRET_PLUGIN",
+                            "idx-1", "vision", "bad name", 123,
+                            "idx-1234567",
+                        ],
+                        "alerted": "yes",
+                    },
+                    "vision": {
+                        "events": 10 ** 9,
+                        "categories": {
+                            "timeout": 2,
+                            "http_4xx": "bad",
+                            "other": True,
+                            "bogus": 7,
+                            "SENTINEL_SECRET": 1,
+                        },
+                        "alerted": 1,
+                    },
+                },
+            },
+        }
+        summary = autonomy_check.health_summary(payload)
+        fields = json.loads(summary)
+        self.assertEqual(fields["日志计数"], {
+            "api_error": 0,
+            "critical": 2,
+            "gateway": 0,
+            "queue_corrupt": 1_000_000,
+            "send_failure": 0,
+            "traceback": 1,
+        })
+        self.assertEqual(fields["journal计数"], {"error": 3, "retry": 2})
+        self.assertEqual(fields["插件失败窗口"], {
+            "events": 0,
+            "categories": {
+                "manifest_invalid": 4,
+                "incompatible": 0,
+                "import_failed": 0,
+                "register_failed": 0,
+                "other": 1_000_000,
+            },
+            "failed_plugins": ["vision", "idx-1"],
+            "alerted": False,
+        })
+        self.assertEqual(fields["视觉接口窗口"], {
+            "events": 1_000_000,
+            "categories": {
+                "http_4xx": 0,
+                "http_5xx": 0,
+                "timeout": 2,
+                "invalid_json": 0,
+                "bad_structure": 0,
+                "empty_result": 0,
+                "low_quality": 0,
+                "connection": 0,
+                "other": 0,
+            },
+            "alerted": False,
+        })
+        for leaked in ("SENTINEL_SECRET", "../../secret", "SECRET_PLUGIN",
+                       "bad name", "bogus", "extra"):
+            self.assertNotIn(leaked, summary)
+
+    def test_injected_work_orders_issues_and_malformed_ints_do_not_leak(self):
+        payload = {
+            "status": "healthy\nSENTINEL_SECRET",
+            "at": "not-a-number",
+            "observed": {
+                "bridge": {
+                    "mode": "online\nSENTINEL_SECRET",
+                    "http_ok": "yes",
+                    "gateway_ready": 1,
+                    "heartbeat_age_s": "bad",
+                    "gateway_down_s": "bad",
+                },
+                "openchamber": {"http_ok": 1},
+                "logs": {
+                    "web_search": {
+                        "calls": "bad",
+                        "full_failures": -3,
+                        "failed_sources": ["moegirl", "evil"],
+                        "alerted": "yes",
+                    },
+                    "plugins": {}, "vision": {},
+                },
+                "feedback_notify": {
+                    "available": "yes",
+                    "runs": True,
+                    "last": {"messages_sent": True},
+                },
+                "probes": {
+                    "available": 1,
+                    "alerted": "yes",
+                    "window_seconds": "bad",
+                    "threshold": 10 ** 9,
+                    "events": -1,
+                    "counts": {
+                        "bot_role": {
+                            "ok": True,
+                            "permission_denied": "bad",
+                        },
+                    },
+                    "window_counts": {"timeout": float("nan")},
+                },
+                "trend": {"runs": True, "window_seconds": "bad"},
+            },
+            "work_order_summary": {
+                "counts": {
+                    "open": "bad",
+                    "pending_resolution": -1,
+                    "resolved": 10 ** 9,
+                },
+                "unresolved": "bad",
+                "unresolved_signatures": [
+                    "qq-bridge:runtime_traceback",
+                    "secret:leak",
+                    "qq-bridge:runtime_traceback",
+                    "../evil:code",
+                    {"x": 1},
+                    "ollama:model_missing",
+                    5,
+                ],
+                "file": {
+                    "rotated": 1,
+                    "rotation_count": "bad",
+                    "index_signatures": True,
+                    "archive_present": "false",
+                    "path": "/secret/path",
+                },
+            },
+            "issues": [
+                {"service": "qq-bridge", "code": "runtime_traceback"},
+                {"service": "qq-bridge", "code": "bad code\nSENTINEL_SECRET"},
+                {"service": "secret", "code": "leak"},
+                "raw",
+            ],
+            "warnings": [
+                {"code": "fixed_warning"},
+                "line1\nline2" + "x" * 200,
+                123,
+            ],
+            "actions": "not-a-list",
+        }
+        summary = autonomy_check.health_summary(payload)
+        fields = json.loads(summary)
+        self.assertEqual(fields["守护状态"], "unknown")
+        self.assertEqual(fields["守护报告时间"], "从未")
+        self.assertEqual(fields["桥模式"], "unknown")
+        self.assertFalse(fields["桥HTTP正常"])
+        self.assertEqual(fields["心跳年龄秒"], 0.0)
+        self.assertFalse(fields["网关就绪"])
+        self.assertEqual(fields["网关断开秒"], 0)
+        self.assertFalse(fields["OpenChamber HTTP正常"])
+        self.assertEqual(fields["搜索源窗口"]["calls"], 0)
+        self.assertEqual(fields["搜索源窗口"]["full_failures"], 0)
+        self.assertEqual(
+            fields["搜索源窗口"]["failed_sources"], ["moegirl"])
+        self.assertFalse(fields["搜索源窗口"]["alerted"])
+        self.assertTrue(
+            all(value == 0
+                for value in fields["反馈通知观测"]["last"].values()))
+        self.assertFalse(fields["反馈通知观测"]["available"])
+        self.assertEqual(fields["预期权限探测"]["threshold"], 1_000_000)
+        self.assertEqual(fields["预期权限探测"]["events"], 0)
+        self.assertFalse(fields["预期权限探测"]["available"])
+        self.assertFalse(fields["预期权限探测"]["alerted"])
+        self.assertEqual(
+            fields["预期权限探测"]["window_counts"]["timeout"], 0)
+        self.assertEqual(fields["健康趋势"]["window_seconds"], 0)
+        self.assertEqual(fields["健康趋势"]["runs"], 0)
+        self.assertEqual(fields["未闭环问题"], [
+            "qq-bridge:runtime_traceback",
+        ])
+        self.assertEqual(fields["工单状态"], {
+            "open": 0,
+            "pending_resolution": 0,
+            "resolved": 1_000_000,
+            "unresolved": 0,
+            "unresolved_signatures": [
+                "qq-bridge:runtime_traceback",
+            ],
+            "file": {
+                "rotated": False,
+                "rotation_count": 0,
+                "index_signatures": 0,
+                "archive_present": False,
+            },
+        })
+        self.assertEqual(fields["本次自动修补数"], 0)
+        self.assertEqual(len(fields["警告"]), 2)
+        self.assertEqual(fields["警告"][0], "fixed_warning")
+        self.assertTrue(fields["警告"][1].startswith("line1 line2"))
+        self.assertLessEqual(len(fields["警告"][1]), 160)
+        self.assertNotIn("\n", summary)
+        for leaked in ("SENTINEL_SECRET", "secret:leak", "../evil:code",
+                       "/secret/path", "raw"):
+            self.assertNotIn(leaked, summary)
+
+    def test_build_brief_whitelists_deploy_state_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ops = root / "ops"
+            ops.mkdir()
+            project = root / "project"
+            project.mkdir()
+            problem = root / "Problem.md"
+            problem.write_text("# empty\n", encoding="utf-8")
+            (ops / "latest.json").write_text("{}", encoding="utf-8")
+            (ops / "deploy_state.json").write_text(json.dumps({
+                "last_result": "idle\nSENTINEL_SECRET",
+                "deployed_sha": "abcdef1234567890\nSENTINEL_SECRET",
+                "previous_sha": "0123456789abcdef",
+                "blocked_sha": "SENTINEL_SECRET",
+                "last_error": "line1\nSENTINEL_SECRET",
+                "rollback_healthy": "yes",
+                "consecutive_fetch_failures": "bad",
+                "fetch_alert": {
+                    "state": "ok\nSENTINEL_SECRET",
+                    "failures": 10 ** 9,
+                    "threshold": "bad",
+                    "error_kind": "timeout\nSENTINEL_SECRET",
+                    "alerted_at": "bad",
+                    "recovered_at": BASE,
+                },
+                "ops_sync": {
+                    "state": "synced\nSENTINEL_SECRET",
+                    "changed": True,
+                    "files": "bad",
+                    "drift_detected": "yes",
+                    "source_digest": "abcd\nSENTINEL_SECRET",
+                    "installed_digest": "abcdef",
+                    "verified": 1,
+                    "mode_ok": "true",
+                    "error": "err\nSENTINEL_SECRET",
+                },
+                "git_config": {
+                    "global_lock": 1,
+                    "local_lock": "yes",
+                    "lock_age_s": "bad",
+                    "git_process_active": "no",
+                    "global_entries": 10 ** 9,
+                    "local_entries": "bad",
+                    "global_has_github": 1,
+                    "local_has_github": "true",
+                    "matches_edge_cache": "yes",
+                    "edge_cache_entries": 10 ** 9,
+                    "edge_cache_age_s": "bad",
+                    "recommended_action": "rm -rf /\nSENTINEL_SECRET",
+                    "warnings": [
+                        "stale_global_gitconfig_lock",
+                        "unknown_warning",
+                        "stale_global_gitconfig_lock",
+                        {"code": "SENTINEL_SECRET"},
+                    ],
+                },
+            }), encoding="utf-8")
+            with mock.patch.object(autonomy_check, "OPS", ops), \
+                 mock.patch.object(autonomy_check, "PROBLEM_FILE", problem), \
+                 mock.patch.object(autonomy_check, "PROJECT", project), \
+                 mock.patch.object(autonomy_check, "PATCHES",
+                                   root / "patches"), \
+                 mock.patch.object(autonomy_check, "ROADMAP",
+                                   ops / "ROADMAP.md"), \
+                 mock.patch.object(autonomy_check, "BACKLOG",
+                                   ops / "BACKLOG.md"):
+                brief = autonomy_check.build_brief(
+                    "feature", 0.0, BASE, {})
+        line = next(
+            item for item in brief.splitlines()
+            if item.startswith("- 自动部署状态："))
+        deploy = json.loads(line.split("- 自动部署状态：", 1)[1])
+        self.assertIsNone(deploy["last_result"])
+        self.assertEqual(deploy["deployed_sha"], "")
+        self.assertEqual(deploy["previous_sha"], "0123456789ab")
+        self.assertEqual(deploy["blocked_sha"], "")
+        self.assertEqual(deploy["last_error"], "line1 SENTINEL_SECRET")
+        self.assertIsNone(deploy["rollback_healthy"])
+        self.assertEqual(deploy["consecutive_fetch_failures"], 0)
+        self.assertIsNone(deploy["fetch_alert"]["state"])
+        self.assertEqual(deploy["fetch_alert"]["failures"], 1_000_000)
+        self.assertEqual(deploy["fetch_alert"]["threshold"], 0)
+        self.assertIsNone(deploy["fetch_alert"]["error_kind"])
+        self.assertIsNone(deploy["fetch_alert"]["alerted_at"])
+        self.assertEqual(deploy["fetch_alert"]["recovered_at"], BASE)
+        ops_sync = deploy["ops_sync"]
+        self.assertIsNone(ops_sync["state"])
+        self.assertEqual(ops_sync["changed"], 0)
+        self.assertEqual(ops_sync["files"], 0)
+        self.assertFalse(ops_sync["drift_detected"])
+        self.assertEqual(ops_sync["source_digest"], "")
+        self.assertEqual(ops_sync["installed_digest"], "abcdef")
+        self.assertFalse(ops_sync["verified"])
+        self.assertFalse(ops_sync["mode_ok"])
+        self.assertEqual(ops_sync["error"], "err SENTINEL_SECRET")
+        git_config = deploy["git_config"]
+        self.assertFalse(git_config["global_lock"])
+        self.assertFalse(git_config["local_lock"])
+        self.assertEqual(git_config["lock_age_s"], 0.0)
+        self.assertFalse(git_config["git_process_active"])
+        self.assertEqual(git_config["global_entries"], 1_000_000)
+        self.assertEqual(git_config["local_entries"], 0)
+        self.assertFalse(git_config["global_has_github"])
+        self.assertFalse(git_config["local_has_github"])
+        self.assertIsNone(git_config["matches_edge_cache"])
+        self.assertEqual(git_config["edge_cache_entries"], 1_000_000)
+        self.assertEqual(git_config["edge_cache_age_s"], 0.0)
+        self.assertEqual(git_config["recommended_action"], "")
+        self.assertEqual(git_config["warnings"], [
+            "stale_global_gitconfig_lock",
+        ])
+        self.assertNotIn("\nSENTINEL_SECRET", line.replace(
+            "line1 SENTINEL_SECRET", "").replace("err SENTINEL_SECRET", ""))
+        self.assertNotIn("unknown_warning", line)
+        self.assertNotIn("rm -rf", line)
 
 
 def _vision_event(ts, stage, category):
