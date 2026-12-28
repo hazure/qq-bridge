@@ -81,6 +81,9 @@ _SEARCH_SOURCES = (
     "moegirl", "wikipedia", "cnbing", "bing_rss", "baidu", "sogou",
     "duckduckgo",
 )
+_SEARCH_PROVIDERS = (
+    "moegirl", "wikipedia", "bing", "baidu", "sogou", "duckduckgo",
+)
 
 
 def read_json(path: Path) -> dict:
@@ -459,6 +462,10 @@ def health_summary(latest: dict) -> str:
         raw = value if isinstance(value, list) else []
         return [name for name in _SEARCH_SOURCES if name in raw]
 
+    def _search_provider_names(value: object) -> list[str]:
+        raw = value if isinstance(value, list) else []
+        return [name for name in _SEARCH_PROVIDERS if name in raw]
+
     def _bounded_search_int(name: str, maximum: int = 1_000_000) -> int:
         value = search.get(name, 0)
         if isinstance(value, bool):
@@ -517,6 +524,8 @@ def health_summary(latest: dict) -> str:
             "trend_calls": _bounded_search_int("trend_calls"),
             "trend_healthy_sources": _search_source_names(
                 search.get("trend_healthy_sources")),
+            "trend_healthy_providers": _search_provider_names(
+                search.get("trend_healthy_providers")),
             "trend_degraded_sources": _search_source_names(
                 search.get("trend_degraded_sources")),
             "trend_anti_bot_sources": _search_source_names(
@@ -525,6 +534,8 @@ def health_summary(latest: dict) -> str:
                 search.get("trend_parse_error_sources")),
             "trend_single_source_dependency": (
                 search.get("trend_single_source_dependency") is True),
+            "trend_single_provider_dependency": (
+                search.get("trend_single_provider_dependency") is True),
         },
         "插件失败窗口": {
             "events": plugins.get("events", 0),

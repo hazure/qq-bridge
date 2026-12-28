@@ -457,10 +457,12 @@ class SearchWindowTests(unittest.TestCase):
             "trend_window_seconds": 0,
             "trend_calls": 0,
             "trend_healthy_sources": [],
+            "trend_healthy_providers": [],
             "trend_degraded_sources": [],
             "trend_anti_bot_sources": [],
             "trend_parse_error_sources": [],
             "trend_single_source_dependency": False,
+            "trend_single_provider_dependency": False,
         })
         self.assertEqual(fields["插件失败窗口"], {
             "events": 3,
@@ -526,6 +528,7 @@ class SearchTrendTests(unittest.TestCase):
         self.assertEqual(metrics["healthy_sources"], ["cnbing"])
         self.assertEqual(metrics["trend_calls"], 1)
         self.assertEqual(metrics["trend_healthy_sources"], ["cnbing"])
+        self.assertEqual(metrics["trend_healthy_providers"], ["bing"])
         self.assertEqual(
             metrics["trend_degraded_sources"],
             ["moegirl", "wikipedia", "bing_rss", "baidu", "sogou",
@@ -534,6 +537,7 @@ class SearchTrendTests(unittest.TestCase):
                          {"ok": 0, "failed": 1, "last_error": "timeout",
                           "anti_bot": 0, "parse_error": 0})
         self.assertTrue(metrics["trend_single_source_dependency"])
+        self.assertTrue(metrics["trend_single_provider_dependency"])
         self.assertFalse(metrics["trend_truncated"])
         # Beyond the 900s window: old event pruned from window but kept in trend.
         later = BASE + 10 + self.heal.SEARCH_WINDOW_SECONDS + 60
@@ -554,10 +558,46 @@ class SearchTrendTests(unittest.TestCase):
         metrics, _ = self.scan("", expired_all)
         self.assertEqual(metrics["trend_calls"], 0)
         self.assertEqual(metrics["trend_healthy_sources"], [])
+        self.assertEqual(metrics["trend_healthy_providers"], [])
         self.assertEqual(metrics["trend_degraded_sources"], [])
         self.assertFalse(metrics["trend_single_source_dependency"])
+        self.assertFalse(metrics["trend_single_provider_dependency"])
         dumped = json.dumps(self.state, ensure_ascii=False)
         self.assertNotIn("SECRET_QUERY_XYZ", dumped)
+
+    def test_shared_host_sources_count_as_single_provider(self):
+        # cnbing and bing_rss share cn.bing.com: two healthy source names
+        # must still warn about single upstream provider dependency.
+        counts = _counts(
+            moegirl="error", wikipedia="error", cnbing=3, bing_rss=3,
+            baidu="error", sogou="error", duckduckgo="error")
+        reasons = {
+            "moegirl": "empty", "wikipedia": "non_public",
+            "baidu": "http_302", "sogou": "anti_bot",
+            "duckduckgo": "timeout",
+        }
+        ts = BASE + 10
+        metrics, _ = self.scan(
+            _search_info(ts, counts, 6, reasons=reasons), ts + 1)
+        self.assertEqual(
+            metrics["trend_healthy_sources"], ["cnbing", "bing_rss"])
+        self.assertEqual(metrics["trend_healthy_providers"], ["bing"])
+        self.assertFalse(metrics["trend_single_source_dependency"])
+        self.assertTrue(metrics["trend_single_provider_dependency"])
+        # A second independent healthy provider clears the warning.
+        counts = _counts(
+            moegirl="error", wikipedia="error", cnbing=3, bing_rss=3,
+            baidu=2, sogou="error", duckduckgo="error")
+        reasons = {
+            "moegirl": "empty", "wikipedia": "non_public",
+            "sogou": "anti_bot", "duckduckgo": "timeout",
+        }
+        metrics, _ = self.scan(
+            _search_info(ts + 10, counts, 4, reasons=reasons), ts + 11)
+        self.assertEqual(
+            metrics["trend_healthy_providers"], ["bing", "baidu"])
+        self.assertFalse(metrics["trend_single_source_dependency"])
+        self.assertFalse(metrics["trend_single_provider_dependency"])
 
     def test_trend_capacity_truncation_and_state_normalization(self):
         window = self.heal._search_window(self.state)
@@ -663,10 +703,14 @@ class SearchTrendTests(unittest.TestCase):
                         "trend_window_seconds": "999999999",
                         "trend_calls": True,
                         "trend_healthy_sources": ["cnbing", "secret_source"],
+                        "trend_healthy_providers": [
+                            "bing", "evil", {"x": 1}, "bing",
+                            "SECRET_PROVIDER"],
                         "trend_degraded_sources": ["wikipedia", "secret_source"],
                         "trend_anti_bot_sources": ["baidu", "evil"],
                         "trend_parse_error_sources": ["sogou", "secret_source"],
                         "trend_single_source_dependency": "yes",
+                        "trend_single_provider_dependency": "yes",
                     },
                 },
             },
@@ -679,18 +723,25 @@ class SearchTrendTests(unittest.TestCase):
         self.assertEqual(search["trend_window_seconds"], 86400)
         self.assertEqual(search["trend_calls"], 0)
         self.assertEqual(search["trend_healthy_sources"], ["cnbing"])
+        self.assertEqual(search["trend_healthy_providers"], ["bing"])
         self.assertEqual(search["trend_degraded_sources"], ["wikipedia"])
         self.assertEqual(search["trend_anti_bot_sources"], ["baidu"])
         self.assertEqual(search["trend_parse_error_sources"], ["sogou"])
         self.assertFalse(search["trend_single_source_dependency"])
+        self.assertFalse(search["trend_single_provider_dependency"])
         summary = autonomy_check.health_summary(payload)
         self.assertNotIn("evil", summary)
         self.assertNotIn("secret_source", summary)
+        self.assertNotIn("SECRET_PROVIDER", summary)
         payload["observed"]["logs"]["web_search"][
             "trend_single_source_dependency"] = True
+        payload["observed"]["logs"]["web_search"][
+            "trend_single_provider_dependency"] = True
         fields = json.loads(autonomy_check.health_summary(payload))
         self.assertTrue(
             fields["搜索源窗口"]["trend_single_source_dependency"])
+        self.assertTrue(
+            fields["搜索源窗口"]["trend_single_provider_dependency"])
 
 
 class PluginWindowTests(unittest.TestCase):
